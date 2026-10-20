@@ -5250,11 +5250,12 @@ pub fn read_partition_table_by_name(dev_name) {
 #   preferences   — per-device mount preferences (mount point, read-only, fs type)
 #
 # AGNOS: this whole module is gated OFF. It is backed entirely by `patra`
-# (a Linux-only SQLite-analog that pulls stdlib `sync`/`thread_local`), and
-# agnos has no persistent device-history store. device_db is a pure LEAF —
-# nothing else in yukti calls it — so excluding it costs the agnos build
-# nothing. The `patra` dep is `target = "linux"` in cyrius.cyml, and the
-# `lib/patra.cyr` include in lib.cyr is likewise agnos-gated.
+# (a SQLite-analog that pulls stdlib `sync`/`thread_local`), and agnos has
+# no persistent device-history store. device_db is a pure LEAF — nothing
+# else in yukti calls it — so gating it off removes no other feature.
+# patra itself is NOT gated off: it is a `[deps].stdlib` fold, compiled
+# into every target through the [deps] prepend and the bundle's
+# `# Requires` block, and on agnos it is dead code (CHANGELOG [2.3.18]).
 #ifndef CYRIUS_TARGET_AGNOS
 
 # ---------------------------------------------------------------------------

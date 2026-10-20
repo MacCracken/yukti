@@ -92,12 +92,15 @@ jobs:
           echo "yukti-aarch64: $(wc -c < build/yukti-aarch64) bytes"
 
       - name: Test
-        # yukti_raw_include.tcyr includes dist/yukti.cyr with nothing but the
-        # named deps' bundles in front of it, so it proves the bundle's
-        # compile-verified requires block (cyrius 6.6.18 distlib, 2.3.15).
+        # yukti_raw_include.tcyr includes dist/yukti.cyr and nothing else, so it
+        # proves the bundle's compile-verified requires block (cyrius 6.6.18
+        # distlib, 2.3.15). `--no-deps` is LOAD-BEARING: a plain `cyrius test`
+        # prepends every [deps] stdlib module, and the file then passes no
+        # matter what the block names. Under the prepend it hid a bundle that
+        # did not compile alone (sakshi / patra / freelist missing, 2.3.18).
         run: |
           cyrius test tests/tcyr/yukti.tcyr
-          cyrius test tests/tcyr/yukti_raw_include.tcyr
+          cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr
 
       - name: Kernel-safe tripwire
         run: |

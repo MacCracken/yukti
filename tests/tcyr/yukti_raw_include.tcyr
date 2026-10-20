@@ -1,17 +1,25 @@
-# yukti_raw_include.tcyr — dist/yukti.cyr compiles from a raw include (2.3.15)
+# yukti_raw_include.tcyr — dist/yukti.cyr compiles from a raw include, alone
 #
-# The bundle is what a consumer vendors. Since cyrius 6.6.18's `distlib` it
-# opens with a compile-verified "# Requires" block (one `include "lib/<leaf>.cyr"`
-# per dist/yukti.deps leaf), so the stdlib names the bundle uses resolve from
-# the bundle itself. yukti's named deps come first: their bundles, as
-# `cyrius deps` vendors them into lib/, bring the stdlib leaves yukti.deps no
-# longer lists. Before 2.3.15 the bundle had no includes at all and this file
-# did not compile: the stdlib came only from a consumer's own manifest.
-# Deliberately NOT `include "src/lib.cyr"`, which pulls the stdlib in itself
-# and would prove nothing about the bundle. CHANGELOG [2.3.15].
+# The bundle is what a consumer vendors (cyrius ships it as lib/yukti.cyr).
+# Since cyrius 6.6.18's `distlib` it opens with a compile-verified "# Requires"
+# block (one `include "lib/<leaf>.cyr"` per dist/yukti.deps leaf), so
+# `include "dist/yukti.cyr"` and nothing else must compile and run.
+#
+# Run it with `cyrius test --no-deps` (CI does). A plain `cyrius test`
+# prepends every [deps] stdlib module first, so the whole stdlib is in scope
+# and the file passes whatever the requires block says.
+#
+# 2.3.18: sakshi and patra were `[deps.*]` git deps, and distlib never writes
+# a named dep into the sidecar, so the block named only fs, hashmap and
+# process: the bundle alone failed to compile (undefined PATRA_OK) and left
+# sakshi_*, patra_* and fl_* undefined. This file then included lib/sakshi.cyr
+# and lib/patra.cyr itself and ran under the prepend, so it could not see it.
+# The rows below reach every module the bundle calls into: process
+# (trigger_device), freelist (the event constructors), patra and sakshi
+# (device_db). Deliberately NOT `include "src/lib.cyr"`, which pulls the
+# stdlib in itself and would prove nothing about the bundle.
+# CHANGELOG [2.3.15], [2.3.18].
 
-include "lib/sakshi.cyr"
-include "lib/patra.cyr"
 include "dist/yukti.cyr"
 include "lib/assert.cyr"
 
@@ -23,14 +31,66 @@ fn test_raw_include_error_round_trip() {
     assert_eq(yukti_err_context(e), 0, "no context");
     # trigger_device rejects a non-/sys/ path before it spawns udevadm, so
     # nothing runs, but its exec_vec call keeps the `process` leaf reachable.
-    # Neither named dep brings `process`; only the requires block does.
     assert(is_ok(trigger_device("/etc/passwd")) == 0, "trigger rejects /etc");
+    return 0;
+}
+
+# freelist: device_event_new and udev_event_new allocate with fl_alloc.
+fn test_raw_include_freelist_events() {
+    test_group("freelist-backed events, bundle alone");
+    fl_init();
+    var e = device_event_new(device_id_new_cstr("block:sdr"), DC_USB_STORAGE,
+      EK_ATTACHED, str_from("/dev/sdr"));
+    assert(e != 0, "device_event_new allocates");
+    assert_eq(de_kind(e), EK_ATTACHED, "event kind round-trips");
+    assert_eq(device_event_free(e), 0, "device_event_free");
+    var u = udev_event_new(str_from("add"), str_from("/sys/block/sdr"),
+      str_from("/dev/sdr"), str_from("block"), str_from("disk"), 0);
+    assert(u != 0, "udev_event_new allocates");
+    assert_eq(udev_event_free(u), 0, "udev_event_free");
+    return 0;
+}
+
+# patra + sakshi: device_db opens a patra store inside a sakshi span.
+fn test_raw_include_device_db() {
+    test_group("device_db (patra + sakshi), bundle alone");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/tmp/yukti_raw_include_");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".patra");
+    var path = str_data(str_builder_build(sb));
+    var wsb = str_builder_new();
+    str_builder_add_cstr(wsb, path);
+    str_builder_add_cstr(wsb, ".wal");
+    var wal = str_data(str_builder_build(wsb));
+    xunlink(path);
+    xunlink(wal);
+
+    fl_init();
+    var r_tag, r = device_db_open(path);
+    assert(is_ok(r_tag) != 0, "device_db_open on a fresh path");
+    assert(device_db_handle() != 0, "a live patra handle");
+    var info = device_info_new(device_id_new_cstr("block:sdr"),
+      str_from("/dev/sdr"), DC_USB_STORAGE);
+    di_set_serial(info, str_from("RAWINC01"));
+    device_db_record_seen(info);
+    assert(device_db_is_known(str_from("RAWINC01")) != 0, "a recorded device is known");
+    assert(device_db_is_known(str_from("RAWINC02")) == 0, "an unrecorded one is not");
+    device_db_close();
+    assert_eq(device_db_handle(), 0, "close clears the handle");
+
+    var bad_tag, bad = device_db_open("/yukti-no-such-dir/raw.patra");
+    assert(is_ok(bad_tag) == 0, "an unopenable path is an Err");
+    xunlink(path);
+    xunlink(wal);
     return 0;
 }
 
 fn main() {
     alloc_init();
     test_raw_include_error_round_trip();
+    test_raw_include_freelist_events();
+    test_raw_include_device_db();
     return assert_summary();
 }
 

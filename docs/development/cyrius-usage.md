@@ -88,19 +88,21 @@ not been re-run since the 2.1.4 migration (see
 Resolved by `cyrius deps` into `lib/` (gitignored; symlinks into
 `~/.cyrius/deps/…`). Do **not** re-vendor them by hand.
 
-- **Stdlib modules** (ship with Cyrius 6.7.9):
+- **Stdlib modules** (ship with Cyrius 6.7.9), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
-  `fs`, `tagged`, `process`, `fnptr`, `chrono`, `args`, `freelist`,
-  `atomic`, `sync`, `thread_local`
-- **First-party deps** (pinned in `[deps.*]`):
+  `fs`, `tagged`, `process`, `fnptr`, `sakshi`, `chrono`, `args`,
+  `freelist`, `patra`, `atomic`, `sync`, `thread_local`
+- **First-party stdlib folds** among them:
   - `sakshi` 2.5.8 — structured logging
-  - `patra` 1.16.0 — persistent device history
+  - `patra` 1.16.0 — persistent device history (device_db only)
 
-  Both tags stay in lockstep with the versions the pinned cyrius
-  bundles: cyrius 6.7.9 bundles sakshi 2.5.8 and patra 1.16.0, so
-  `lib/sakshi.cyr` and `lib/patra.cyr` are byte-identical to those tags
-  and `cyrius build` warns of no shadowed lib. A newer local tag is
-  folded into the NEXT cyrius release (sakshi 2.5.9 into 6.7.10).
+  sakshi and patra are cyrius's own stdlib: cyrius 6.7.9 ships sakshi
+  2.5.8 and patra 1.16.0 in its `lib/`, byte-identical to those tags, so
+  yukti names them in `[deps].stdlib` like any stdlib module. Until
+  2.3.18 they were `[deps.*]` git deps, and `cyrius distlib` never writes
+  a named dep into `dist/yukti.deps` or the bundle's `# Requires` block,
+  so `include "lib/yukti.cyr"` alone did not compile. A newer sakshi or
+  patra tag reaches yukti through the cyrius release that folds it.
 
 ```sh
 cyrius deps              # resolve [deps] into lib/
@@ -137,6 +139,7 @@ toolchain install.
 
 ```sh
 cyrius test  tests/tcyr/yukti.tcyr        # 845 assertions, must be 0 failures
+cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr   # dist/yukti.cyr alone
 cyrius bench tests/bcyr/yukti.bcyr        # 46 benchmarks (batch timing)
 cyrius build fuzz/fuzz_parse_uevent.fcyr    build/fuzz_parse_uevent
     ./build/fuzz_parse_uevent
@@ -145,6 +148,11 @@ cyrius build fuzz/fuzz_mount_table.fcyr     build/fuzz_mount_table
 cyrius build fuzz/fuzz_partition_table.fcyr build/fuzz_partition_table
     ./build/fuzz_partition_table
 ```
+
+`yukti_raw_include.tcyr` includes `dist/yukti.cyr` and nothing else, so
+it proves the bundle's `# Requires` block. Run it with `--no-deps`: a
+plain `cyrius test` prepends every `[deps]` stdlib module, and the file
+then passes whatever the block names (that hid the 2.3.18 defect).
 
 Never claim a performance improvement without before/after benchmark
 numbers. The CSV history in `docs/benchmarks/` is the proof.

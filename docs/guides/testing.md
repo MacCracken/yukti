@@ -5,6 +5,10 @@
 ```sh
 # Build and run (845 assertions)
 cyrius test tests/tcyr/yukti.tcyr
+
+# dist/yukti.cyr included alone (--no-deps: no [deps] prepend, so the
+# bundle's own `# Requires` block is all that is in scope)
+cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr
 ```
 
 Expected output:

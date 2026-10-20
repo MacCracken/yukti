@@ -7,8 +7,12 @@
 cyrius test tests/tcyr/yukti.tcyr
 
 # dist/yukti.cyr included alone (--no-deps: no [deps] prepend, so the
-# bundle's own `# Requires` block is all that is in scope)
-cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr
+# bundle's own `# Requires` block is all that is in scope). An undefined
+# function is only a compile warning, so the output must also have no
+# `undefined function` line; CI fails the step on one.
+mkdir -p build
+cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
+! grep 'undefined function' build/raw.log
 ```
 
 Expected output:

@@ -5,19 +5,23 @@
 # block (one `include "lib/<leaf>.cyr"` per dist/yukti.deps leaf), so
 # `include "dist/yukti.cyr"` and nothing else must compile and run.
 #
-# Run it with `cyrius test --no-deps` (CI does). A plain `cyrius test`
-# prepends every [deps] stdlib module first, so the whole stdlib is in scope
-# and the file passes whatever the requires block says.
+# Run it with `cyrius test --no-deps` and fail on any "undefined function"
+# in its output (CI does both). A plain `cyrius test` prepends every [deps]
+# stdlib module first, so the whole stdlib is in scope and the file passes
+# whatever the requires block says.
 #
 # 2.3.18: sakshi and patra were `[deps.*]` git deps, and distlib never writes
 # a named dep into the sidecar, so the block named only fs, hashmap and
 # process: the bundle alone failed to compile (undefined PATRA_OK) and left
 # sakshi_*, patra_* and fl_* undefined. This file then included lib/sakshi.cyr
 # and lib/patra.cyr itself and ran under the prepend, so it could not see it.
-# The rows below reach every module the bundle calls into: process
-# (trigger_device), freelist (the event constructors), patra and sakshi
-# (device_db). Deliberately NOT `include "src/lib.cyr"`, which pulls the
-# stdlib in itself and would prove nothing about the bundle.
+# The rows below reach process (trigger_device), freelist (the event
+# constructors), patra and sakshi (device_db). They do not reach every module
+# the bundle calls into: an undefined function is only a compile warning, so
+# a leaf the rows never call (fs: is_dir / dir_list; hashmap: map_*) fails
+# nothing here. CI's grep for "undefined function" covers the rest.
+# Deliberately NOT `include "src/lib.cyr"`, which pulls the stdlib in itself
+# and would prove nothing about the bundle.
 # CHANGELOG [2.3.15], [2.3.18].
 
 include "dist/yukti.cyr"

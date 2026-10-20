@@ -303,9 +303,17 @@ jobs:
         # prepends every [deps] stdlib module, and the file then passes no
         # matter what the block names. Under the prepend it hid a bundle that
         # did not compile alone (sakshi / patra / freelist missing, 2.3.18).
+        #
+        # The grep is load-bearing too: an undefined function is a compile
+        # WARNING, and the run passes unless the test reaches the call. The
+        # rows reach process, freelist, patra and sakshi; with fs or hashmap
+        # dropped from the block (is_dir / dir_list, map_*) they still read
+        # 15/15. Any "undefined function" in the log fails the step.
         run: |
           cyrius test tests/tcyr/yukti.tcyr
-          cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr
+          cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
+          cat "$RUNNER_TEMP/raw.log"
+          if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi
 
       - name: Kernel-safe tripwire
         # programs/core_smoke.cyr links ONLY src/core.cyr + src/pci.cyr

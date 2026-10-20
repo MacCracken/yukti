@@ -139,7 +139,9 @@ toolchain install.
 
 ```sh
 cyrius test  tests/tcyr/yukti.tcyr        # 845 assertions, must be 0 failures
-cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr   # dist/yukti.cyr alone
+mkdir -p build
+cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
+! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn
 cyrius bench tests/bcyr/yukti.bcyr        # 46 benchmarks (batch timing)
 cyrius build fuzz/fuzz_parse_uevent.fcyr    build/fuzz_parse_uevent
     ./build/fuzz_parse_uevent
@@ -152,7 +154,11 @@ cyrius build fuzz/fuzz_partition_table.fcyr build/fuzz_partition_table
 `yukti_raw_include.tcyr` includes `dist/yukti.cyr` and nothing else, so
 it proves the bundle's `# Requires` block. Run it with `--no-deps`: a
 plain `cyrius test` prepends every `[deps]` stdlib module, and the file
-then passes whatever the block names (that hid the 2.3.18 defect).
+then passes whatever the block names (that hid the 2.3.18 defect). Then
+check its output for `undefined function`. An undefined function is only
+a compile warning, and the file passes unless one of its rows calls it.
+The rows reach process, freelist, patra and sakshi, but nothing in fs or
+hashmap, so CI fails the step on any `undefined function` line.
 
 Never claim a performance improvement without before/after benchmark
 numbers. The CSV history in `docs/benchmarks/` is the proof.

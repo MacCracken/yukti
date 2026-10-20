@@ -62,8 +62,11 @@ modules = [
 # stdlib freelist / atomic / sync / thread_local, named below because the
 # strict transitive-dep check requires them, and claims its thread-local slots
 # through thread_local_alloc (cyrius >= 6.4.65). agnos has no device-history
-# DB: `src/lib.cyr` #ifndef-gates the patra include and `device_db.cyr` gates
-# itself off on agnos.
+# DB, so `device_db.cyr` gates itself off there. patra is still compiled into
+# the agnos build: the list below is prepended on every target (it has no
+# per-target form; `src/lib.cyr`'s #ifndef only gates its own include) and the
+# bundle's requires block includes it unconditionally. On agnos it is dead
+# code: +151,088 B without DCE, +7,728 B with it (CHANGELOG [2.3.18]).
 [deps]
 stdlib = [
     "syscalls",

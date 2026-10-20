@@ -22,7 +22,7 @@ include "lib/chrono.cyr"
 include "lib/args.cyr"
 include "lib/freelist.cyr"
 #ifndef CYRIUS_TARGET_AGNOS
-include "lib/patra.cyr"          # Linux-only — backs device_db (gated off on agnos)
+include "lib/patra.cyr"          # device_db only; [deps].stdlib prepends it on agnos too
 #endif
 
 # --- Yukti domain modules (dependency order) ---

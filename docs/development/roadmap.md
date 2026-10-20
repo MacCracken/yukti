@@ -3,10 +3,10 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.7.9 pin (2.3.17) — open items
+## Cyrius 6.7.9 pin (2.3.17, 2.3.18) — open items
 
-The pin is `cyrius = "6.7.9"`, with the dep tags it bundles (sakshi 2.5.8,
-patra 1.16.0).
+The pin is `cyrius = "6.7.9"`, with the stdlib folds it ships (sakshi 2.5.8,
+patra 1.16.0), named in `[deps].stdlib` since 2.3.18.
 
 - [ ] **The stdlib-name gate does not read `const`.** CI's "No stdlib
       names redeclared" step collects enum members, top-level `var`s and

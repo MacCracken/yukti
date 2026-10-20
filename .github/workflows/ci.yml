@@ -223,11 +223,15 @@ jobs:
           echo "vet: $deps deps, 0 untrusted, 0 missing" 
 
       - name: Verify dist bundles are in sync with src/
+        # Both profiles rewrite their .deps sidecar too, and the sidecar is what
+        # `cyrius deps` reads to put the bundle's stdlib leaves in scope for a
+        # consumer (2.3.18 added sakshi and patra to it), so a stale or
+        # hand-trimmed sidecar fails here like a stale bundle.
         run: |
           cyrius distlib
           cyrius distlib core
           fail=0
-          for bundle in dist/yukti.cyr dist/yukti-core.cyr; do
+          for bundle in dist/yukti.cyr dist/yukti-core.cyr dist/yukti.deps dist/yukti-core.deps; do
             if ! git diff --quiet "$bundle"; then
               echo "ERROR: $bundle is stale. Run 'cyrius distlib [core]' and commit the result."
               git --no-pager diff "$bundle" | head -40

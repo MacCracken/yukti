@@ -9,7 +9,7 @@ fn print_device_table(devices): i64 {
 
     # Header
     sys_write(1, "yukti device enumeration\n", 25);
-    sys_write(1, "========================\n\n", 27);
+    sys_write(1, "========================\n\n", 26);
 
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "Found ");

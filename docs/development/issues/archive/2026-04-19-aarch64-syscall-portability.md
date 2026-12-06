@@ -1,5 +1,38 @@
 # aarch64 Syscall Portability — x86_64 numbers hardcoded throughout
 
+**Status:** ✅ **RESOLVED in 2.4.0** (2026-12-06), cyrius 6.7.18. See
+[Resolution](#resolution-240). Archived.
+
+## Resolution (2.4.0)
+
+Steps 5 and 6, the last two, are done.
+
+- **Step 5, the hardware retest.** `scripts/retest-aarch64.sh pi` against
+  cyrius 6.7.18 cross-built all six targets, and every one exited 0 on the
+  Pi: `yukti-aarch64`, `core_smoke-aarch64`, `yukti-test-aarch64` and the
+  three fuzz harnesses.
+  - Host: Raspberry Pi 4 Model B Rev 1.2, Cortex-A72 (`CPU part 0xd08`),
+    Linux 7.0.0-1020-raspi aarch64. This is the same board class as the
+    original 2026-04-19 repro.
+  - The suite reports **845 passed, 0 failed (845 total)** on the hardware.
+    That count includes `fs usage root ok` / `avail > 0`, which failed on
+    every ARM host from 2.3.2 to 2.3.11 (the ESYSXLAT `accept` defect, see
+    the correction below).
+  - The CLI enumerates 32 devices on the Pi and exits 0.
+  - Under `qemu-aarch64` the suite is also 845/845.
+- **Step 6, the flip.** CHANGELOG [2.4.0] promotes aarch64 Linux from held
+  to shipped, and the roadmap's "Held — hardware-bound" Cortex-A72 item is
+  closed. Native aarch64 is what the 2.4.0 minor claims.
+
+Since the 2.3.12 status below, 2.3.17 retired the `_yk_ppoll` exception it
+mentions: cyrius 6.7.9's `sys_ppoll` replaced it, and yukti issues no raw
+`syscall()` at all.
+
+What this does NOT cover: macOS-arm64 (ecb) and agnos still have not run
+the suite. Those stay on the roadmap as their own items.
+
+---
+
 **Status (2026-09-25, yukti 2.3.12)**: the source side is resolved.
 
 - Remediation steps 1–4 below are done: 2.1.3, 2.1.4, 2.3.4 and 2.3.12.
@@ -17,7 +50,7 @@ CHANGELOG [2.3.12].
 
 **Original status (2026-04-19)**: open. With Cyrius 5.4.8's `cc5_aarch64` codegen fix, the
 aarch64 cross-build now produces executable binaries (see
-[2026-04-19-cc5-aarch64-repro.md](archive/2026-04-19-cc5-aarch64-repro.md)),
+[2026-04-19-cc5-aarch64-repro.md](2026-04-19-cc5-aarch64-repro.md)),
 but yukti's test binary segfaults on real aarch64 hardware because
 every `syscall(...)` site in yukti — and the `SYS_*` enum yukti
 inherits from the Cyrius stdlib — uses **x86_64 Linux** syscall
@@ -186,7 +219,7 @@ every first-party project that consumes `lib/syscalls.cyr` has
 the same bug. The fix therefore belongs upstream in Cyrius.
 
 **Upstream proposal**:
-[`cyrius/docs/proposals/2026-04-19-aarch64-syscall-stdlib.md`](../../../../cyrius/docs/proposals/2026-04-19-aarch64-syscall-stdlib.md)
+[`cyrius/docs/development/archive/2026-04-19-aarch64-syscall-stdlib.md`](../../../../../cyrius/docs/development/archive/2026-04-19-aarch64-syscall-stdlib.md)
 — split `lib/syscalls.cyr` into `syscalls_x86_64_linux.cyr` +
 `syscalls_aarch64_linux.cyr`, dispatch via the existing
 `#ifdef CYRIUS_ARCH_AARCH64` macro. Tracked on the Cyrius
@@ -231,7 +264,7 @@ aarch64 support and the `held` status in CHANGELOG can flip to
 
 ## Related / upstream
 
-- See [2026-04-19-cc5-aarch64-repro.md](archive/2026-04-19-cc5-aarch64-repro.md)
+- See [2026-04-19-cc5-aarch64-repro.md](2026-04-19-cc5-aarch64-repro.md)
   for the historical SIGILL opcode bug — fixed in Cyrius 5.4.8.
 - aarch64 generic syscall table: Linux kernel
   `include/uapi/asm-generic/unistd.h` (source of truth for the

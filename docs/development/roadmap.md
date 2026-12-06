@@ -3,27 +3,32 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.7.9 pin (2.3.17, 2.3.18) — open items
+## Cyrius 6.7.18 pin (2.4.0) — open items
 
-The pin is `cyrius = "6.7.9"`, with the stdlib folds it ships (sakshi 2.5.8,
-patra 1.16.0), named in `[deps].stdlib` since 2.3.18.
+The pin is `cyrius = "6.7.18"`, with the stdlib folds it ships (sakshi 2.5.10,
+patra 1.16.6), named in `[deps].stdlib` since 2.3.18.
 
 - [ ] **The stdlib-name gate does not read `const`.** CI's "No stdlib
       names redeclared" step collects enum members, top-level `var`s and
-      `fn`s only. The 6.7.9 stdlib declares top-level `const`s (22 of its
-      modules, among them the folded sakshi's private `_SK_SYS_*`, math,
-      process and the TLS stack), and a `const` beside a same-name `var` is
-      a hard compile error. Add `const` to the declaration pattern on both
-      sides.
+      `fn`s only. The stdlib declares top-level `const`s (33 of its
+      modules at 6.7.18, 22 at 6.7.9; among them the folded sakshi's
+      private `_SK_SYS_*`, math, process and the TLS stack), and a `const`
+      beside a same-name `var` is a hard compile error. Add `const` to the
+      declaration pattern on both sides.
+- [ ] **The gate covers stdlib folds, not other first-party bundles.**
+      goonj's `DH_SIZE = 88` collided with yukti's `DH_SIZE = 24` in
+      dhvani's unit and corrupted goonj's heap (fixed in goonj 2.3.2; the
+      archived filing is
+      `docs/development/issues/archive/2026-11-08-dh-size-collides-with-goonj.md`).
+      goonj is not a cyrius fold, so the stdlib-name gate could not see
+      it. A cross-bundle scan over the first-party bundles that are
+      included beside yukti (vani, jalwa's tree) would catch the next one
+      before a consumer does.
 
-What is left needs hardware or a macOS host:
+What is left needs a macOS host or an agnos kernel (real aarch64 Linux
+shipped in 2.4.0: 845/845 on a Cortex-A72 Pi 4):
 
-- [ ] **Run `filesystem_usage` on pi (real aarch64).** Under
-      `qemu-aarch64` it now issues `statfs(…) = 0`, and the suite passes
-      797/797, including `fs usage root ok` / `avail > 0`, which failed
-      from 2.3.2 to 2.3.11. A qemu pass is not a hardware pass; see the
-      Cortex-A72 retest under "Held — hardware-bound".
-- [ ] **Run it on ecb (macOS-arm64).** The raw 8/16/24/32 offsets that
+- [ ] **Run the suite on ecb (macOS-arm64).** The raw 8/16/24/32 offsets that
       broke Darwin are gone, but no yukti build has ever run on macOS.
       Both Mach-O builds compile (`CYRIUS_MACHO_ARM=1 cyrius build
       --aarch64`, `CYRIUS_MACHO=1 cyrius build`) with no yukti warning:
@@ -49,7 +54,8 @@ checks (5 of 16 were broken, and a 6th category had no gate at all);
 2.3.7 closed the memory-retention theme; 2.3.8 took the
 untrusted-input correctness batch. These are what remains. All were independently
 re-verified; none is speculative. Everything here is a REPAIR: no item in
-this list adds public surface, so it all belongs in the 2.3.x line.
+this list adds public surface, so it all belongs in patch releases (the 2.3.x line
+then, 2.4.x now).
 
 ### Memory retention — residue after 2.3.7
 
@@ -62,7 +68,7 @@ ownership questions it deliberately did NOT settle:
       per Str). `device_info_new` and the `di_set_*` setters store
       caller-allocated pointers **without copying**, so `device_info_free`
       cannot free them without double-freeing memory the caller may still
-      hold. This is what `enumerate_devices_into(pool)` (2.5.0) is really
+      hold. This is what `enumerate_devices_into(pool)` (2.6.0) is really
       for: it is filed there as an ergonomics idea and is actually the
       ownership model this needs. Retention went 272 -> 88 B/device in
       2.3.7; closing the last 88 needs that API.
@@ -199,7 +205,10 @@ ownership questions it deliberately did NOT settle:
       uid/gid field at all, so `query_permissions` fails closed there
       rather than fabricating 0/0.
 
-## Next minor — 2.4.0: security hardening + prepared statements
+## Next minor — 2.5.0: security hardening + prepared statements
+
+(Planned as 2.4.0 until 2.4.0 became the cyrius 6.7.18 / native aarch64
+minor.)
 
 Second pass on the 2026-04-19 P(-1) audit. Pulls in cyrius
 `lib/security.cyr` Landlock + `lib/random.cyr` getrandom
@@ -226,7 +235,7 @@ opportunity).
       actually blocked at the pin it was written against.
       `patra_exec_prepared` / `patra_query_prepared` round out the
       surface. No upstream dependency remains; this is schedulable
-      work whenever 2.4.0 opens.
+      work whenever 2.5.0 opens.
 
 - [ ] **Public predicates → `: bool`.** 2.3.16 made the private
       mount-safety predicates `: bool`; the public ones
@@ -234,8 +243,17 @@ opportunity).
       `device_info_is_mounted`, … — the predicate-shaped `pub fn`s) change
       their declared return type, which is a surface change, so they wait
       for this minor. The values read the same (0 / 1).
+- [ ] **Public Result-returning fns → `: Result`.** Under cyrius 6.7.18,
+      `cyrius header dist/yukti.cyr` exits 1 with 52 refusals: every
+      public fn that returns `Ok(..)` / `Err(..)` without declaring it
+      (`err_*`, `storage_mount`, `read_toc`, `device_db_open`,
+      `udev_monitor_*`, …). Callers compile and run correctly; cycc
+      already returns the pair in rax:rdx. Only the generated C header,
+      and the fn's declared type, are wrong. cyrius 6.7.12 (D23 / D37)
+      parks this as each fold's own patch. Same shape as the `: bool`
+      item: a declared-type change with the same values.
 
-## Future minor — 2.5.0: device-shape extensions
+## Future minor — 2.6.0: device-shape extensions
 
 - [ ] Container-aware enumeration (host vs container devices)
 - [ ] M.2 / NVMe namespace reporting beyond the single-namespace
@@ -245,37 +263,13 @@ opportunity).
       jalwa / argonaut integration to understand realistic
       consumer patterns.
 
-## Held — hardware-bound
-
-- [ ] **aarch64 native build — runtime SIGILL retest on
-      Cortex-A72** against the current **6.7.5** toolchain.
-      `src/` is cross-build-clean and runtime-correct as of 2.1.4
-      (33 raw-number arch-divergent syscalls migrated to wrappers
-      / `SYS_*` constants; `src/syscalls.cyr` arch-conditional
-      layer + ppoll-uniform poll path; udev local-enum
-      shadowing dropped). The Cortex-A72 Linux SIGILL repro from
-      Cyrius 5.4.6 has still not been re-run — it has now gone
-      un-retested across the whole 5.5.x → 6.6.x arc.
-      Hardware-bound, not a code change.
-
-      Two prerequisites moved since this was written:
-      the backend binary was renamed `cc5_aarch64` →
-      `cycc_aarch64` in Cyrius 6.0, and `scripts/retest-aarch64.sh`
-      probed only the old name — so it exited 2 before doing any
-      work on every 6.x toolchain. Fixed in 2.3.1; the script now
-      accepts either name.
-
-      2.3.2 cleared the prerequisite: the aarch64 suite now reports
-      all 658 assertions instead of 182, so a retest can be believed.
-      See `docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md`
-      and `scripts/retest-aarch64.sh`.
-
 ## Toolchain integration opportunities
 
 Small infrastructure wins. All three were re-verified present
-under the current 6.5.29 pin (2026-08-19, during the 2.3.3 bump)
-— they are available now, not pending an upgrade. Could land in
-any patch slot:
+under the 6.7.18 pin (2026-12-06, during the 2.4.0 bump: `cyrius
+smoke --help`, `cyrius api-surface --help`, `fn test_each` in
+`lib/test.cyr`). They are available now, not pending an upgrade,
+and could land in any patch slot:
 
 - [ ] **`cyrius smoke`** — replaces the manual build-then-run
       dance for `programs/core_smoke.cyr` with the upstream test

@@ -4,9 +4,10 @@
 #   docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md
 #
 # Cross-build every yukti target for aarch64, copy to a real
-# aarch64 host, run each, report pass/fail. First time every
-# target returns 0 is the signal that Cyrius has fixed its
-# aarch64 code emitter and yukti can claim native aarch64.
+# aarch64 host, run each, report pass/fail. Every target first
+# returned 0 on a Cortex-A72 Pi 4 at 2.4.0 (cyrius 6.7.18), which
+# is when yukti began claiming native aarch64 Linux; run it before
+# each release as the hardware regression guard.
 #
 # Usage:
 #   scripts/retest-aarch64.sh [SSH_TARGET]
@@ -136,10 +137,12 @@ ssh_cmd "$SSH_TARGET" "rm -rf $REMOTE_DIR" 2>/dev/null || true
 echo ""
 if [ $fail -eq 0 ]; then
     echo "=== PASS: every aarch64 target ran green on $SSH_TARGET ==="
-    echo "  Ready to promote aarch64 from 'held' to 'shipped' in CHANGELOG."
+    echo "  aarch64 Linux ships (since 2.4.0); this run is its hardware regression guard."
     exit 0
 else
-    echo "=== FAIL: see docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md ==="
-    echo "  cc5_aarch64 codegen still broken. Stay on 2.1.0."
+    echo "=== FAIL: aarch64 regression on $SSH_TARGET ==="
+    echo "  aarch64 Linux ships since 2.4.0, so this is a release blocker. History:"
+    echo "  docs/development/issues/archive/2026-04-19-aarch64-syscall-portability.md"
+    echo "  docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md"
     exit 1
 fi

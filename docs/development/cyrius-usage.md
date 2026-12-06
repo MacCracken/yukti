@@ -4,12 +4,12 @@ How to build, test, bundle, and release Yukti with the Cyrius toolchain.
 This page is the single source of truth for commands; `CLAUDE.md` links
 here instead of duplicating examples.
 
-**Toolchain pin**: 6.7.9 (`cyrius = "6.7.9"` in `cyrius.cyml`).
+**Toolchain pin**: 6.7.18 (`cyrius = "6.7.18"` in `cyrius.cyml`).
 `cyrius` drives the compiler internally (`cycc`, named `cc5` before
 Cyrius 6.0) — never shell out to it directly.
 
 Upgrade notes — **historical record** (5.5.11 → 5.7.48, a full major
-behind the current 6.7.9 pin; retained for the two language gotchas,
+behind the current 6.7.18 pin; retained for the two language gotchas,
 not as current guidance): that arc was mostly stdlib expansion
 (json pretty-print/streaming/pointer in 5.7.40-5.7.42, sandhi
 HTTP/TLS folded into stdlib at 5.7.0, Landlock + getrandom syscall
@@ -76,28 +76,28 @@ per-target number and declines on macOS (-78), Windows and agnos
 yukti issues no raw `syscall()` and declares no `SYS_*` number.
 
 (The yukti-local `sys_stat` shim was dropped at the 6.0.1 bump;
-the stdlib ships `sys_stat` on x86_64 too now.) The aarch64
-cross-build is clean, and the tcyr suite passes 845/845 under
-`qemu-aarch64`. The remaining held aarch64 thread is
-hardware-bound — the full-target retest on real Cortex-A72 has
-not been re-run since the 2.1.4 migration (see
-`docs/development/issues/2026-04-19-aarch64-syscall-portability.md`).
+the stdlib ships `sys_stat` on x86_64 too now.) aarch64 Linux
+ships since 2.4.0. The cross-build is clean, and the tcyr suite
+passes 845/845 under `qemu-aarch64` and on a real Cortex-A72
+(Raspberry Pi 4, `scripts/retest-aarch64.sh pi`; see
+`docs/development/issues/archive/2026-04-19-aarch64-syscall-portability.md`).
 
 ## Dependencies
 
 Resolved by `cyrius deps` into `lib/` (gitignored; symlinks into
 `~/.cyrius/deps/…`). Do **not** re-vendor them by hand.
 
-- **Stdlib modules** (ship with Cyrius 6.7.9), all in `[deps].stdlib`:
+- **Stdlib modules** (ship with Cyrius 6.7.18), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
   `fs`, `tagged`, `process`, `fnptr`, `sakshi`, `chrono`, `args`,
   `freelist`, `patra`, `atomic`, `sync`, `thread_local`
 - **First-party stdlib folds** among them:
-  - `sakshi` 2.5.8 — structured logging
-  - `patra` 1.16.0 — persistent device history (device_db only)
+  - `sakshi` 2.5.10 — structured logging
+  - `patra` 1.16.6 — persistent device history (device_db only)
 
-  sakshi and patra are cyrius's own stdlib: cyrius 6.7.9 ships sakshi
-  2.5.8 and patra 1.16.0 in its `lib/`, byte-identical to those tags, so
+  sakshi and patra are cyrius's own stdlib: cyrius 6.7.18 ships sakshi
+  2.5.10 and patra 1.16.6 in its `lib/`, byte-identical to those tags'
+  `dist/` bundles, so
   yukti names them in `[deps].stdlib` like any stdlib module. Until
   2.3.18 they were `[deps.*]` git deps, and `cyrius distlib` never writes
   a named dep into `dist/yukti.deps` or the bundle's `# Requires` block,
@@ -113,24 +113,24 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~477 KB static ELF; ~157 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti     # userland CLI (~505 KB static ELF; ~117 KB with CYRIUS_DCE=1)
 ```
 
 Zero warnings is the gate. `dead:` lines from DCE are informational —
 they confirm the reachable set is smaller than the linked set.
 
 **aarch64 cross-build** (`cyrius build --aarch64 …`) compiles
-cleanly to an aarch64 ELF. The historical `SIGILL` codegen bug in
-Cyrius 5.4.6's `cc5_aarch64` was fixed upstream in 5.4.8 and
-verified on real Cortex-A72 for `core_smoke`, the three fuzz
-targets, and the main CLI — but the full-target retest, the tcyr
-suite in particular, has not been re-run on hardware since the
-2.1.4 syscall migration, so aarch64 stays **held** pending a
-retest under the current 6.6.6 toolchain. The backend binary was
-renamed `cc5_aarch64` → `cycc_aarch64` in Cyrius 6.0.
-See `docs/development/issues/2026-04-19-aarch64-syscall-portability.md`,
-`docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md`, and
-`scripts/retest-aarch64.sh` (which accepts either backend name).
+cleanly to an aarch64 ELF, and aarch64 Linux **ships** since 2.4.0.
+`scripts/retest-aarch64.sh pi` cross-builds all six targets (the
+CLI, `core_smoke`, the tcyr suite and the three fuzz harnesses),
+runs them on a real aarch64 host and fails on any non-zero exit.
+At 2.4.0 (cyrius 6.7.18) every target was green on a Cortex-A72
+Raspberry Pi 4, with the suite at 845/845. Run it before each
+release as the hardware regression guard. The backend binary was
+renamed `cc5_aarch64` → `cycc_aarch64` in Cyrius 6.0, and the
+script accepts either name. History:
+`docs/development/issues/archive/2026-04-19-aarch64-syscall-portability.md`
+and `docs/development/issues/archive/2026-04-19-cc5-aarch64-repro.md`.
 The CI aarch64 gate is required, not optional — it hard-fails when
 neither `cycc_aarch64` nor `cc5_aarch64` is present in the
 toolchain install.
@@ -163,7 +163,7 @@ hashmap, so CI fails the step on any `undefined function` line.
 Never claim a performance improvement without before/after benchmark
 numbers. The CSV history in `docs/benchmarks/` is the proof.
 
-## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.7.9)
+## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.7.18)
 
 `cyrius distlib` concatenates `[lib] modules` (or `[lib.PROFILE]`) into
 a single self-contained `.cyr` file, stripping `include` directives so

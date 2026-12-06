@@ -139,14 +139,14 @@ surfaces that matter:
   link surface.
 - `cyrius.lock` records SHA-256 hashes of every resolved
   `lib/*.cyr`. CI runs `cyrius deps --verify` on every build.
-- First-party deps only — `sakshi 2.5.8` (logging), `patra 1.16.0`
-  (embedded store), the stdlib folds cyrius 6.7.9 ships (byte-identical
-  to those tags). Since 2.3.18 both are named in `[deps].stdlib` and come
+- First-party deps only — `sakshi 2.5.10` (logging), `patra 1.16.6`
+  (embedded store), the stdlib folds cyrius 6.7.18 ships (byte-identical
+  to those tags' `dist/` bundles). Since 2.3.18 both are named in `[deps].stdlib` and come
   from the toolchain's `lib/`, SHA-pinned in `cyrius.lock` like every
   stdlib module (no git dep, no commit pin). Both share the Yukti
   threat model and are audited on the same cadence.
 - Cyrius stdlib (`alloc`, `str`, `vec`, `hashmap`, `io`, `fs`,
-  `process`, etc.) ships with the toolchain release (6.7.9) and
+  `process`, etc.) ships with the toolchain release (6.7.18) and
   is SHA-pinned by the toolchain installer, not by yukti.
 
 ## Audit Cadence

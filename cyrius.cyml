@@ -5,7 +5,7 @@ description = "Device abstraction — USB, optical, block, GPU, network, udev ho
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/yukti"
 language = "cyrius"
-cyrius = "6.7.9"
+cyrius = "6.7.18"
 
 [build]
 entry = "src/main.cyr"
@@ -51,7 +51,7 @@ modules = [
 ]
 
 # sakshi and patra are cyrius stdlib folds: the pinned toolchain's lib/ carries
-# them (6.7.9: sakshi 2.5.8, patra 1.16.0, byte-identical to those tags), so
+# them (6.7.18: sakshi 2.5.10, patra 1.16.6, byte-identical to those tags), so
 # they are named here like any stdlib module, not as `[deps.*]` git deps.
 # `cyrius distlib` never writes a named dep into dist/yukti.deps or the
 # bundle's `# Requires` block, so while they were `[deps.*]` the bundle called

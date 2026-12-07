@@ -113,7 +113,7 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~534 KB static ELF; ~134 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti     # userland CLI (~538 KB static ELF; ~134 KB with CYRIUS_DCE=1)
 ```
 
 Zero warnings is the gate. `dead:` lines from DCE are informational —
@@ -138,7 +138,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1091 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1106 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

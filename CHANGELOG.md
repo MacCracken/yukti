@@ -15,23 +15,24 @@ found three things 2.4.0 could not do at all, and all three are fixed:
 - mount a pressed CD/DVD;
 - mount any NFS share.
 
-34 of the 45 MEDIUM findings are fixed, part of 2 more, and 28 LOW / INFO.
+38 of the 45 MEDIUM findings are fixed, part of 2 more, and 29 LOW / INFO.
 Every fix has a regression test that fails on the 2.4.0 code. The fixes
 include:
 - mounts looked up by device number, not a source string any FUSE user can
   forge;
 - an eject that resolves the real disk and unmounts all of it first;
 - GPT checked the way the kernel's `efi.c` checks it;
-- 4Kn disks, logical partitions and CD-Extra.
+- 4Kn disks, logical partitions and CD-Extra;
+- a hotplug monitor that no longer keeps ~2.3 KB per uevent nobody receives.
 
 Public functions that return a `Result` now declare it, and a CI gate keeps it
 that way.
 
 Verification:
 
-- **Tests:** 1091/1091 in `yukti.tcyr` (246 new assertions), plus 15/15 in
+- **Tests:** 1106/1106 in `yukti.tcyr` (261 new assertions), plus 15/15 in
   `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
-  Also 1091/1091 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
+  Also 1106/1106 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
   Each fix's assertions were run against the source before it:
   - classification: 18 fail;
   - partition tables: 4 fail, and the FIFO case hangs;
@@ -50,37 +51,40 @@ Verification:
 
   | Target | 2.4.0 | 2.4.1 |
   |---|---:|---:|
-  | Linux x86_64, DCE | 119,408 | 136,984 |
-  | Linux x86_64 | 516,720 | 546,584 |
-  | Linux aarch64 | 618,912 | 685,640 |
-  | agnos, DCE | 118,976 | 136,488 |
-  | Windows | 631,296 | 666,112 |
+  | Linux x86_64, DCE | 119,408 | 136,992 |
+  | Linux x86_64 | 516,720 | 550,688 |
+  | Linux aarch64 | 618,912 | 685,648 |
+  | agnos, DCE | 118,976 | 136,496 |
+  | Windows | 631,296 | 670,208 |
 - **Retention** per call (bump heap, measured in one binary):
   - `find_mount_in`, a miss over 28 lines: 14,552 → 0 B;
-  - `network_list_mounted`: ~11.6 KB → 152 B.
+  - `network_list_mounted`: ~11.6 KB → 152 B;
+  - the monitor, per uevent nobody receives: ~2,350 → 0 B;
+  - the monitor, per delivered uevent: ~2,350 → 1,480 B;
+  - `parse_uevent`: 1,832 → 1,064 B.
+
+  End to end through a real netlink socket, with 360 kernel uevents in a
+  private user + network namespace: 0–2 B per uevent, against ~728 B on the
+  heap path.
 - **Benchmarks:** 46 benchmarks, 6 interleaved runs per side against the 2.4.0
-  binary. The geometric-mean ratio, 2.4.1 / 2.4.0, is 0.986. These ranges do
-  not overlap:
+  binary, on the final code. The geometric-mean ratio, 2.4.1 / 2.4.0, is
+  0.996. Absolute times in that run were ~2.5x slower on BOTH sides, so the
+  machine was loaded. The ratios below hold in it and in the quiet run before
+  the monitor change (geometric mean 0.986), and their ranges do not overlap:
   - Faster:
-    - `storage/find_mount_in`: 2,672 → 766 ns
-    - `storage/find_mount_in_miss`: 4,862 → 1,056 ns
-
-    Lines are matched in place, with nothing allocated per line.
+    - `storage/find_mount_in` 0.29x;
+    - `storage/find_mount_in_miss` 0.22x (matched in place, nothing
+      allocated per line);
+    - `udev/parse_uevent` 0.79x (one copy of the message, not one per
+      part).
   - Costs of the fixes:
-    - `udev/classify_usb`: 189 → 501 ns
-    - `udev/classify_dm`: 460 → 736 ns
-    - `udev/classify_and_extract`: 670 → 978 ns
-
-    All three come from the kernel-facts checks, once per hotplug event.
-    `serialization/device_info_json` goes 2,022 → 2,386 ns from the RFC 8259
-    escaper. `storage/validate_mount_deep` goes 427 → 468 ns from the `.` /
-    trailing-`/` checks, and `storage/filesystem_parse_unknown` 594 → 644 ns
-    from the `ntfs3` name.
-  - Not attributed: `device_id/create` 47 → 57 ns, `device_id/eq`
-    119 → 138 ns and `optical/detect_disc_type_dvd` / `_bluray` (+10–12%) got
-    slower; `storage/mount_options_create` 65 → 52 ns and `udev/parse_uevent`
-    1,578 → 1,305 ns got faster. None of those functions changed, so this is
-    layout, as in 2.4.0.
+    - `udev/classify_usb` 2.25x and `udev/classify_dm` 1.47x: the
+      kernel-facts checks, ~0.3-0.6 us once per hotplug event;
+    - `serialization/device_info_json` 1.31x: the RFC 8259 escaper;
+    - `storage/validate_mount_deep` +9%: the `.` / trailing-`/` checks.
+  - Not attributed: `device_id/eq` (1.16-1.40x slower) and
+    `storage/mount_options_create` (0.80x faster). Neither function changed,
+    so this is layout, as in 2.4.0.
 
 ### Fixed
 
@@ -166,6 +170,17 @@ Verification:
   logicals are reported from index 4 (sda5).
 - **CD-Extra (I118).** The last audio track before a data session ends at
   the 11,400-sector session gap; it was ~152 s too long.
+- **The monitor's per-event retention (I191 / I192 / I193 / I200).** Every
+  uevent kept ~2.3 KB on the bump heap for good, delivered or not, and most
+  are never delivered: other subsystems, no device node, the class filter.
+  - The run loop now parses into one reusable arena, judges delivery without
+    allocating, and resets the arena for an event nobody will receive.
+  - A delivered event is copied to the heap first, so a listener may still
+    keep it (2.3.7's contract).
+  - `parse_uevent` copies the message once and cuts keys and values in place.
+  - `classify_device` allocates nothing.
+- **Uevent header rule (I194).** A header-less message whose first property
+  had an `@` in its value was taken for the `ACTION@DEVPATH` header.
 - **28 LOW / INFO fixes**, listed in the audit report. Among them:
   - USB optical drives classified as optical (I180);
   - no double close of the monitor descriptor (I201);
@@ -230,6 +245,8 @@ Verification:
 - A failed `storage_mount` / `network_mount` removes the mount-point
   directory it created.
 - `network_mount` refuses a port outside 1..65535.
+- `parse_uevent`'s Strs (values, paths) share one copy of the message,
+  instead of one copy each. They are read-only in every yukti path.
 - Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
 
 ## [2.4.0] - 2026-12-06

@@ -3586,6 +3586,98 @@ fn test_low_batch_mount_cleanup() {
     return 0;
 }
 
+# ===================================================================
+# 2.4.1: the monitor's scratch arena (audit I191 / I192 / I193 / I200)
+# and the parser's header rule (I194)
+# ===================================================================
+
+var _sa_kept = 0;
+fn _sa_listener(ev) { _sa_kept = ev; return 0; }
+
+fn _sa_mon(filter) {
+    var mon = alloc(32);
+    store64(mon + 0, 0 - 1);
+    store64(mon + 8, 0);
+    store64(mon + 16, filter);
+    store64(mon + 24, 0);
+    return mon;
+}
+
+fn test_monitor_scratch_arena() {
+    test_group("monitor scratch arena");
+    fl_init();
+    var ar = arena_allocator_growable(16384);
+    var opt = vec_new();
+    vec_push(opt, DC_OPTICAL);
+    var mon_opt = _sa_mon(opt);
+
+    # A USB-stick event against an optical filter: nobody receives it, and
+    # after warm-up it leaves nothing on the heap (it left ~2.3 KB).
+    for (var w = 0; w < 8; w = w + 1) {
+        _ku_usb_disk();
+        _udev_handle_scratch_event(mon_opt, &_sa_listener, _parse_uevent_a(ar, _ku_buf, _ku_len), ar);
+    }
+    var before = alloc_used();
+    for (var i = 0; i < 100; i = i + 1) {
+        _udev_handle_scratch_event(mon_opt, &_sa_listener, _parse_uevent_a(ar, _ku_buf, _ku_len), ar);
+    }
+    assert_eq((alloc_used() - before) / 100, 0, "a filtered-out uevent retains nothing");
+
+    # Delivered: the listener may keep the event, and what it points to must
+    # outlive the arena reset and the next event parsed into the arena.
+    var mon_all = _sa_mon(0);
+    _sa_kept = 0;
+    _ku_usb_disk();
+    var got = _udev_handle_scratch_event(mon_all, &_sa_listener, _parse_uevent_a(ar, _ku_buf, _ku_len), ar);
+    assert_eq(got, 1, "an unfiltered event is delivered");
+    assert(_sa_kept != 0, "the listener saw it");
+    var first = _sa_kept;
+    # The next event is parsed into the same (reset) arena, over the first
+    # one's bytes. It is an optical media change, so the optical filter
+    # delivers it.
+    _ku_change("DISK_MEDIA_CHANGE=1");
+    var got2 = _udev_handle_scratch_event(mon_opt, &_sa_listener, _parse_uevent_a(ar, _ku_buf, _ku_len), ar);
+    assert_eq(got2, 1, "the optical media change passes the optical filter");
+    if (first != 0) {
+        assert(str_eq_cstr(de_dev_path(first), "/dev/sdb"), "a kept event survives the arena reset");
+        var fi = de_device_info(first);
+        if (fi != 0) { assert_eq(di_class(fi), DC_USB_STORAGE, "and so does its DeviceInfo"); }
+    }
+    if (_sa_kept != 0) {
+        assert(str_eq_cstr(de_dev_path(_sa_kept), "/dev/sr0"), "the second event is its own");
+    }
+    return 0;
+}
+
+fn test_parse_uevent_header_rule() {
+    # I194: a header-less message whose first KEY=VALUE has an '@' in it.
+    if (_ku_buf == 0) { _ku_buf = alloc(4096); }
+    _ku_len = 0;
+    _ku_add("ID_SERIAL=user@host");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/virtual/block/loop9");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=7");
+    var e = _ku_parse();
+    assert(e != 0, "header-less uevent parses");
+    if (e != 0) {
+        assert(str_eq_cstr(ue_action(e), "add"), "action from ACTION=, not from the '@'");
+        assert(str_eq_cstr(ue_sys_path(e), "/sys/devices/virtual/block/loop9"), "devpath from DEVPATH=");
+        var serial = udev_event_property(e, "ID_SERIAL");
+        assert(serial != 0, "the '@' value is an ordinary property");
+        if (serial != 0) { assert(str_eq_cstr(serial, "user@host"), "and keeps its value"); }
+        var major = udev_event_property(e, "MAJOR");
+        if (major != 0) { assert(str_eq_cstr(major, "7"), "keys cut in place still look up"); }
+    }
+    # The ordinary header form is unchanged.
+    var u = _ku_usb_disk();
+    if (u != 0) {
+        assert(str_eq_cstr(ue_action(u), "add"), "header action");
+        assert(str_eq_cstr(ue_dev_path(u), "/dev/sdb"), "dev path from DEVNAME");
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -3740,6 +3832,8 @@ fn main() {
     test_low_batch_udev();
     test_low_batch_media();
     test_low_batch_mount_cleanup();
+    test_monitor_scratch_arena();
+    test_parse_uevent_header_rule();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();

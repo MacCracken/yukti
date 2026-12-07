@@ -207,20 +207,15 @@ ownership questions it deliberately did NOT settle:
 
 ## Next patches — 2.4.x: the 2026-12-06 audit residue
 
-Most of the audit's MEDIUM residue landed in 2.4.1's second pass. That covers
-mount lookup by device number, eject, GPT integrity, 4Kn, logical partitions,
-CD-Extra and per-call retention. Still open (`docs/audit/2026-12-06-audit.md`):
+Most of the audit's MEDIUM residue landed in 2.4.1's second and third passes.
+That covers mount lookup by device number, eject, GPT integrity, 4Kn, logical
+partitions, CD-Extra, per-call retention, and the monitor's per-event scratch
+arena. Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **The monitor's ~2 KB per uevent (I191 / I192 / I193 / I200).** Thread
-      one per-event arena (`arena_allocator`, reset after the listener
-      returns) through `parse_uevent` → `udev_event_to_device_event` →
-      `device_info_from_udev`, using the stdlib's `_a` collections
-      (`map_new_a`, `str_from_a`, `str_split_a`, ...). 2.3.7's contract already
-      says nothing from the event outlives the callback.
 - [ ] **`filesystem_usage` in `f_frsize` units (I148 / I149)**, once the
       stdlib names `STATFS_FRSIZE`: cyrius
       `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`.
-- [ ] **The 158 LOW / INFO findings** in the audit's appendix: stale
+- [ ] **The 157 LOW / INFO findings** in the audit's appendix: stale
       comments and docs, gate gaps, and defence-in-depth items.
 
 ## Next minor — 2.5.0: security hardening + prepared statements
@@ -290,6 +285,11 @@ opportunity).
 - [ ] **`LinuxDeviceManager` ownership — audit I092.** The manager caches
       the DeviceInfo pointers `linux_dm_enumerate` returns, so a caller
       that frees them (the 2.3.7 contract) leaves `linux_dm_get` dangling.
+- [ ] **Listener contract: copy what you keep.** The monitor's scratch arena
+      (2.4.1) drops undelivered uevents for free. A delivered one is copied to
+      the heap (1,480 B) because 2.3.7 lets a listener keep it. With "the
+      listener copies what it keeps" as the contract, the loop could deliver
+      from the arena and reset after the callback.
 - [ ] **`mount_options_set_options` setter — audit I160.** 2.4.1 honours
       the options string at offset 16 (VFS words to `MS_*`, the rest as
       mount data), but the only way to set it is a raw store.

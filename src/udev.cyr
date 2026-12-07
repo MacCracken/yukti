@@ -126,10 +126,10 @@ fn _yk_has_usb_component(p): bool {
 }
 
 fn _yk_block_kernel_class(event, dev_type): i64 {
-    var is_disk = str_eq_cstr(dev_type, "disk");
-    var is_part = str_eq_cstr(dev_type, "partition");
-    if (is_disk == 0) {
-        if (is_part == 0) { return DC_UNKNOWN; }
+    var is_disk = _yk_str_is(dev_type, "disk");
+    var is_part = _yk_str_is(dev_type, "partition");
+    if (is_disk == false) {
+        if (is_part == false) { return DC_UNKNOWN; }
     }
 
     var dev_path = ue_dev_path(event);
@@ -170,17 +170,21 @@ fn _yk_block_kernel_class(event, dev_type): i64 {
 # classify_device — determine DeviceClass from udev properties
 # ---------------------------------------------------------------------------
 
+# s equals cstr; false when s is 0. 2.4.1: classify_device allocated an
+# empty placeholder Str for an absent ID_BUS / DEVTYPE on every call.
+fn _yk_str_is(s, cstr): bool {
+    if (s == 0) { return false; }
+    if (str_eq_cstr(s, cstr)) { return true; }
+    return false;
+}
+
 pub fn classify_device(event) {
     var bus = udev_event_property(event, "ID_BUS");
-    if (bus == 0) { bus = str_from(""); }
-
     var dev_type = ue_dev_type(event);
-    if (dev_type == 0) { dev_type = str_from(""); }
-
     var subsystem = ue_subsystem(event);
 
     # 2.4.1: kernel facts first; see _yk_block_kernel_class.
-    if (str_eq_cstr(subsystem, "block")) {
+    if (_yk_str_is(subsystem, "block")) {
         var kernel_class = _yk_block_kernel_class(event, dev_type);
         if (kernel_class != DC_UNKNOWN) { return kernel_class; }
     }
@@ -188,29 +192,29 @@ pub fn classify_device(event) {
     # Optical drive. 2.4.1 (audit I180): checked BEFORE the USB branch, or a
     # USB DVD writer (ID_BUS=usb and ID_CDROM=1) was usb-storage and lost
     # its tray-control and media-change caps.
-    if (str_eq_cstr(subsystem, "block")) {
+    if (_yk_str_is(subsystem, "block")) {
         var cdrom = udev_event_property(event, "ID_CDROM");
         if (cdrom != 0) { return DC_OPTICAL; }
     }
 
     # USB storage
-    if (str_eq_cstr(bus, "usb")) {
-        if (str_eq_cstr(dev_type, "disk")) { return DC_USB_STORAGE; }
-        if (str_eq_cstr(dev_type, "partition")) { return DC_USB_STORAGE; }
+    if (_yk_str_is(bus, "usb")) {
+        if (_yk_str_is(dev_type, "disk")) { return DC_USB_STORAGE; }
+        if (_yk_str_is(dev_type, "partition")) { return DC_USB_STORAGE; }
     }
 
     # SD card
-    if (str_eq_cstr(bus, "mmc")) { return DC_SD_CARD; }
+    if (_yk_str_is(bus, "mmc")) { return DC_SD_CARD; }
     var flash_sd = udev_event_property(event, "ID_DRIVE_FLASH_SD");
     if (flash_sd != 0) { return DC_SD_CARD; }
 
     # Block device subtypes
-    if (str_eq_cstr(subsystem, "block")) {
+    if (_yk_str_is(subsystem, "block")) {
         var sys_path = ue_sys_path(event);
         if (str_contains_cstr(sys_path, "/dm-")) { return DC_DEVICE_MAPPER; }
         if (str_contains_cstr(sys_path, "/loop")) { return DC_LOOP; }
-        if (str_eq_cstr(dev_type, "disk")) { return DC_BLOCK_INTERNAL; }
-        if (str_eq_cstr(dev_type, "partition")) { return DC_BLOCK_INTERNAL; }
+        if (_yk_str_is(dev_type, "disk")) { return DC_BLOCK_INTERNAL; }
+        if (_yk_str_is(dev_type, "partition")) { return DC_BLOCK_INTERNAL; }
     }
 
     # Audio devices (2.2.1: SUBSYSTEM=sound, filtered to PCM endpoints).
@@ -219,7 +223,7 @@ pub fn classify_device(event) {
     # for vani's adapter. The /pcmC substring check is the cheap form
     # of the full filename grammar (see audio.cyr's _audio_parse_pcm_name
     # for the strict version used by the enumerator).
-    if (str_eq_cstr(subsystem, "sound")) {
+    if (_yk_str_is(subsystem, "sound")) {
         var sound_dev_path = ue_dev_path(event);
         if (sound_dev_path != 0) {
             if (str_contains_cstr(sound_dev_path, "/pcmC")) { return DC_AUDIO; }
@@ -644,94 +648,130 @@ pub fn enumerate_devices(sysfs_root): Result {
 # ---------------------------------------------------------------------------
 
 pub fn parse_uevent(buf, len) {
-    if (len == 0) { return 0; }
+    return _parse_uevent_a(default_alloc(), buf, len);
+}
 
-    var action = str_from("");
-    var devpath = str_from("");
-    var subsystem = str_from("");
+# Index of byte b in [p, p + n), or -1.
+fn _yk_index_byte(p, n, b): i64 {
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(p + i) == b) { return i; }
+    }
+    return 0 - 1;
+}
+
+# parse_uevent with its memory from allocator `a` (2.4.1, audit I191 /
+# I192 / I193 / I200). The message is copied ONCE and cut in place: each
+# part is already NUL-terminated, and the '=' after a key is overwritten
+# with a NUL to end the key. Values are 16-byte Str headers into that copy.
+# The old parser copied every part, then each key, each value and each key
+# again as a cstr: ~1.8 KB per event, kept for good on the bump heap. The
+# run loop passes a scratch arena it resets for events nobody receives.
+#
+# The first part is the "ACTION@DEVPATH" header only when its '@' comes
+# before any '=' (2.4.1, audit I194: a header-less message whose first
+# KEY=VALUE had an '@' in its value was taken for the header).
+fn _parse_uevent_a(a, buf, len): i64 {
+    if (len <= 0) { return 0; }
+    var raw = alloc_via(a, len + 1);
+    if (raw == 0) { return 0; }
+    memcpy(raw, buf, len);
+    store8(raw + len, 0);
+
+    var action = 0;
+    var devpath = 0;
+    var subsystem = 0;
     var devtype = 0;
-    var props = map_new();
+    var props = map_new_a(a);
+    if (props == 0) { return 0; }
 
-    # Split on null bytes
     var start = 0;
     var first_part = 1;
-
     for (var i = 0; i <= len; i = i + 1) {
         var is_end = 0;
-        if (i == len) { is_end = 1; }
-        if (is_end == 0) {
-            if (load8(buf + i) == 0) { is_end = 1; }
-        }
-
-        if (is_end) {
-            var part_len = i - start;
-            if (part_len > 0) {
-                var part = str_from_buf(buf + start, part_len);
-
-                if (first_part) {
-                    # Check for action@devpath header
-                    var at_idx = str_index_of(part, 64);
-                    if (at_idx >= 0) {
-                        action = str_substr(part, 0, at_idx);
-                        devpath = str_substr(part, at_idx + 1, str_len(part));
-                        first_part = 0;
-                        start = i + 1;
-                        continue;
-                    }
+        if (i == len) { is_end = 1; } else { if (load8(raw + i) == 0) { is_end = 1; } }
+        if (is_end == 1) {
+            var plen = i - start;
+            if (plen > 0) {
+                var p = raw + start;
+                var eq = _yk_index_byte(p, plen, 61);   # '='
+                var handled = 0;
+                if (first_part == 1) {
                     first_part = 0;
+                    var at = _yk_index_byte(p, plen, 64);   # '@'
+                    if (at >= 0) {
+                        var header = 0;
+                        if (eq < 0) { header = 1; } elif (at < eq) { header = 1; }
+                        if (header == 1) {
+                            action = str_new_a(a, p, at);
+                            devpath = str_new_a(a, p + at + 1, plen - at - 1);
+                            handled = 1;
+                        }
+                    }
                 }
-
-                # Parse KEY=VALUE
-                var eq_idx = str_index_of(part, 61);
-                if (eq_idx >= 0) {
-                    var key = str_substr(part, 0, eq_idx);
-                    var val = str_substr(part, eq_idx + 1, str_len(part));
-
-                    if (str_eq_cstr(key, "ACTION")) { action = val; }
-                    elif (str_eq_cstr(key, "DEVPATH")) { devpath = val; }
-                    elif (str_eq_cstr(key, "SUBSYSTEM")) { subsystem = val; }
-                    elif (str_eq_cstr(key, "DEVTYPE")) { devtype = val; }
-                    else { map_set(props, str_cstr(key), val); }
+                if (handled == 0) {
+                    if (eq >= 0) {
+                        var val = str_new_a(a, p + eq + 1, plen - eq - 1);
+                        if (_yk_bytes_eq_cstr(p, eq, "ACTION")) { action = val; }
+                        elif (_yk_bytes_eq_cstr(p, eq, "DEVPATH")) { devpath = val; }
+                        elif (_yk_bytes_eq_cstr(p, eq, "SUBSYSTEM")) { subsystem = val; }
+                        elif (_yk_bytes_eq_cstr(p, eq, "DEVTYPE")) { devtype = val; }
+                        else {
+                            store8(p + eq, 0);   # the key ends here
+                            map_set_a(a, props, p, val);
+                        }
+                    }
                 }
             }
             start = i + 1;
         }
     }
 
-    # Observability (audit finding LOW-5): log malformed uevents
-    # instead of silently returning 0. A burst of these during an
-    # incident is a signal worth chasing — forged messages, kernel
-    # emitting partial events under OOM, etc.
+    if (action == 0) {
+        sakshi_warn("uevent: empty ACTION", 20);
+        return 0;
+    }
     if (str_len(action) == 0) {
         sakshi_warn("uevent: empty ACTION", 20);
+        return 0;
+    }
+    if (devpath == 0) {
+        sakshi_warn("uevent: empty DEVPATH", 21);
         return 0;
     }
     if (str_len(devpath) == 0) {
         sakshi_warn("uevent: empty DEVPATH", 21);
         return 0;
     }
+    # Callers compare the subsystem without a null check: an absent one is "".
+    if (subsystem == 0) { subsystem = str_new_a(a, raw + len, 0); }
 
-    # Derive dev_path from DEVNAME property
+    # Derive dev_path from DEVNAME ("/dev/" + DEVNAME unless absolute)
     var dev_path = 0;
     var devname = map_get(props, "DEVNAME");
     if (devname != 0) {
         if (load8(str_data(devname)) == 47) {
             dev_path = devname;
         } else {
-            var sb = str_builder_new();
-            str_builder_add_cstr(sb, "/dev/");
-            str_builder_add_str(sb, devname);
-            dev_path = str_builder_build(sb);
+            dev_path = _yk_str_join_a(a, "/dev/", devname);
         }
     }
 
     # Build sys_path: /sys<devpath>
-    var sp_sb = str_builder_new();
-    str_builder_add_cstr(sp_sb, "/sys");
-    str_builder_add_str(sp_sb, devpath);
-    var sys_path = str_builder_build(sp_sb);
+    var sys_path = _yk_str_join_a(a, "/sys", devpath);
 
     return udev_event_new(action, sys_path, dev_path, subsystem, devtype, props);
+}
+
+# prefix_cstr + s as a NUL-terminated Str from allocator a.
+fn _yk_str_join_a(a, prefix_cstr, s): i64 {
+    var pn = strlen(prefix_cstr);
+    var sn = str_len(s);
+    var d = alloc_via(a, pn + sn + 1);
+    if (d == 0) { return 0; }
+    memcpy(d, prefix_cstr, pn);
+    memcpy(d + pn, str_data(s), sn);
+    store8(d + pn + sn, 0);
+    return str_new_a(a, d, pn + sn);
 }
 
 # ---------------------------------------------------------------------------
@@ -871,6 +911,11 @@ pub fn udev_monitor_with_filter(filter_vec): Result {
 }
 
 pub fn udev_monitor_poll(mon, timeout_ms): Result {
+    return _udev_monitor_poll_a(mon, timeout_ms, default_alloc());
+}
+
+# udev_monitor_poll with the event parsed into allocator `a` (2.4.1).
+fn _udev_monitor_poll_a(mon, timeout_ms, a): Result {
     var fd = load64(mon);
 
     # struct pollfd: { int fd, short events, short revents }
@@ -928,7 +973,7 @@ pub fn udev_monitor_poll(mon, timeout_ms): Result {
     var src_pid = load32(&src_addr + 4);
     if (src_pid != 0) { return Ok(0); }
 
-    var uevent = parse_uevent(&buf, n);
+    var uevent = _parse_uevent_a(a, &buf, n);
     return Ok(uevent);
 }
 
@@ -1028,12 +1073,120 @@ fn _udev_handle_event(mon, listener_fn, uevent) {
 # partition-scan loop in this same file after one iteration, and the trigger
 # was never isolated. A monitor loop that silently stops iterating would be
 # far worse than the leak this release fixes.
+# ---------------------------------------------------------------------------
+# The run loop's scratch arena (2.4.1, audit I191 / I192 / I193 / I200)
+# ---------------------------------------------------------------------------
+#
+# Every uevent the loop received used to leave ~2.3 KB on the bump heap for
+# good, including the events nobody receives: uevents of other subsystems,
+# events with no device node, class-filtered ones, changes that are not a
+# media change. Those are most of the stream.
+#
+# Now each one is parsed into one reusable arena and judged by
+# _udev_event_wanted, which allocates nothing. One nobody will receive is
+# dropped by resetting the arena. One that will be delivered is copied to
+# the heap first (_udev_event_promote) and handled exactly as before, so the
+# 2.3.7 contract stands: a listener may keep a delivered event, and
+# everything it points to stays valid. Single-threaded processes only: with
+# a thread running (`_threads_active`) the loop uses the heap path.
+
+var _udev_scratch_al = 0;
+
+fn _udev_scratch(): i64 {
+    if (_udev_scratch_al == 0) { _udev_scratch_al = arena_allocator_growable(16384); }
+    return _udev_scratch_al;
+}
+
+# Would _udev_handle_event deliver this event? The action and device-node
+# rules of udev_event_to_device_event, then the class filter. Allocates
+# nothing (classify_device reads sysfs only for an mmcblk node).
+fn _udev_event_wanted(mon, ue): bool {
+    var action = ue_action(ue);
+    var kind_ok = false;
+    if (_yk_str_is(action, "add")) { kind_ok = true; }
+    if (_yk_str_is(action, "remove")) { kind_ok = true; }
+    if (_yk_str_is(action, "change")) {
+        if (_udev_is_media_change(ue)) { kind_ok = true; }
+    }
+    if (kind_ok == false) { return false; }
+    if (ue_dev_path(ue) == 0) { return false; }
+    var filter = load64(mon + 16);
+    if (filter == 0) { return true; }
+    var class = classify_device(ue);
+    var flen = vec_len(filter);
+    for (var i = 0; i < flen; i = i + 1) {
+        if (vec_get(filter, i) == class) { return true; }
+    }
+    return false;
+}
+
+fn _yk_str_dup(s): i64 {
+    if (s == 0) { return 0; }
+    return str_clone(s);
+}
+
+fn _yk_cstr_dup(c): i64 {
+    var n = strlen(c);
+    var d = alloc(n + 1);
+    memcpy(d, c, n);
+    store8(d + n, 0);
+    return d;
+}
+
+# A deep copy of a uevent on the default heap: its Strs, and its property
+# map with every key and value.
+fn _udev_event_promote(ue): i64 {
+    var props = 0;
+    var src = ue_properties(ue);
+    if (src != 0) {
+        props = map_new();
+        var keys = map_keys(src);
+        var nk = vec_len(keys);
+        for (var i = 0; i < nk; i = i + 1) {
+            var k = vec_get(keys, i);
+            map_set(props, _yk_cstr_dup(k), _yk_str_dup(map_get(src, k)));
+        }
+    }
+    return udev_event_new(_yk_str_dup(ue_action(ue)), _yk_str_dup(ue_sys_path(ue)),
+      _yk_str_dup(ue_dev_path(ue)), _yk_str_dup(ue_subsystem(ue)),
+      _yk_str_dup(ue_dev_type(ue)), props);
+}
+
+# The per-event body for an event parsed into the scratch arena `a`.
+# Returns 1 if the listener received it.
+fn _udev_handle_scratch_event(mon, listener_fn, ue, a): i64 {
+    if (ue == 0) {
+        reset_via(a);
+        return 0;
+    }
+    if (_udev_event_wanted(mon, ue) == false) {
+        udev_event_free(ue);
+        reset_via(a);
+        return 0;
+    }
+    var heap_ue = _udev_event_promote(ue);
+    udev_event_free(ue);
+    reset_via(a);
+    return _udev_handle_event(mon, listener_fn, heap_ue);
+}
+
 pub fn udev_monitor_run(mon, listener_fn): Result {
     sakshi_span_enter("udev_monitor", 12);
     while (udev_monitor_is_running(mon)) {
-        var r_tag, r = udev_monitor_poll(mon, 500);
-        if (is_ok(r_tag)) {
-            _udev_handle_event(mon, listener_fn, r);
+        var a = 0;
+        if (_threads_active == 0) { a = _udev_scratch(); }
+        if (a == 0) {
+            var r_tag, r = udev_monitor_poll(mon, 500);
+            if (is_ok(r_tag)) {
+                _udev_handle_event(mon, listener_fn, r);
+            }
+        } else {
+            var s_tag, sv = _udev_monitor_poll_a(mon, 500, a);
+            if (is_ok(s_tag)) {
+                _udev_handle_scratch_event(mon, listener_fn, sv, a);
+            } else {
+                reset_via(a);
+            }
         }
     }
     sakshi_span_exit();

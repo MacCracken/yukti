@@ -211,7 +211,7 @@ arena. A fourth pass worked around the three upstream bugs: sakshi's TSC exit,
 `STATFS_FRSIZE`, and the fd-based mount API, via the `/proc/self/fd` pin.
 Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **The 71 LOW / INFO findings** in the audit's appendix: stale
+- [ ] **The 58 LOW / INFO findings** in the audit's appendix (33 marked 2.5.0, 24 later, 1 upstream): stale
       comments and docs, gate gaps, and defence-in-depth items.
 
 ## Next minor — 2.5.0: security hardening + prepared statements

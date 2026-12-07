@@ -15,7 +15,7 @@ found three things 2.4.0 could not do at all, and all three are fixed:
 - mount a pressed CD/DVD;
 - mount any NFS share.
 
-42 of the 45 MEDIUM findings are fixed, part of 1 more, and 115 LOW / INFO.
+42 of the 45 MEDIUM findings are fixed, part of 1 more, and 128 LOW / INFO.
 Three of them were upstream bugs, sakshi's and the stdlib's; they are worked
 around here rather than left waiting for a fold.
 Every fix has a regression test that fails on the 2.4.0 code. The fixes
@@ -32,11 +32,12 @@ that way.
 
 Verification:
 
-- **Tests:** 1181/1181 in `yukti.tcyr` (336 new assertions), plus 15/15 in
+- **Tests:** 1199/1199 in `yukti.tcyr` (354 new assertions), plus 15/15 in
   `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
-  Also 1181/1181 with `CYRIUS_DCE=1`, under `qemu-aarch64`, under
-  `qemu-x86_64` (no invariant TSC), and on the Pi 4. The three fuzz harnesses
-  assert invariants and known answers.
+  Also 1199/1199 with `CYRIUS_DCE=1`, under `qemu-aarch64`, under
+  `qemu-x86_64` (no invariant TSC), and on the Pi 4. Under the poison
+  allocator: 1188/1188, with the recycling assertions compiled out. The
+  three fuzz harnesses assert invariants and known answers.
   Each fix's assertions were run against the source before it:
   - classification: 18 fail;
   - partition tables: 4 fail, and the FIFO case hangs;
@@ -55,11 +56,11 @@ Verification:
 
   | Target | 2.4.0 | 2.4.1 |
   |---|---:|---:|
-  | Linux x86_64, DCE | 119,408 | 137,608 |
-  | Linux x86_64 | 516,720 | 559,496 |
-  | Linux aarch64 | 618,912 | 686,272 |
-  | agnos, DCE | 118,976 | 137,112 |
-  | Windows | 631,296 | 679,936 |
+  | Linux x86_64, DCE | 119,408 | 137,720 |
+  | Linux x86_64 | 516,720 | 559,608 |
+  | Linux aarch64 | 618,912 | 686,376 |
+  | agnos, DCE | 118,976 | 137,224 |
+  | Windows | 631,296 | 681,984 |
 - **Retention** per call (bump heap, measured in one binary):
   - `find_mount_in`, a miss over 28 lines: 14,552 → 0 B;
   - `network_list_mounted`: ~11.6 KB → 152 B;
@@ -208,6 +209,14 @@ Verification:
     `/proc/self/fd/<leaf>` (util-linux 2.42.4's fix).
   - This works around the stdlib wrapping no fd-based mount API.
 - **28 LOW / INFO fixes**, listed in the audit report.
+- **13 more (sixth pass)**, listed in the audit report:
+  - the mount denylist covers `/run`'s system subtrees, `/lib32`, `/libx32`
+    and `/efi` (I152);
+  - a poison build sees DeviceInfo lifetimes, and CI runs the suite
+    poisoned (I236–I238);
+  - devices carry a detection time (I061);
+  - read_toc is documented as CD-only (I117);
+  - the partition fuzz harness no longer writes past its own buffer (I037).
 - **45 more LOW / INFO fixes (fifth pass)**, listed in the audit report.
   Among them:
   - mount failures are MOUNT_FAILED with the device (I083);
@@ -261,13 +270,16 @@ Verification:
 - The kernel-safe files may call nothing userland, and src/ has no inline asm
   (I008 / I010). `_db_exec`'s (literal, length) pairs are length-checked
   too (I013).
-- An assertion floor of 1181 (I009). The stdlib-name scan catches an enum
+- The suite runs under the poison allocator (I238).
+- An assertion floor of 1199 (I009). The stdlib-name scan catches an enum
   whose brace is on its own line (I001). core_smoke pins every class, state
   and capability value (I038).
 
 ### Upstream
 
 - Filed cyrius `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`.
+- Filed cyrius `2026-12-06-clock-epoch-secs-could-read-realtime-coarse.md`
+  (I084). yukti cannot pick another clock without a raw syscall.
   The atomic mount path in the 2.5.0 plan needs it.
 - Two findings were already open upstream, so nothing was filed for them;
   2.4.1 works around both:
@@ -333,6 +345,9 @@ Verification:
   success; `_record_mount` refuses an action other than mount / unmount /
   eject. Boolean flags are stored as 0 / 1.
 - A DeviceId built from a cstr owns a copy of it.
+- `validate_mount_point` refuses `/run` and its system subtrees, `/lib32`,
+  `/libx32` and `/efi`.
+- DeviceInfos from enumeration and hotplug carry `detected_at`.
 - Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
 
 ## [2.4.0] - 2026-12-06

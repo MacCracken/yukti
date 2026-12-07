@@ -139,7 +139,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1181 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1199 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

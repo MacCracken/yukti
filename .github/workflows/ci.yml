@@ -85,12 +85,12 @@ jobs:
         # Enum members (valued or bare), top-level `var`s and top-level `fn`s
         # are all compared. Checked against the WHOLE installed stdlib (every
         # platform peer and every fold), not ./lib, which holds only yukti's
-        # own deps. One name is allowed, for a stated reason:
-        #   - PCI_VENDOR_AMD: public API (the core profile, consumed by the
-        #     agnos kernel). mabda declares its own with 0x1002, ATI's id,
-        #     which yukti names PCI_VENDOR_ATI. The fix belongs in mabda.
-        # (SYS_PPOLL was allowed until 2.3.17, when the local x86_64 number
-        # went with _yk_ppoll: cyrius 6.7.9's sys_ppoll carries it.)
+        # own deps. No name is allowed. (SYS_PPOLL was allowed until 2.3.17,
+        # when the local x86_64 number went with _yk_ppoll: cyrius 6.7.9's
+        # sys_ppoll carries it. PCI_VENDOR_AMD was allowed until 2.4.1: mabda
+        # 4.1.6 renamed its copy WGPU_VENDOR_ID_AMD, and no fold has declared
+        # it since cyrius 6.6.12; audit I003.) `const` declarations are
+        # compared too (2.4.1, audit I002).
         # The scan must find the full source set, so it cannot pass vacuously.
         run: |
           python3 - "$HOME/.cyrius/versions/$CYRIUS_VERSION/lib" <<'PYEOF'
@@ -112,7 +112,7 @@ jobs:
                       if '}' in c:
                           inenum = False
                       continue
-                  m = re.match(r'^(?:pub\s+|public\s+|private\s+)?(?:var|fn)\s+([A-Za-z_]\w*)', c)
+                  m = re.match(r'^(?:pub\s+|public\s+|private\s+)?(?:var|fn|const)\s+([A-Za-z_]\w*)', c)
                   if m:
                       out.setdefault(m.group(1), []).append(i)
               return out
@@ -125,7 +125,7 @@ jobs:
           for p in peers:
               for k in names(p):
                   stdlib.setdefault(k, set()).add(os.path.basename(p))
-          allow = {'PCI_VENDOR_AMD'}
+          allow = set()
           bad = 0
           for p in src:
               for k, lines in names(p).items():
@@ -400,13 +400,23 @@ jobs:
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1181
+          floor=1199
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"
           if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi
+
+      - name: Suite under the poison allocator
+        # 2.4.1 (audit I236 / I238). A poison build bypasses the DeviceInfo
+        # recycle list and fills freed blocks, so a double free or a use after
+        # free in yukti's own paths stops the run (exit 86). The tests that
+        # assert recycling, and the one deliberate double free, are compiled
+        # out under CYRIUS_POISON.
+        run: |
+          CYRIUS_POISON=1 cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/poison.log" 2>&1 || { cat "$RUNNER_TEMP/poison.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/poison.log"
 
       - name: Kernel-safe tripwire
         # programs/core_smoke.cyr links ONLY src/core.cyr + src/pci.cyr

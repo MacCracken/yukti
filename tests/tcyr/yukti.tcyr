@@ -3858,7 +3858,11 @@ fn test_low2_device_and_parsers() {
     # I063: a double free is refused; it no longer aliases two new blocks.
     var a = device_info_new(device_id_new_cstr("df:1"), str_from("/dev/df1"), DC_UNKNOWN);
     device_info_free(a);
+    # The deliberate second free runs only outside poison mode, where the
+    # marker refuses it; a poison build reports any double free itself.
+    #ifndef CYRIUS_POISON
     device_info_free(a);
+    #endif
     var b = device_info_new(device_id_new_cstr("df:2"), str_from("/dev/df2"), DC_UNKNOWN);
     var c = device_info_new(device_id_new_cstr("df:3"), str_from("/dev/df3"), DC_UNKNOWN);
     assert(b != c, "two news after a double free are two blocks");
@@ -4028,6 +4032,94 @@ fn test_gpt_name_utf8() {
     return 0;
 }
 
+# ===================================================================
+# 2.4.1: last patch-safe batch (audit I152 / I061 / I036 / I132 /
+# I213 / I035)
+# ===================================================================
+
+fn test_denylist_run_and_multilib() {
+    test_group("2.4.1 last batch");
+    assert(is_ok(validate_mount_point("/run")) == 0, "/run refused");
+    assert(is_ok(validate_mount_point("/run/systemd/system")) == 0, "/run/systemd refused");
+    assert(is_ok(validate_mount_point("/run/udev/data")) == 0, "/run/udev refused");
+    assert(is_ok(validate_mount_point("/lib32/x")) == 0, "/lib32 refused");
+    assert(is_ok(validate_mount_point("/efi")) == 0, "/efi refused");
+    assert(is_ok(validate_mount_point("/run/media/usb")), "/run/media still allowed");
+    assert(is_ok(validate_mount_point("/run/user/1000/m")), "/run/user still allowed");
+    assert(is_ok(validate_mount_point("/runx")), "a sibling of /run is not /run");
+    return 0;
+}
+
+fn test_detected_at_stamped() {
+    # Enumeration stamps each device; the hotplug path uses the event's stamp.
+    var root = "/tmp/yukti_mock_sys_stamp";
+    _mock_sysfs_build(root);
+    var r_tag, r = enumerate_devices(str_from(root));
+    if (is_ok(r_tag)) {
+        var d = _mock_find(r, "/dev/sdz");
+        if (d != 0) { assert(di_detected_at(d) > 1700000000, "an enumerated device has a detection time"); }
+        assert(d != 0, "mock disk enumerated");
+    }
+    _mock_sysfs_teardown(root);
+    var de = udev_event_to_device_event(_ku_usb_disk());
+    assert(de != 0, "hotplug event converts");
+    if (de != 0) {
+        var di = de_device_info(de);
+        if (di != 0) { assert_eq(di_detected_at(di), de_timestamp(de), "hotplug DeviceInfo takes the event's stamp"); }
+        assert(di != 0, "hotplug event carries a DeviceInfo");
+    }
+    return 0;
+}
+
+fn test_gpt_lba_alias_and_spans() {
+    # I036 / I132: 2^56 * 512 wraps to byte 0 (the PMBR): refused, not read.
+    _pti_gpt(72057594037927936, 4, 4096);
+    _pti_gpt_crc(512, 0, 0);
+    var base = sakshi_span_depth();
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "entry array LBA 2^56 refused");
+    # I035: hostile partition error paths keep the span stack balanced.
+    store32(_pti + 512 + 16, 0);
+    _pt_read(4096);
+    _pti_gpt(2, 4, 1024);
+    _pt_read(1024);
+    read_partition_table("/tmp");
+    read_partition_table("/tmp/yukti-no-such-image");
+    assert_eq(sakshi_span_depth(), base, "partition error paths keep spans balanced");
+    xunlink(_pt_img);
+    return 0;
+}
+
+# I213: query_permissions' gid, against the process's effective gid.
+fn _proc_egid() {
+    var t = read_procfs_text("/proc/self/status", 65536);
+    if (t == 0) { return 0 - 1; }
+    var lines = str_split(t, 10);
+    var n = vec_len(lines);
+    for (var i = 0; i < n; i = i + 1) {
+        var l = vec_get(lines, i);
+        if (_yk_starts_with_cstr(l, "Gid:")) {
+            var f = str_split(str_trim(str_substr(l, 4, str_len(l))), 9);
+            if (vec_len(f) >= 2) { return str_to_int(str_trim(vec_get(f, 1))); }
+        }
+    }
+    return 0 - 1;
+}
+
+fn test_query_permissions_gid() {
+    var path = "/tmp/yukti_perm_gid";
+    xunlink(path);
+    _mock_write(path, "x");
+    var egid = _proc_egid();
+    var p = query_permissions(path);
+    assert(p != 0, "query_permissions reads a file");
+    if (p != 0) {
+        if (egid >= 0) { assert_eq(perms_gid(p), egid, "the gid is the creator's effective gid"); }
+        assert_eq(perms_mode(p) & 61440, 32768, "a regular file's type bits");
+    }
+    xunlink(path);
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -4167,7 +4259,9 @@ fn main() {
     test_net_probe_bounded();
     test_gpu_render_node_from_sysfs();
     test_optical_errno_kinds();
-    test_device_info_recycle_threaded_gate();
+    #ifndef CYRIUS_POISON
+    test_device_info_recycle_threaded_gate();   # a poison build does not recycle
+    #endif
     test_mountinfo_by_devnum();
     test_mountinfo_no_cap();
     test_blk_name_resolution();
@@ -4195,6 +4289,10 @@ fn main() {
     test_gpu_uevent_key();
     test_statfs_guards();
     test_gpt_name_utf8();
+    test_denylist_run_and_multilib();
+    test_detected_at_stamped();
+    test_gpt_lba_alias_and_spans();
+    test_query_permissions_gid();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();
@@ -4227,7 +4325,9 @@ fn main() {
     test_span_balance_on_error_paths();
 
     # Memory retention tests (4)
-    test_device_info_free_recycles();
+    #ifndef CYRIUS_POISON
+    test_device_info_free_recycles();   # a poison build does not recycle
+    #endif
     test_device_event_free_recycles();
     test_udev_event_free_recycles();
     test_udev_handle_event_no_leak();

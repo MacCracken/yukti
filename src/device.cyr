@@ -85,11 +85,19 @@ pub fn device_info_new(id, dev_path, class) {
     # bypassed: new() takes alloc(), which is locked, and free() retains the
     # block as before 2.3.7. Single-threaded use is unchanged.
     var info = 0;
+    # 2.4.1 (audit I236): a poison build (CYRIUS_POISON) skips the recycle
+    # list, so the poison allocator sees every DeviceInfo's lifetime: a double
+    # free or a use after free is then caught, where the list hid both.
+    #ifdef CYRIUS_POISON
+    info = poison_alloc(DI_SIZE);
+    #endif
+    #ifndef CYRIUS_POISON
     if (_threads_active == 0) {
         info = _di_recycled;
         if (info != 0) { _di_recycled = load64(info + DI_ID); }
     }
     if (info == 0) { info = alloc(DI_SIZE); }
+    #endif
     store64(info + DI_ID, id);
     store64(info + DI_DEV_PATH, dev_path);
     store64(info + DI_SYS_PATH, 0);
@@ -149,6 +157,10 @@ pub fn device_info_free(info) {
         return 0;
     }
     store64(info + DI_STATE, _YK_DI_FREED);
+    #ifdef CYRIUS_POISON
+    poison_free(info);   # 2.4.1 (audit I236): see device_info_new
+    return 0;
+    #endif
     if (_threads_active != 0) { return 0; }   # 2.4.1: see device_info_new
     store64(info + DI_ID, _di_recycled);
     _di_recycled = info;

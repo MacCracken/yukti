@@ -182,8 +182,10 @@ fn main() {
     _inv(pe_bootable(kpe) == 1, "known boot flag", 66);
 
     # Protective MBR (type 0xEE) + crafted GPT header at LBA 1
-    var pgpt[1024];
-    for (var i = 0; i < 1024; i = i + 1) { store8(&pgpt + i, 0); }
+    # 2048, not 1024 (2.4.1, audit I037): the hostile entries below sit at
+    # offset 1024 (LBA 2), which was past the end of a 1024-byte array.
+    var pgpt[2048];
+    for (var i = 0; i < 2048; i = i + 1) { store8(&pgpt + i, 0); }
     # MBR signature
     store8(&pgpt + 510, 0x55);
     store8(&pgpt + 511, 0xAA);
@@ -296,6 +298,20 @@ fn main() {
     for (var b = 0; b < 16; b = b + 1) { store8(&pgpt + ent + 32 + b, 0); }
     store8(&pgpt + ent + 32, 34);
     store8(&pgpt + ent + 40, 100);
+
+    # An ACCEPTED entry, parsed to its exact values (2.4.1, audit I037: no
+    # fixture ever reached a successful entry parse).
+    _gpt_fixup(&pgpt, gh, 1152);
+    fuzz_one(&pgpt, 1152);
+    var ae_tag, ae = read_partition_table(_tmp_path);
+    _inv(is_ok(ae_tag), "valid GPT with one entry rejected", 67);
+    _inv(pt_type(ae) == PT_GPT, "valid GPT type", 68);
+    _inv(partition_count(ae) == 1, "valid GPT has its one entry", 69);
+    var aep = vec_get(pt_entries(ae), 0);
+    _inv(pe_start_lba(aep) == 34, "entry start LBA", 70);
+    _inv(pe_size_sectors(aep) == 67, "entry sector count", 71);
+    _inv(pe_size_bytes(aep) == 67 * 512, "entry byte size", 72);
+
     store8(&pgpt + gh + 80, 0);
 
     # Random mutation fuzzing on the GPT-header sector

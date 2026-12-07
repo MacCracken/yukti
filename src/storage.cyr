@@ -366,6 +366,17 @@ fn _is_forbidden_mount(path_cstr): bool {
     if (_starts_with_dir(path_cstr, "/home"))   { return true; }
     if (_starts_with_dir(path_cstr, "/srv"))    { return true; }
     if (_starts_with_dir(path_cstr, "/opt"))    { return true; }
+    # 2.4.1 (audit I152): /run itself and its system subtrees, the multilib
+    # dirs and the ESP mount point. /run/media/ (default_mount_point, the
+    # unmount rmdir rule) and /run/user/ stay allowed.
+    if (streq(path_cstr, "/run"))               { return true; }
+    if (_starts_with_dir(path_cstr, "/run/systemd")) { return true; }
+    if (_starts_with_dir(path_cstr, "/run/udev"))    { return true; }
+    if (_starts_with_dir(path_cstr, "/run/dbus"))    { return true; }
+    if (_starts_with_dir(path_cstr, "/run/lock"))    { return true; }
+    if (_starts_with_dir(path_cstr, "/lib32"))  { return true; }
+    if (_starts_with_dir(path_cstr, "/libx32")) { return true; }
+    if (_starts_with_dir(path_cstr, "/efi"))    { return true; }
     return false;
 }
 

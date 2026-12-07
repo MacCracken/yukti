@@ -412,10 +412,9 @@ enum CdSessionConst {
 # by a data track at or after ms_lba ends at ms_lba - 11,400 — cdparanoia's
 # rule, applied only when that point falls inside the track.
 #
-# Largest plausible track length: a full Red Book CD holds ~333k sectors
-# (~74 min at 75 frames/sec), a triple-layer BD ~50 M. 128 M sectors
-# (256 GB) is beyond any real disc; bigger values imply a crafted TOC.
-# Clamp instead of trusting the drive (audit finding LOW-2).
+# The clamp only guards against a crafted TOC (audit finding LOW-2). A CD TOC
+# addresses at most 99:59:74 MSF, ~450,000 sectors, so no real track comes
+# near 128 M sectors; read_toc is CD-only (see there, audit I117).
 fn _toc_track_length(start_lba, next_lba, this_is_data, next_is_data, ms_lba): i64 {
     var end = next_lba;
     if (this_is_data == 0) {
@@ -436,6 +435,11 @@ fn _toc_track_length(start_lba, next_lba, this_is_data, next_is_data, ms_lba): i
     return length;
 }
 
+# read_toc reads a CD's table of contents (2.4.1, audit I117: say so). On
+# DVD / BD media the drive answers with a CD-style TOC: the disc type comes
+# back as a CD type and total_size is the MSF lead-out times 2048, which tops
+# out near 2.39 GB. Take a DVD / BD's capacity from the block device (sysfs
+# `size`), not from here.
 pub fn read_toc(dev_path_cstr): Result {
     sakshi_span_enter("read_toc", 8);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);

@@ -589,6 +589,8 @@ pub fn enumerate_devices(sysfs_root): Result {
 
     var devices = vec_new();
     var n = vec_len(entries);
+    # 2.4.1 (audit I061): one clock read per enumeration stamps every device.
+    var now = clock_epoch_secs();
 
     for (var i = 0; i < n; i = i + 1) {
         var dev_name = vec_get(entries, i);
@@ -605,6 +607,7 @@ pub fn enumerate_devices(sysfs_root): Result {
         var devpath = _yk_resolve_block_link(sys_path);
         var info = _build_device_info_from_sysfs(sys_path, dev_name, "disk", devpath);
         if (info != 0) {
+            di_set_detected_at(info, now);
             vec_push(devices, info);
         }
 
@@ -656,6 +659,7 @@ pub fn enumerate_devices(sysfs_root): Result {
                         var part_info = _build_device_info_from_sysfs(
                           part_path, part_name, "partition", part_devpath);
                         if (part_info != 0) {
+                            di_set_detected_at(part_info, now);
                             vec_push(devices, part_info);
                         }
                     }
@@ -861,6 +865,10 @@ pub fn udev_event_to_device_event(uevent) {
     if (udev_event_is_remove(uevent) == 0) {
         var info_r_tag, info_r = _device_info_from_udev_cls(uevent, class, load64(ce + 8));
         if (is_ok(info_r_tag)) {
+            # 2.4.1 (audit I061): detected_at was never set, so every device
+            # read as detected at the epoch. The event's own stamp: no extra
+            # clock read.
+            di_set_detected_at(info_r, de_timestamp(event));
             de_set_device_info(event, info_r);
         }
     }

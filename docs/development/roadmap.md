@@ -211,7 +211,7 @@ arena. A fourth pass worked around the three upstream bugs: sakshi's TSC exit,
 `STATFS_FRSIZE`, and the fd-based mount API, via the `/proc/self/fd` pin.
 Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **The 116 LOW / INFO findings** in the audit's appendix: stale
+- [ ] **The 71 LOW / INFO findings** in the audit's appendix: stale
       comments and docs, gate gaps, and defence-in-depth items.
 
 ## Next minor — 2.5.0: security hardening + prepared statements
@@ -302,9 +302,10 @@ and could land in any patch slot:
 
 - [ ] **`cyrius smoke`** — replaces the manual build-then-run
       dance for `programs/core_smoke.cyr` with the upstream test
-      harness. Pairs naturally with 2.3.2, which has to touch
-      `core_smoke`'s exit path anyway.
-- [ ] **`cyrius api-surface`** — public-API diff gate. Formalises
+      harness.
+- [ ] **`cyrius api-surface`** — public-API diff gate (names and
+      arity; return types are already gated by the `cyrius header` step
+      since 2.4.1). Formalises
       yukti's stable surface for AGNOS kernel / jalwa / argonaut /
       aethersafha / vani consumers and catches accidental breaking
       changes at PR time. Present but undocumented in `--help`;

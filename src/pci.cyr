@@ -7,7 +7,8 @@
 # bare-metal PCI device identification during bus enumeration.
 # Userland callers get the same API.
 #
-# Source: PCI SIG class-code registry + pci.ids (systemd/hwdata).
+# Source: the PCI Code and ID Assignment Specification (base classes) and
+# pci.ids (hwdata) for the vendor table.
 # Kept intentionally small — covers the classes/vendors likely to
 # matter for boot-time device identification. Extend with specific
 # device_id entries only when a real consumer needs them.

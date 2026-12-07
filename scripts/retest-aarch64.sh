@@ -36,7 +36,10 @@ REMOTE_DIR="/tmp/yukti-aarch64-retest-$$"
 # output clean (the "Permanently added" warning otherwise poisons the
 # `uname -m` arch check below).
 if [ -n "$SSHPASS" ]; then
-    SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=no"
+    # LogLevel=ERROR (2.4.1, audit I041): the "Permanently added ... to the
+    # list of known hosts" notice went to stderr, into the captured `uname -m`
+    # output, so the SSHPASS path always failed its arch check.
+    SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=no -o LogLevel=ERROR"
 else
     SSH_OPTS="-o BatchMode=yes"
 fi
@@ -122,8 +125,17 @@ for bin in "${targets[@]}"; do
     out=$(ssh_cmd "$SSH_TARGET" "$REMOTE_DIR/$name; echo __rc=\$?" 2>&1)
     rc=$(echo "$out" | sed -n 's/^__rc=//p' | tail -1)
     rc=${rc:-1}
+    # 2.4.1 (audit I041): the suite must also REPORT a clean run, not only
+    # exit 0: "N passed, 0 failed".
+    if [ "$rc" = "0" ] && [ "$name" = "yukti-test-aarch64" ]; then
+        if ! echo "$out" | grep -aqE '[0-9]+ passed, 0 failed'; then rc="no-summary"; fi
+    fi
     if [ "$rc" = "0" ]; then
-        echo "ok"
+        if [ "$name" = "yukti-test-aarch64" ]; then
+            echo "ok ($(echo "$out" | grep -aoE '[0-9]+ passed, 0 failed' | tail -1))"
+        else
+            echo "ok"
+        fi
     else
         echo "FAIL (exit=$rc)"
         echo "$out" | tail -3 | sed 's/^/      /'

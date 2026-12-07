@@ -172,12 +172,30 @@ pub fn device_db_open(path): Result {
         _yukti_db = 0;
     }
 
+    # 2.4.1 (audit I073): whether this open creates the file (below).
+    var db_existed = _yk_path_exists(path);
     var db = patra_open(path);
     if (db == 0) {
         sakshi_span_exit();
         return err_io(str_from("failed to open device database"));
     }
     _yukti_db = db;
+
+    # WORKAROUND (2.4.1, audit I073) until patra fixes it upstream: patra
+    # docs/development/issues/2026-10-20-patra-descriptors-not-close-on-exec.md
+    # and 2026-11-05-agnostic-files-created-world-readable.md. The history DB
+    # holds the serial, vendor and mount points of every device the host has
+    # seen; patra creates it 0644 and its descriptor is inherited by every
+    # child (udevadm, for one). The fd gets FD_CLOEXEC, and a file this call
+    # created gets 0600 (a pre-existing file's mode is the admin's). Linux
+    # only: the agnos and Windows peers decline these calls anyway.
+    #ifdef CYRIUS_TARGET_LINUX
+    var dfd = _db_fd(db);
+    if (dfd >= 0) {
+        sys_fcntl(dfd, 2, 1);                             # F_SETFD, FD_CLOEXEC
+        if (db_existed == false) { sys_fchmod(dfd, 384); }   # 0600
+    }
+    #endif
 
     # Create tables if they don't exist
     var s1 = "CREATE TABLE devices (serial STR, vendor STR, ";
@@ -300,9 +318,9 @@ pub fn device_db_record_seen(info) {
             str_builder_add_cstr(upd_sb, " WHERE serial = '");
             str_builder_add_str(upd_sb, key_esc);
             str_builder_add_cstr(upd_sb, "'");
-            _db_exec(str_cstr(str_builder_build(upd_sb)),
+            # 2.4.1 (audit I078): the mutators return patra's code (0 = ok).
+            return _db_exec(str_cstr(str_builder_build(upd_sb)),
               "device_db: devices last_seen update failed", 42);
-            return 0;
         }
         patra_result_free(rs);
     }
@@ -324,10 +342,8 @@ pub fn device_db_record_seen(info) {
     str_builder_add_cstr(ins_sb, ", ");
     str_builder_add_int(ins_sb, now);
     str_builder_add_cstr(ins_sb, ", 0)");
-    _db_exec(str_cstr(str_builder_build(ins_sb)),
+    return _db_exec(str_cstr(str_builder_build(ins_sb)),
       "device_db: devices insert failed", 32);
-
-    return 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -343,6 +359,14 @@ enum MountAction {
 pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     if (_yukti_db == 0) { return 0; }
     if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
+    # 2.4.1 (audit I079): only the three actions are stored; any other value
+    # (a negative one failed the whole statement in patra's tokenizer) is
+    # refused.
+    var action_ok = 0;
+    if (action == ACTION_MOUNT) { action_ok = 1; }
+    if (action == ACTION_UNMOUNT) { action_ok = 1; }
+    if (action == ACTION_EJECT) { action_ok = 1; }
+    if (action_ok == 0) { return PATRA_ERR_SYNTAX; }
 
     var key = _device_key(info);
     var dev_path = di_dev_path(info);
@@ -367,8 +391,9 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     str_builder_add_cstr(sb, ", ");
     str_builder_add_int(sb, action);
     str_builder_add_cstr(sb, ")");
-    _db_exec(str_cstr(str_builder_build(sb)),
+    var mh_rc = _db_exec(str_cstr(str_builder_build(sb)),
       "device_db: mount_history insert failed", 38);
+    if (mh_rc != PATRA_OK) { return mh_rc; }
 
     # Update mount_count in devices table.
     #
@@ -396,7 +421,7 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
         str_builder_add_cstr(upd_sb, " WHERE serial = '");
         str_builder_add_str(upd_sb, key_esc);
         str_builder_add_cstr(upd_sb, "'");
-        _db_exec(str_cstr(str_builder_build(upd_sb)),
+        return _db_exec(str_cstr(str_builder_build(upd_sb)),
           "device_db: devices mount_count update failed", 44);
     }
 
@@ -416,6 +441,10 @@ pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mo
     if (mount_point != 0) {
         if (str_len(mount_point) > 255) { return PATRA_ERR_ROWSZ; }
     }
+    # 2.4.1 (audit I079): the flags are 0 / 1. patra's tokenizer has no
+    # negative literal, so a -1 "true" failed the whole statement.
+    if (read_only != 0) { read_only = 1; }
+    if (auto_mount != 0) { auto_mount = 1; }
 
     # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
     # destroyed the stored preference while the call still returned 0. Now

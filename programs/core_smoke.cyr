@@ -21,7 +21,7 @@
 #   - Binary leanness of this smoke-test executable. `cyrius build`
 #     auto-prepends the project's [deps] stdlib before every compile,
 #     so this binary still contains sakshi/patra/full-stdlib code as
-#     dead code. The compiler output reports them as `dead:` — that's
+#     dead code. The compiler's "N unreachable fns" note counts them —
 #     the signal that core.cyr never CALLS them, which is exactly
 #     what we want. True binary leanness is realised by the
 #     `dist/yukti-core.cyr` bundle produced by `cyrius distlib core`;

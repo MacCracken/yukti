@@ -15,7 +15,7 @@ found three things 2.4.0 could not do at all, and all three are fixed:
 - mount a pressed CD/DVD;
 - mount any NFS share.
 
-42 of the 45 MEDIUM findings are fixed, part of 1 more, and 70 LOW / INFO.
+42 of the 45 MEDIUM findings are fixed, part of 1 more, and 115 LOW / INFO.
 Three of them were upstream bugs, sakshi's and the stdlib's; they are worked
 around here rather than left waiting for a fold.
 Every fix has a regression test that fails on the 2.4.0 code. The fixes
@@ -32,10 +32,11 @@ that way.
 
 Verification:
 
-- **Tests:** 1153/1153 in `yukti.tcyr` (308 new assertions), plus 15/15 in
+- **Tests:** 1181/1181 in `yukti.tcyr` (336 new assertions), plus 15/15 in
   `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
-  Also 1153/1153 with `CYRIUS_DCE=1`, under `qemu-aarch64`, under
-  `qemu-x86_64` (no invariant TSC), and on the Pi 4.
+  Also 1181/1181 with `CYRIUS_DCE=1`, under `qemu-aarch64`, under
+  `qemu-x86_64` (no invariant TSC), and on the Pi 4. The three fuzz harnesses
+  assert invariants and known answers.
   Each fix's assertions were run against the source before it:
   - classification: 18 fail;
   - partition tables: 4 fail, and the FIFO case hangs;
@@ -54,11 +55,11 @@ Verification:
 
   | Target | 2.4.0 | 2.4.1 |
   |---|---:|---:|
-  | Linux x86_64, DCE | 119,408 | 137,520 |
-  | Linux x86_64 | 516,720 | 555,312 |
-  | Linux aarch64 | 618,912 | 686,184 |
-  | agnos, DCE | 118,976 | 137,024 |
-  | Windows | 631,296 | 677,376 |
+  | Linux x86_64, DCE | 119,408 | 137,608 |
+  | Linux x86_64 | 516,720 | 559,496 |
+  | Linux aarch64 | 618,912 | 686,272 |
+  | agnos, DCE | 118,976 | 137,112 |
+  | Windows | 631,296 | 679,936 |
 - **Retention** per call (bump heap, measured in one binary):
   - `find_mount_in`, a miss over 28 lines: 14,552 → 0 B;
   - `network_list_mounted`: ~11.6 KB → 152 B;
@@ -207,6 +208,19 @@ Verification:
     `/proc/self/fd/<leaf>` (util-linux 2.42.4's fix).
   - This works around the stdlib wrapping no fd-based mount API.
 - **28 LOW / INFO fixes**, listed in the audit report.
+- **45 more LOW / INFO fixes (fifth pass)**, listed in the audit report.
+  Among them:
+  - mount failures are MOUNT_FAILED with the device (I083);
+  - GPT names are UTF-8 (I130);
+  - ASoC / SOF audio endpoints have a friendly name (I051);
+  - one drive open per audio track instead of one per second of audio
+    (I121);
+  - one classification per hotplug event (I197);
+  - `device_db` flags normalised and mutators returning patra's code
+    (I079 / I078);
+  - the history DB created 0600 and close-on-exec (I073, a workaround until
+    patra);
+  - API boundaries copy caller strings (I208).
 - **41 more LOW / INFO fixes (fourth pass)**, listed in the audit report.
   Among them:
   - partition errors keep their kind (I135);
@@ -244,7 +258,10 @@ Verification:
 - The suite runs under qemu-aarch64 (aarch64 ships, and CI never ran it, I007)
   and under qemu-x86_64. The x86_64 run also covers the CLI, with no invariant
   TSC: the sakshi workaround's gate.
-- An assertion floor of 1153 (I009). The stdlib-name scan catches an enum
+- The kernel-safe files may call nothing userland, and src/ has no inline asm
+  (I008 / I010). `_db_exec`'s (literal, length) pairs are length-checked
+  too (I013).
+- An assertion floor of 1181 (I009). The stdlib-name scan catches an enum
   whose brace is on its own line (I001). core_smoke pins every class, state
   and capability value (I038).
 
@@ -310,6 +327,12 @@ Verification:
 - Devices that support discard report CAP_TRIM. `pci_class_name` names 0x40
   and 0xFF. `AUDIO_MAX_CARDS` is 256.
 - The `yukti` CLI exits 1 when it cannot write its output.
+- A mount(2) failure other than EPERM / EACCES / EBUSY / ENOMEDIUM is
+  MOUNT_FAILED with the device, where it was IO without it.
+- `device_db_record_seen` / `_record_mount` return patra's code, 0 on
+  success; `_record_mount` refuses an action other than mount / unmount /
+  eject. Boolean flags are stored as 0 / 1.
+- A DeviceId built from a cstr owns a copy of it.
 - Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
 
 ## [2.4.0] - 2026-12-06

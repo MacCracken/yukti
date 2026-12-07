@@ -76,6 +76,9 @@ enum PartEntryField {
     PE_SIZE_BYTES = 32;
     PE_BOOTABLE = 40;
     PE_NAME = 48;
+    # Bytes 0-7 / 8-15 of the on-disk (mixed-endian) type GUID, each loaded
+    # little-endian: not the GUID's "upper / lower half" in string order
+    # (audit I125). _format_guid renders the string form.
     PE_TYPE_GUID_HI = 56;
     PE_TYPE_GUID_LO = 64;
     PE_IS_EFI = 72;
@@ -638,18 +641,71 @@ fn _is_zero_guid(buf): i64 {
 }
 
 # ---------------------------------------------------------------------------
-# Parse GPT name field — 72 bytes of UTF-16LE, extract ASCII
+# Parse GPT name field — 72 bytes (36 code units) of UTF-16LE, as UTF-8
 # ---------------------------------------------------------------------------
+# 2.4.1 (audit I130): only printable ASCII was kept, so an accented label
+# lost its letters and a non-Latin one came back empty (then replaced by the
+# type name). Now UTF-16LE is decoded to UTF-8: a surrogate pair is one
+# 4-byte sequence, a lone surrogate U+FFFD. Control characters (C0, DEL and
+# C1 U+0080-U+009F, whose U+009B is a one-byte CSI on some terminals) are
+# still dropped. Stops at U+0000.
+
+fn _gpt_put_utf8(sb, cp): i64 {
+    if (cp < 0x80) {
+        str_builder_add_byte(sb, cp);
+    } elif (cp < 0x800) {
+        str_builder_add_byte(sb, 0xC0 | (cp >> 6));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    } elif (cp < 0x10000) {
+        str_builder_add_byte(sb, 0xE0 | (cp >> 12));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    } else {
+        str_builder_add_byte(sb, 0xF0 | (cp >> 18));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 12) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    }
+    return 0;
+}
 
 fn _parse_gpt_name(buf): i64 {
     var sb = str_builder_new();
-    for (var i = 0; i < 36; i = i + 1) {
-        var lo = load8(buf + i * 2);
-        var hi = load8(buf + i * 2 + 1);
-        if (lo == 0) { if (hi == 0) { break; } }
-        # ASCII range only
-        if (hi == 0) {
-            if (lo >= 32) { if (lo < 127) { str_builder_add_byte(sb, lo); } }
+    var i = 0;
+    var going = 1;
+    while (going == 1) {
+        if (i >= 36) {
+            going = 0;
+        } else {
+            var u = load8(buf + i * 2) | (load8(buf + i * 2 + 1) << 8);
+            i = i + 1;
+            if (u == 0) {
+                going = 0;
+            } else {
+                var cp = u;
+                if (u >= 0xD800) {
+                    if (u <= 0xDBFF) {
+                        # A high surrogate: pair it with a following low one.
+                        cp = 0xFFFD;
+                        if (i < 36) {
+                            var lo = load8(buf + i * 2) | (load8(buf + i * 2 + 1) << 8);
+                            if (lo >= 0xDC00) {
+                                if (lo <= 0xDFFF) {
+                                    cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                                    i = i + 1;
+                                }
+                            }
+                        }
+                    } elif (u <= 0xDFFF) {
+                        cp = 0xFFFD;   # a lone low surrogate
+                    }
+                }
+                var keep = 1;
+                if (cp < 0x20) { keep = 0; }
+                if (cp == 0x7F) { keep = 0; }
+                if (cp >= 0x80) { if (cp <= 0x9F) { keep = 0; } }
+                if (keep == 1) { _gpt_put_utf8(sb, cp); }
+            }
         }
     }
     return str_builder_build(sb);

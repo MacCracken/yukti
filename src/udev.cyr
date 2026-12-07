@@ -303,10 +303,18 @@ pub fn device_info_from_udev(event): Result {
     if (dev_path == 0) {
         return err_udev(str_from("no dev_path in event"));
     }
+    var class = classify_device(event);
+    return _device_info_from_udev_cls(event, class, extract_capabilities(event, class));
+}
 
-    var ce = classify_and_extract(event);
-    var class = load64(ce);
-    var caps = load64(ce + 8);
+# device_info_from_udev with the class and caps already known (2.4.1, audit
+# I197: udev_event_to_device_event classified and extracted twice per
+# hotplug event, once itself and once through device_info_from_udev).
+fn _device_info_from_udev_cls(event, class, caps): Result {
+    var dev_path = ue_dev_path(event);
+    if (dev_path == 0) {
+        return err_udev(str_from("no dev_path in event"));
+    }
 
     # Build device ID: "subsystem:devname"
     var subsys = ue_subsystem(event);
@@ -851,7 +859,7 @@ pub fn udev_event_to_device_event(uevent) {
 
     # Attach info for non-remove events
     if (udev_event_is_remove(uevent) == 0) {
-        var info_r_tag, info_r = device_info_from_udev(uevent);
+        var info_r_tag, info_r = _device_info_from_udev_cls(uevent, class, load64(ce + 8));
         if (is_ok(info_r_tag)) {
             de_set_device_info(event, info_r);
         }

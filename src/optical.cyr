@@ -616,7 +616,22 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Resul
         return Err(fd_r);
     }
     var fd = fd_r;
+    var rc = _read_audio_fd(fd, start_lba, nframes, buf);
+    sys_close(fd);
+    if (rc < 0) {
+        sakshi_span_exit();
+        return _optical_errno_err(0 - rc, "CDROMREADAUDIO ioctl", dev_path_cstr);
+    }
+    sakshi_span_exit();
+    return Ok(need);
+}
 
+# One CDROMREADAUDIO of nframes (<= 75) from start_lba into buf on an open
+# drive. Returns the ioctl's result (0, or -errno). Split out in 2.4.1
+# (audit I121) so read_audio_track opens the drive once per track: it
+# reopened it, and opened a sakshi span, for every 75-frame batch (240 opens
+# and 480 log lines for a 4-minute track).
+fn _read_audio_fd(fd, start_lba, nframes, buf): i64 {
     var req[24];
     # Zero the struct before populating — stray bits in padding
     # are passed to the kernel and have historically been an
@@ -626,15 +641,7 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Resul
     store8(&req + 4, CDROM_LBA);
     store32(&req + 8, nframes);
     store64(&req + 16, buf);
-
-    var rc = sys_ioctl(fd, IOCTL_CDROMREADAUDIO, &req);
-    sys_close(fd);
-    if (rc < 0) {
-        sakshi_span_exit();
-        return _optical_errno_err(0 - rc, "CDROMREADAUDIO ioctl", dev_path_cstr);
-    }
-    sakshi_span_exit();
-    return Ok(need);
+    return sys_ioctl(fd, IOCTL_CDROMREADAUDIO, &req);
 }
 
 # Convenience: read the whole audio track described by a TocEntry
@@ -651,19 +658,38 @@ pub fn read_audio_track(dev_path_cstr, entry, buf, buflen): Result {
     if (buflen < total_bytes) {
         return err_tray_failed(str_from("read_audio_track: buf too small"));
     }
+    if (lba < 0) { return err_tray_failed(str_from("read_audio_track: negative LBA")); }
+    if (lba + remaining > 2147483647) {
+        return err_tray_failed(str_from("read_audio_track: LBA out of range"));
+    }
+    sakshi_span_enter("read_audio_track", 16);
+    var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
+    if (is_ok(fd_r_tag) == 0) {
+        sakshi_span_exit();
+        return Err(fd_r);
+    }
+    var fd = fd_r;
     var written = 0;
     var off = 0;
+    var failed = 0;
     while (remaining > 0) {
         var batch = remaining;
         if (batch > CDDA_MAX_FRAMES_PER_READ) { batch = CDDA_MAX_FRAMES_PER_READ; }
         var batch_bytes = batch * CDDA_FRAME_SIZE;
-        var r_tag, r = read_audio_sectors(dev_path_cstr, lba, batch, buf + off, buflen - off);
-        if (is_ok(r_tag) == 0) { return Err(r); }
-        written = written + r;
-        off = off + batch_bytes;
-        lba = lba + batch;
-        remaining = remaining - batch;
+        var rc = _read_audio_fd(fd, lba, batch, buf + off);
+        if (rc < 0) {
+            failed = rc;
+            remaining = 0;
+        } else {
+            written = written + batch_bytes;
+            off = off + batch_bytes;
+            lba = lba + batch;
+            remaining = remaining - batch;
+        }
     }
+    sys_close(fd);
+    sakshi_span_exit();
+    if (failed < 0) { return _optical_errno_err(0 - failed, "CDROMREADAUDIO ioctl", dev_path_cstr); }
     return Ok(written);
 }
 

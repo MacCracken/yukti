@@ -530,6 +530,10 @@ pub fn err_already_mounted(device, mount_point): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_ALREADY_MOUNTED, device, mount_point));
 }
 
+# Reserved (audit I082): yukti 2.4.1 produces neither TIMEOUT nor
+# UDEV_PARSE. A malformed uevent is dropped with a sakshi warning rather than
+# reported, and no call has a timeout to expire. The kinds stay in the
+# public enum for consumers that match on them.
 pub fn err_timeout(operation): Result {
     return Err(yukti_err_new(YUKTI_ERR_TIMEOUT, operation));
 }
@@ -574,12 +578,14 @@ pub fn map_errno_to_err(errno, operation, path): Result {
     if (errno == 16) { return err_device_busy(path); }
     # ENOMEDIUM=123
     if (errno == 123) { return err_no_media(path); }
-    # Default: IO error
+    # Default (2.4.1, audit I083): every caller is a mount(2) failure, and the
+    # contract (the Rust original's) is MOUNT_FAILED with the device. IO
+    # dropped the path, so a consumer could not tell which mount failed.
     var sb = str_builder_new();
     str_builder_add_cstr(sb, operation);
     str_builder_add_cstr(sb, ": errno ");
     str_builder_add_int(sb, errno);
-    return err_io(str_builder_build(sb));
+    return err_mount_failed(path, str_builder_build(sb));
 }
 
 # --- core.cyr ---
@@ -592,7 +598,7 @@ pub fn map_errno_to_err(errno, operation, path): Result {
 # see src/pci.cyr for the lookup tables).
 #
 # Constructors, serializers, and sysfs queries live in src/device.cyr
-# because they pull in alloc / str_builder / SYS_STAT — userland only.
+# because they pull in alloc / str_builder / xstat — userland only.
 
 # ---------------------------------------------------------------------------
 # DeviceClass enum — 10 variants
@@ -676,6 +682,10 @@ pub fn has_cap(caps, cap) {
 # ---------------------------------------------------------------------------
 # DeviceInfo layout (168 bytes, 21 fields)
 # Constructor lives in src/device.cyr (needs alloc).
+# String fields (id is a DeviceId; dev_path, sys_path, label, vendor, model,
+# serial, fs_type, mount_point, part_table) hold a Str, not a cstr: compare
+# them with str_eq_cstr, and pass str_cstr(...) to the cstr-taking
+# detect_disc_type / filesystem_from_str (audit I058).
 # ---------------------------------------------------------------------------
 
 enum DeviceInfoField {
@@ -808,7 +818,8 @@ pub fn dh_scheduler(h) { return load64(h + DH_SCHEDULER); }
 # bare-metal PCI device identification during bus enumeration.
 # Userland callers get the same API.
 #
-# Source: PCI SIG class-code registry + pci.ids (systemd/hwdata).
+# Source: the PCI Code and ID Assignment Specification (base classes) and
+# pci.ids (hwdata) for the vendor table.
 # Kept intentionally small — covers the classes/vendors likely to
 # matter for boot-time device identification. Extend with specific
 # device_id entries only when a real consumer needs them.
@@ -1075,7 +1086,15 @@ pub fn device_id_new(s) {
 }
 
 pub fn device_id_new_cstr(cstr) {
-    return device_id_new(str_from(cstr));
+    return device_id_new(_yk_own_cstr(cstr));
+}
+
+# A Str that owns a copy of the cstr c (2.4.1, audit I208). str_from keeps
+# the CALLER's pointer, so an object built from a path in a reused or stack
+# buffer changed, or dangled, under its owner.
+fn _yk_own_cstr(c): Str {
+    if (c == 0) { return str_from(""); }
+    return str_from_buf(c, strlen(c));
 }
 
 pub fn device_id_str(id) {
@@ -3972,7 +3991,22 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Resul
         return Err(fd_r);
     }
     var fd = fd_r;
+    var rc = _read_audio_fd(fd, start_lba, nframes, buf);
+    sys_close(fd);
+    if (rc < 0) {
+        sakshi_span_exit();
+        return _optical_errno_err(0 - rc, "CDROMREADAUDIO ioctl", dev_path_cstr);
+    }
+    sakshi_span_exit();
+    return Ok(need);
+}
 
+# One CDROMREADAUDIO of nframes (<= 75) from start_lba into buf on an open
+# drive. Returns the ioctl's result (0, or -errno). Split out in 2.4.1
+# (audit I121) so read_audio_track opens the drive once per track: it
+# reopened it, and opened a sakshi span, for every 75-frame batch (240 opens
+# and 480 log lines for a 4-minute track).
+fn _read_audio_fd(fd, start_lba, nframes, buf): i64 {
     var req[24];
     # Zero the struct before populating — stray bits in padding
     # are passed to the kernel and have historically been an
@@ -3982,15 +4016,7 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Resul
     store8(&req + 4, CDROM_LBA);
     store32(&req + 8, nframes);
     store64(&req + 16, buf);
-
-    var rc = sys_ioctl(fd, IOCTL_CDROMREADAUDIO, &req);
-    sys_close(fd);
-    if (rc < 0) {
-        sakshi_span_exit();
-        return _optical_errno_err(0 - rc, "CDROMREADAUDIO ioctl", dev_path_cstr);
-    }
-    sakshi_span_exit();
-    return Ok(need);
+    return sys_ioctl(fd, IOCTL_CDROMREADAUDIO, &req);
 }
 
 # Convenience: read the whole audio track described by a TocEntry
@@ -4007,19 +4033,38 @@ pub fn read_audio_track(dev_path_cstr, entry, buf, buflen): Result {
     if (buflen < total_bytes) {
         return err_tray_failed(str_from("read_audio_track: buf too small"));
     }
+    if (lba < 0) { return err_tray_failed(str_from("read_audio_track: negative LBA")); }
+    if (lba + remaining > 2147483647) {
+        return err_tray_failed(str_from("read_audio_track: LBA out of range"));
+    }
+    sakshi_span_enter("read_audio_track", 16);
+    var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
+    if (is_ok(fd_r_tag) == 0) {
+        sakshi_span_exit();
+        return Err(fd_r);
+    }
+    var fd = fd_r;
     var written = 0;
     var off = 0;
+    var failed = 0;
     while (remaining > 0) {
         var batch = remaining;
         if (batch > CDDA_MAX_FRAMES_PER_READ) { batch = CDDA_MAX_FRAMES_PER_READ; }
         var batch_bytes = batch * CDDA_FRAME_SIZE;
-        var r_tag, r = read_audio_sectors(dev_path_cstr, lba, batch, buf + off, buflen - off);
-        if (is_ok(r_tag) == 0) { return Err(r); }
-        written = written + r;
-        off = off + batch_bytes;
-        lba = lba + batch;
-        remaining = remaining - batch;
+        var rc = _read_audio_fd(fd, lba, batch, buf + off);
+        if (rc < 0) {
+            failed = rc;
+            remaining = 0;
+        } else {
+            written = written + batch_bytes;
+            off = off + batch_bytes;
+            lba = lba + batch;
+            remaining = remaining - batch;
+        }
     }
+    sys_close(fd);
+    sakshi_span_exit();
+    if (failed < 0) { return _optical_errno_err(0 - failed, "CDROMREADAUDIO ioctl", dev_path_cstr); }
     return Ok(written);
 }
 
@@ -4406,10 +4451,18 @@ pub fn device_info_from_udev(event): Result {
     if (dev_path == 0) {
         return err_udev(str_from("no dev_path in event"));
     }
+    var class = classify_device(event);
+    return _device_info_from_udev_cls(event, class, extract_capabilities(event, class));
+}
 
-    var ce = classify_and_extract(event);
-    var class = load64(ce);
-    var caps = load64(ce + 8);
+# device_info_from_udev with the class and caps already known (2.4.1, audit
+# I197: udev_event_to_device_event classified and extracted twice per
+# hotplug event, once itself and once through device_info_from_udev).
+fn _device_info_from_udev_cls(event, class, caps): Result {
+    var dev_path = ue_dev_path(event);
+    if (dev_path == 0) {
+        return err_udev(str_from("no dev_path in event"));
+    }
 
     # Build device ID: "subsystem:devname"
     var subsys = ue_subsystem(event);
@@ -4954,7 +5007,7 @@ pub fn udev_event_to_device_event(uevent) {
 
     # Attach info for non-remove events
     if (udev_event_is_remove(uevent) == 0) {
-        var info_r_tag, info_r = device_info_from_udev(uevent);
+        var info_r_tag, info_r = _device_info_from_udev_cls(uevent, class, load64(ce + 8));
         if (is_ok(info_r_tag)) {
             de_set_device_info(event, info_r);
         }
@@ -5962,7 +6015,7 @@ pub fn query_device(syspath_cstr): Result {
     # Parse output into UdevDeviceInfo
     var output = str_from_buf(&buf, n);
     var info = udev_device_info_new(
-      str_from(syspath_cstr),
+      _yk_own_cstr(syspath_cstr),
       str_from(""),
       str_from(""),
       0, 0, 0
@@ -6023,7 +6076,12 @@ pub fn list_devices(subsystem) {
     vec_push(args, "info");
     vec_push(args, "--export-db");
     var n = exec_capture(args, _ld_buf, UDEVADM_CAP);
-    if (n <= 0) { return vec_new(); }
+    if (n <= 0) {
+        # 2.4.1 (audit I209): an empty list used to be all a caller saw when
+        # udevadm was missing, failed, or produced nothing.
+        sakshi_warn("list_devices: udevadm produced no output", 40);
+        return vec_new();
+    }
     if (n >= UDEVADM_CAP) {
         sakshi_warn("list_devices: udevadm output hit 1MB cap, device list truncated", 63);
     }
@@ -6169,6 +6227,9 @@ enum PartEntryField {
     PE_SIZE_BYTES = 32;
     PE_BOOTABLE = 40;
     PE_NAME = 48;
+    # Bytes 0-7 / 8-15 of the on-disk (mixed-endian) type GUID, each loaded
+    # little-endian: not the GUID's "upper / lower half" in string order
+    # (audit I125). _format_guid renders the string form.
     PE_TYPE_GUID_HI = 56;
     PE_TYPE_GUID_LO = 64;
     PE_IS_EFI = 72;
@@ -6731,18 +6792,71 @@ fn _is_zero_guid(buf): i64 {
 }
 
 # ---------------------------------------------------------------------------
-# Parse GPT name field — 72 bytes of UTF-16LE, extract ASCII
+# Parse GPT name field — 72 bytes (36 code units) of UTF-16LE, as UTF-8
 # ---------------------------------------------------------------------------
+# 2.4.1 (audit I130): only printable ASCII was kept, so an accented label
+# lost its letters and a non-Latin one came back empty (then replaced by the
+# type name). Now UTF-16LE is decoded to UTF-8: a surrogate pair is one
+# 4-byte sequence, a lone surrogate U+FFFD. Control characters (C0, DEL and
+# C1 U+0080-U+009F, whose U+009B is a one-byte CSI on some terminals) are
+# still dropped. Stops at U+0000.
+
+fn _gpt_put_utf8(sb, cp): i64 {
+    if (cp < 0x80) {
+        str_builder_add_byte(sb, cp);
+    } elif (cp < 0x800) {
+        str_builder_add_byte(sb, 0xC0 | (cp >> 6));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    } elif (cp < 0x10000) {
+        str_builder_add_byte(sb, 0xE0 | (cp >> 12));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    } else {
+        str_builder_add_byte(sb, 0xF0 | (cp >> 18));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 12) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | ((cp >> 6) & 0x3F));
+        str_builder_add_byte(sb, 0x80 | (cp & 0x3F));
+    }
+    return 0;
+}
 
 fn _parse_gpt_name(buf): i64 {
     var sb = str_builder_new();
-    for (var i = 0; i < 36; i = i + 1) {
-        var lo = load8(buf + i * 2);
-        var hi = load8(buf + i * 2 + 1);
-        if (lo == 0) { if (hi == 0) { break; } }
-        # ASCII range only
-        if (hi == 0) {
-            if (lo >= 32) { if (lo < 127) { str_builder_add_byte(sb, lo); } }
+    var i = 0;
+    var going = 1;
+    while (going == 1) {
+        if (i >= 36) {
+            going = 0;
+        } else {
+            var u = load8(buf + i * 2) | (load8(buf + i * 2 + 1) << 8);
+            i = i + 1;
+            if (u == 0) {
+                going = 0;
+            } else {
+                var cp = u;
+                if (u >= 0xD800) {
+                    if (u <= 0xDBFF) {
+                        # A high surrogate: pair it with a following low one.
+                        cp = 0xFFFD;
+                        if (i < 36) {
+                            var lo = load8(buf + i * 2) | (load8(buf + i * 2 + 1) << 8);
+                            if (lo >= 0xDC00) {
+                                if (lo <= 0xDFFF) {
+                                    cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                                    i = i + 1;
+                                }
+                            }
+                        }
+                    } elif (u <= 0xDFFF) {
+                        cp = 0xFFFD;   # a lone low surrogate
+                    }
+                }
+                var keep = 1;
+                if (cp < 0x20) { keep = 0; }
+                if (cp == 0x7F) { keep = 0; }
+                if (cp >= 0x80) { if (cp <= 0x9F) { keep = 0; } }
+                if (keep == 1) { _gpt_put_utf8(sb, cp); }
+            }
         }
     }
     return str_builder_build(sb);
@@ -7183,12 +7297,30 @@ pub fn device_db_open(path): Result {
         _yukti_db = 0;
     }
 
+    # 2.4.1 (audit I073): whether this open creates the file (below).
+    var db_existed = _yk_path_exists(path);
     var db = patra_open(path);
     if (db == 0) {
         sakshi_span_exit();
         return err_io(str_from("failed to open device database"));
     }
     _yukti_db = db;
+
+    # WORKAROUND (2.4.1, audit I073) until patra fixes it upstream: patra
+    # docs/development/issues/2026-10-20-patra-descriptors-not-close-on-exec.md
+    # and 2026-11-05-agnostic-files-created-world-readable.md. The history DB
+    # holds the serial, vendor and mount points of every device the host has
+    # seen; patra creates it 0644 and its descriptor is inherited by every
+    # child (udevadm, for one). The fd gets FD_CLOEXEC, and a file this call
+    # created gets 0600 (a pre-existing file's mode is the admin's). Linux
+    # only: the agnos and Windows peers decline these calls anyway.
+    #ifdef CYRIUS_TARGET_LINUX
+    var dfd = _db_fd(db);
+    if (dfd >= 0) {
+        sys_fcntl(dfd, 2, 1);                             # F_SETFD, FD_CLOEXEC
+        if (db_existed == false) { sys_fchmod(dfd, 384); }   # 0600
+    }
+    #endif
 
     # Create tables if they don't exist
     var s1 = "CREATE TABLE devices (serial STR, vendor STR, ";
@@ -7311,9 +7443,9 @@ pub fn device_db_record_seen(info) {
             str_builder_add_cstr(upd_sb, " WHERE serial = '");
             str_builder_add_str(upd_sb, key_esc);
             str_builder_add_cstr(upd_sb, "'");
-            _db_exec(str_cstr(str_builder_build(upd_sb)),
+            # 2.4.1 (audit I078): the mutators return patra's code (0 = ok).
+            return _db_exec(str_cstr(str_builder_build(upd_sb)),
               "device_db: devices last_seen update failed", 42);
-            return 0;
         }
         patra_result_free(rs);
     }
@@ -7335,10 +7467,8 @@ pub fn device_db_record_seen(info) {
     str_builder_add_cstr(ins_sb, ", ");
     str_builder_add_int(ins_sb, now);
     str_builder_add_cstr(ins_sb, ", 0)");
-    _db_exec(str_cstr(str_builder_build(ins_sb)),
+    return _db_exec(str_cstr(str_builder_build(ins_sb)),
       "device_db: devices insert failed", 32);
-
-    return 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -7354,6 +7484,14 @@ enum MountAction {
 pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     if (_yukti_db == 0) { return 0; }
     if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
+    # 2.4.1 (audit I079): only the three actions are stored; any other value
+    # (a negative one failed the whole statement in patra's tokenizer) is
+    # refused.
+    var action_ok = 0;
+    if (action == ACTION_MOUNT) { action_ok = 1; }
+    if (action == ACTION_UNMOUNT) { action_ok = 1; }
+    if (action == ACTION_EJECT) { action_ok = 1; }
+    if (action_ok == 0) { return PATRA_ERR_SYNTAX; }
 
     var key = _device_key(info);
     var dev_path = di_dev_path(info);
@@ -7378,8 +7516,9 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     str_builder_add_cstr(sb, ", ");
     str_builder_add_int(sb, action);
     str_builder_add_cstr(sb, ")");
-    _db_exec(str_cstr(str_builder_build(sb)),
+    var mh_rc = _db_exec(str_cstr(str_builder_build(sb)),
       "device_db: mount_history insert failed", 38);
+    if (mh_rc != PATRA_OK) { return mh_rc; }
 
     # Update mount_count in devices table.
     #
@@ -7407,7 +7546,7 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
         str_builder_add_cstr(upd_sb, " WHERE serial = '");
         str_builder_add_str(upd_sb, key_esc);
         str_builder_add_cstr(upd_sb, "'");
-        _db_exec(str_cstr(str_builder_build(upd_sb)),
+        return _db_exec(str_cstr(str_builder_build(upd_sb)),
           "device_db: devices mount_count update failed", 44);
     }
 
@@ -7427,6 +7566,10 @@ pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mo
     if (mount_point != 0) {
         if (str_len(mount_point) > 255) { return PATRA_ERR_ROWSZ; }
     }
+    # 2.4.1 (audit I079): the flags are 0 / 1. patra's tokenizer has no
+    # negative literal, so a -1 "true" failed the whole statement.
+    if (read_only != 0) { read_only = 1; }
+    if (auto_mount != 0) { auto_mount = 1; }
 
     # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
     # destroyed the stored preference while the call still returned 0. Now
@@ -8279,6 +8422,9 @@ fn _parse_dotted_quad(host_cstr): i64 {
     return ip;
 }
 
+# host_cstr is a C STRING (audit I108). A NetworkShare's host is a Str, so
+# probe a share with network_probe_host(str_cstr(ns_host(share)), port);
+# passing the Str itself parses its header bytes and reports unreachable.
 pub fn network_probe_host(host_cstr, port) {
     # 2.4.1 (audit I110): the arguments are checked before socket(), so a
     # bad port or host costs no descriptor.
@@ -8690,9 +8836,8 @@ pub fn gpu_info_report(g) {
 #
 # Enumerates ALSA PCM devices (playback + capture) with stable
 # identifiers across hotplug. Surfaces the descriptor shape that
-# vani's `vani_open_yukti(desc, direction)` consumes — vani
-# 0.3.x's typed-yukti-adapter (#8) and multi-device routing (#9)
-# block on this landing.
+# vani's `vani_open_yukti(desc, direction)` consumes, through
+# yukti_audio_card / yukti_audio_device / yukti_audio_direction.
 #
 # Domain split: yukti reports presence + identity only. Capability
 # queries (rate / format / channel range) live on the vani side
@@ -8707,7 +8852,9 @@ pub fn gpu_info_report(g) {
 #                     matches vani's VaniDirection 1:1 so the adapter
 #                     is a copy, not a translation)
 #  +32:  name        (Str — friendly name from
-#                     /proc/asound/card{N}/pcm{D}{p|c}/info)
+#                     /proc/asound/card{N}/pcm{D}{p|c}/info: the `name:`
+#                     value, or `id:` when name is blank, as on ASoC /
+#                     SOF PCMs since 2.4.1)
 #  +40:  driver      (Str — kernel driver from /proc/asound/cards
 #                     line 1 — e.g. "HDA-Intel", "USB-Audio")
 #  +48:  hw_id       (Str — stable identifier across hotplug)
@@ -8722,9 +8869,13 @@ pub fn gpu_info_report(g) {
 #       "pci:0000:04:00.1:dev0:p". Stable across reboots and ALSA
 #       reorderings.
 #   - USB device (USB DAC, USB headset):
-#       "usb:VID:PID:SERIAL:dev{M}:{p|c}" using idVendor / idProduct
-#       / serial files in card{N}/device/. Falls back to the
-#       PRODUCT= uevent triple when serial is missing.
+#       "usb:{PRODUCT}[:{serial}]:dev{M}:{p|c}", where PRODUCT is the
+#       interface uevent's PRODUCT value, "vid/pid/bcdDevice" in
+#       unpadded lowercase hex (e.g. "usb:46d/825/12:dev0:c"), and the
+#       serial, when the device has one, comes from the USB device
+#       directory. bcdDevice is part of it, so a firmware update re-keys
+#       the device; moving to idVendor / idProduct re-keys stored history
+#       and waits for a minor (audit I044 / I052).
 #   - Anything else (loopback, bluetooth, virtual):
 #       "card{N}_dev{M}_{p|c}" — last-resort fallback. Not stable
 #       across reboots; consumers that care should treat this as
@@ -9017,23 +9168,71 @@ fn _audio_read_pcm_name(card, device, direction): i64 {
     str_builder_add_cstr(sb, "/info");
     var path = str_builder_build(sb);
 
-    var buf = alloc(2048);
+    # 2.4.1 (audit I050): this 2 KB buffer was bump-allocated per endpoint
+    # and kept, ~4.3 KB per endpoint per enumeration with the line split. A
+    # fn-local array is per-call stack storage (cyrius 6.3.15+).
+    var rbuf[2048];
     var fd = xopen(str_cstr(path), _YK_O_RDONLY);
     if (fd < 0) { return 0; }
-    var n = sys_read(fd, buf, 2048);
+    var n = sys_read(fd, &rbuf, 2048);
     sys_close(fd);
     if (n <= 0) { return 0; }
+    return _audio_pcm_name_from_text(&rbuf, n);
+}
 
-    # Walk lines — find one starting "name: "
-    var content = str_from_buf(buf, n);
-    var lines = str_split(content, 10);
-    var nlines = vec_len(lines);
-    for (var i = 0; i < nlines; i = i + 1) {
-        var line = vec_get(lines, i);
-        if (_yk_starts_with_cstr(line, "name: ") == 0) { continue; }
-        return str_substr(line, 6, str_len(line));
+# The friendly name in a /proc/asound/cardN/pcmMx/info text: the `name:`
+# value, or the `id:` value when name is blank. 2.4.1 (audit I051): ASoC and
+# SOF PCMs have a blank name and the label on the id line (aplay -l leads
+# with it), so every one of them had no friendly name. Lines are matched in
+# place; only the result is copied.
+fn _audio_pcm_name_from_text(p, n): i64 {
+    var name_s = 0 - 1;
+    var name_e = 0;
+    var id_s = 0 - 1;
+    var id_e = 0;
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } else { if (load8(p + i) == 10) { eol = 1; } }
+        if (eol == 1) {
+            var len = i - start;
+            if (name_s < 0) {
+                if (len >= 6) {
+                    if (memeq(p + start, "name: ", 6)) { name_s = start + 6; name_e = i; }
+                }
+            }
+            if (id_s < 0) {
+                if (len >= 4) {
+                    if (memeq(p + start, "id: ", 4)) { id_s = start + 4; id_e = i; }
+                }
+            }
+            start = i + 1;
+        }
     }
-    return 0;
+    var v = _audio_trimmed(p, name_s, name_e);
+    if (v != 0) { return v; }
+    return _audio_trimmed(p, id_s, id_e);
+}
+
+# p[s, e) without trailing blanks / CR as a new Str, or 0 when empty.
+fn _audio_trimmed(p, s, e): i64 {
+    if (s < 0) { return 0; }
+    var end = e;
+    var going = 1;
+    while (going == 1) {
+        if (end <= s) {
+            going = 0;
+        } else {
+            var c = load8(p + end - 1);
+            var blank = 0;
+            if (c == 32) { blank = 1; }
+            if (c == 13) { blank = 1; }
+            if (c == 9) { blank = 1; }
+            if (blank == 1) { end = end - 1; } else { going = 0; }
+        }
+    }
+    if (end <= s) { return 0; }
+    return str_from_buf(p + s, end - s);
 }
 
 # Helper: test if Str starts with cstr.

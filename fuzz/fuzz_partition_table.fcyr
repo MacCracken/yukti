@@ -169,6 +169,17 @@ fn main() {
     store8(&mbr + 510, 0x55);
     store8(&mbr + 511, 0xAA);
     fuzz_one(&mbr, 512);
+    # A known answer (2.4.1, audit I034): invariants alone passed a parser
+    # that dropped or shifted every entry.
+    var ka_tag, ka = read_partition_table(_tmp_path);
+    _inv(is_ok(ka_tag), "known MBR rejected", 60);
+    _inv(pt_type(ka) == PT_MBR, "known MBR type", 61);
+    _inv(partition_count(ka) == 1, "known MBR has one entry", 62);
+    var kpe = vec_get(pt_entries(ka), 0);
+    _inv(pe_start_lba(kpe) == 2048, "known start LBA", 63);
+    _inv(pe_size_sectors(kpe) == 204800, "known sector count", 64);
+    _inv(pe_type_id(kpe) == 0x83, "known type", 65);
+    _inv(pe_bootable(kpe) == 1, "known boot flag", 66);
 
     # Protective MBR (type 0xEE) + crafted GPT header at LBA 1
     var pgpt[1024];

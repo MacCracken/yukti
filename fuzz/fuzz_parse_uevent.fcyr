@@ -4,19 +4,57 @@
 
 include "src/lib.cyr"
 
+# Fail loudly with a distinct exit code (2.4.1, audit I032: this harness
+# asserted nothing about what was parsed).
+fn _inv(cond, msg, code) {
+    if (cond == 0) {
+        sys_write(2, "INVARIANT VIOLATED: ", 20);
+        sys_write(2, msg, strlen(msg));
+        sys_write(2, "\n", 1);
+        sys_exit(code);
+    }
+    return 0;
+}
+
 fn fuzz_one(buf, len) {
     # parse_uevent should gracefully handle any byte sequence
     var result = parse_uevent(buf, len);
-    # If it parsed successfully, validate the result is usable
+    # An accepted event must hold its contract for EVERY input: a non-empty
+    # action, a /sys path, a subsystem Str (possibly empty, never 0), a
+    # property map, and a dev path that is absolute when present.
     if (result != 0) {
         var action = ue_action(result);
+        _inv(action != 0, "accepted event has no action", 40);
+        _inv(str_len(action) > 0, "accepted event has an empty action", 41);
         var sys_path = ue_sys_path(result);
-        var subsystem = ue_subsystem(result);
-        # Access properties without crashing
-        var props = ue_properties(result);
-        # Try to classify the event
-        classify_device(result);
+        _inv(sys_path != 0, "accepted event has no sys_path", 42);
+        _inv(_yk_starts_with_cstr(sys_path, "/sys"), "sys_path does not start with /sys", 43);
+        _inv(ue_subsystem(result) != 0, "subsystem is 0 (callers do not null-check it)", 44);
+        _inv(ue_properties(result) != 0, "accepted event has no property map", 45);
+        var dp = ue_dev_path(result);
+        if (dp != 0) { _inv(load8(str_data(dp)) == 47, "dev_path is not absolute", 46); }
+        var cls = classify_device(result);
+        _inv(cls >= 0, "class below 0", 47);
+        _inv(cls <= DC_AUDIO, "class above DC_AUDIO", 48);
     }
+    return 0;
+}
+
+# A known answer: the full built event, every interior NUL included
+# (audit I033: the seeds were cut at their first NUL).
+fn _known_answer() {
+    var kbuf[512];
+    var klen = _build_uevent(&kbuf);
+    var e = parse_uevent(&kbuf, klen);
+    _inv(e != 0, "known event rejected", 50);
+    _inv(str_eq_cstr(ue_action(e), "add"), "known action", 51);
+    _inv(str_eq_cstr(ue_subsystem(e), "block"), "known subsystem", 52);
+    _inv(str_eq_cstr(ue_dev_path(e), "/dev/sdb"), "known dev_path", 53);
+    _inv(str_eq_cstr(ue_sys_path(e), "/sys/devices/pci0000:00/usb1/block/sdb"), "known sys_path", 54);
+    var serial = udev_event_property(e, "ID_SERIAL_SHORT");
+    _inv(serial != 0, "known property missing", 55);
+    _inv(str_eq_cstr(serial, "SN12345"), "known property value", 56);
+    _inv(classify_device(e) == DC_USB_STORAGE, "known event classifies as usb-storage", 57);
     return 0;
 }
 
@@ -53,6 +91,7 @@ fn _build_uevent(buf) {
 
 fn main() {
     alloc_init();
+    _known_answer();
 
     # Test with known-good input. strlen() stops at the first \0 byte,
     # so only the header segment below actually reaches parse_uevent.

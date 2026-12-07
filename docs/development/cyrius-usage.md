@@ -84,8 +84,9 @@ passes in full under `qemu-aarch64` and on a real Cortex-A72
 
 ## Dependencies
 
-Resolved by `cyrius deps` into `lib/` (gitignored; symlinks into
-`~/.cyrius/deps/…`). Do **not** re-vendor them by hand.
+Resolved by `cyrius deps` into `lib/` (gitignored; copies of the
+pinned toolchain's snapshot, `~/.cyrius/versions/<pin>/lib`, which is
+also where includes resolve from). Do **not** re-vendor them by hand.
 
 - **Stdlib modules** (ship with Cyrius 6.7.18), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
@@ -138,7 +139,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1153 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1181 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

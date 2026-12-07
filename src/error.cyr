@@ -144,6 +144,10 @@ pub fn err_already_mounted(device, mount_point): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_ALREADY_MOUNTED, device, mount_point));
 }
 
+# Reserved (audit I082): yukti 2.4.1 produces neither TIMEOUT nor
+# UDEV_PARSE. A malformed uevent is dropped with a sakshi warning rather than
+# reported, and no call has a timeout to expire. The kinds stay in the
+# public enum for consumers that match on them.
 pub fn err_timeout(operation): Result {
     return Err(yukti_err_new(YUKTI_ERR_TIMEOUT, operation));
 }
@@ -188,10 +192,12 @@ pub fn map_errno_to_err(errno, operation, path): Result {
     if (errno == 16) { return err_device_busy(path); }
     # ENOMEDIUM=123
     if (errno == 123) { return err_no_media(path); }
-    # Default: IO error
+    # Default (2.4.1, audit I083): every caller is a mount(2) failure, and the
+    # contract (the Rust original's) is MOUNT_FAILED with the device. IO
+    # dropped the path, so a consumer could not tell which mount failed.
     var sb = str_builder_new();
     str_builder_add_cstr(sb, operation);
     str_builder_add_cstr(sb, ": errno ");
     str_builder_add_int(sb, errno);
-    return err_io(str_builder_build(sb));
+    return err_mount_failed(path, str_builder_build(sb));
 }

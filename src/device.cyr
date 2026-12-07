@@ -19,7 +19,15 @@ pub fn device_id_new(s) {
 }
 
 pub fn device_id_new_cstr(cstr) {
-    return device_id_new(str_from(cstr));
+    return device_id_new(_yk_own_cstr(cstr));
+}
+
+# A Str that owns a copy of the cstr c (2.4.1, audit I208). str_from keeps
+# the CALLER's pointer, so an object built from a path in a reused or stack
+# buffer changed, or dangled, under its owner.
+fn _yk_own_cstr(c): Str {
+    if (c == 0) { return str_from(""); }
+    return str_from_buf(c, strlen(c));
 }
 
 pub fn device_id_str(id) {

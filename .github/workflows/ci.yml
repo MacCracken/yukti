@@ -400,7 +400,7 @@ jobs:
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1153
+          floor=1181
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }
@@ -416,6 +416,19 @@ jobs:
         run: |
           CYRIUS_DCE=1 cyrius build programs/core_smoke.cyr build/core_smoke
           ./build/core_smoke
+          # 2.4.1 (audit I008): core_smoke links core + pci, so a call into
+          # alloc / a syscall wrapper / sakshi / another yukti module would
+          # show only as a link failure there IF it is reached. Scan the two
+          # files directly (comments stripped).
+          if sed 's/#.*//' src/core.cyr src/pci.cyr | grep -nE '\b(alloc|fl_alloc|fl_free|syscall|sys_[a-z_0-9]+|x(open|read|write|stat|mkdir|rmdir|unlink)|sakshi_[a-z_]+|str_[a-z_]+|vec_[a-z_]+|map_[a-z_]+)\('; then
+            echo "FAIL: the kernel-safe subset calls into userland (above)"; exit 1
+          fi
+          # 2.4.1 (audit I010): no inline asm in src/ (a hand-assembled
+          # syscall passes the raw-syscall gate).
+          if sed 's/#.*//' src/*.cyr | grep -nE '\basm\s*\{'; then
+            echo "FAIL: inline asm in src/"; exit 1
+          fi
+          echo "kernel-safe subset is pure; src/ has no inline asm"
 
       - name: Fuzz
         run: |
@@ -542,19 +555,26 @@ jobs:
           # rodata. Nothing else catches this — it compiles, runs, and prints
           # plausible output. 2.3.5 found one shipping (`starting udev hotplug
           # monitor` declared 31, actual 29).
+          # 2.4.1 (audit I013): the (literal, length) pair forwarded through
+          # device_db's _db_exec(sql, what, what_len) is checked too, and a call
+          # wrapped across lines is joined before matching.
           python3 - <<'PYEOF'
           import re, glob, sys
-          pat = re.compile(r'(sakshi_(?:warn|info|error|debug|fatal|trace|span_enter))\("((?:[^"\\]|\\.)*)", *(\d+)\)')
+          arg = r'(?:[^,()"]|\((?:[^()]|\([^()]*\))*\))*'   # one argument, parens nested 2 deep
+          pat = re.compile(r'(sakshi_(?:warn|info|error|debug|fatal|trace|span_enter)|_db_exec)\((?:' + arg + r', *)?"((?:[^"\\]|\\.)*)", *(\d+)\)')
           bad = 0
+          checked = 0
           for p in sorted(glob.glob('src/*.cyr') + glob.glob('programs/*.cyr')
                           + glob.glob('tests/tcyr/*.tcyr') + glob.glob('fuzz/*.fcyr')):
-              for i, ln in enumerate(open(p).read().split('\n'), 1):
-                  for m in pat.finditer(ln):
-                      lit = m.group(2).encode().decode('unicode_escape')
-                      if int(m.group(3)) != len(lit):
-                          print(f"FAIL: {p}:{i} {m.group(1)} declared={m.group(3)} actual={len(lit)} :: {lit[:60]!r}")
-                          bad += 1
-          print(f"sakshi literal/length pairs checked (mismatches: {bad})")
+              text = re.sub(r',\s*\n\s*', ', ', open(p).read())
+              for m in pat.finditer(text):
+                  i = text[:m.start()].count('\n') + 1
+                  lit = m.group(2).encode().decode('unicode_escape')
+                  checked += 1
+                  if int(m.group(3)) != len(lit):
+                      print(f"FAIL: {p}:~{i} {m.group(1)} declared={m.group(3)} actual={len(lit)} :: {lit[:60]!r}")
+                      bad += 1
+          print(f"literal/length pairs checked: {checked} (mismatches: {bad})")
           sys.exit(1 if bad else 0)
           PYEOF
           [ $? -eq 0 ] || FAIL=1

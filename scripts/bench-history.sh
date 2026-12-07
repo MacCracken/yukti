@@ -128,9 +128,12 @@ for run in "${RUNS[@]}"; do
     RUN_COMMIT+=("${run#*,}")
 done
 
+# Keyed by (timestamp, commit, bench). 2.4.1 (audit I040): keyed by commit
+# alone, two runs on one commit (a toolchain bump, a re-run) read the same
+# row, so every column showed the last one.
 lookup_ns() {
-    local commit="$1" bench="$2"
-    awk -F, -v c="$commit" -v b="$bench" '$2 == c && $4 == b {print $5}' "$HISTORY_FILE" | tail -1
+    local ts="$1" commit="$2" bench="$3"
+    awk -F, -v t="$ts" -v c="$commit" -v b="$bench" '$1 == t && $2 == c && $4 == b {print $5}' "$HISTORY_FILE" | tail -1
 }
 
 format_ns() {
@@ -184,7 +187,7 @@ format_ns() {
         FIRST_NS=""
         LAST_NS=""
         for r in $(seq 0 $((NUM_RUNS - 1))); do
-            VAL=$(lookup_ns "${RUN_COMMIT[$r]}" "$NAME")
+            VAL=$(lookup_ns "${RUN_TS[$r]}" "${RUN_COMMIT[$r]}" "$NAME")
             FORMATTED=$(format_ns "$VAL")
             printf " %s |" "$FORMATTED"
             if [ -n "$VAL" ]; then
@@ -192,7 +195,8 @@ format_ns() {
                 LAST_NS="$VAL"
             fi
         done
-        if [ -n "$FIRST_NS" ] && [ -n "$LAST_NS" ] && [ "$FIRST_NS" != "$LAST_NS" ]; then
+        # A 0 ns first value divided by zero and aborted the write (I040).
+        if [ -n "$FIRST_NS" ] && [ -n "$LAST_NS" ] && [ "$FIRST_NS" != "$LAST_NS" ] && [ "$FIRST_NS" != "0" ]; then
             DELTA=$(awk "BEGIN {d=($LAST_NS - $FIRST_NS) / $FIRST_NS * 100; printf \"%+.1f%%\", d}")
         else
             DELTA="—"

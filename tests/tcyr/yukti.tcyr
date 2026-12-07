@@ -1424,10 +1424,19 @@ fn test_validate_rule_name_traversal() {
     assert(is_ok(validate_rule(nulish)) == 0, "rule name with newline rejected");
 
     # remove_rule has its own gate — it never went through validate_rule.
-    assert(is_ok(remove_rule(str_from("../../../etc/passwd"), "/tmp")) == 0,
-      "remove_rule rejects traversing name");
-    assert(is_ok(remove_rule(str_from("a/b"), "/tmp")) == 0,
-      "remove_rule rejects name with /");
+    # 2.4.1 (audit I216): asserted on the refusal's reason. Without the name
+    # gate the unlink of "/tmp/../../../etc/passwd.rules" fails anyway, so a
+    # bare "is an error" check passed with the gate deleted.
+    var rt_tag, rt = remove_rule(str_from("../../../etc/passwd"), "/tmp");
+    assert(is_ok(rt_tag) == 0, "remove_rule rejects traversing name");
+    if (is_ok(rt_tag) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(rt), "rule name"), "refused by the name gate");
+    }
+    var rs_tag, rs = remove_rule(str_from("a/b"), "/tmp");
+    assert(is_ok(rs_tag) == 0, "remove_rule rejects name with /");
+    if (is_ok(rs_tag) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(rs), "rule name"), "refused by the name gate (/)");
+    }
 
     # The legitimate name still passes.
     assert(is_ok(validate_rule(r)) == 1, "normal rule name still accepted");
@@ -1911,17 +1920,17 @@ fn test_span_balance_on_error_paths() {
     var base = sakshi_span_depth();
     assert_eq(base, 0, "span depth starts at 0");
 
-    open_tray(str_from("/dev/yukti-no-such-device"));
+    open_tray("/dev/yukti-no-such-device");
     assert_eq(sakshi_span_depth(), base, "open_tray error path balanced");
 
-    close_tray(str_from("/dev/yukti-no-such-device"));
+    close_tray("/dev/yukti-no-such-device");
     assert_eq(sakshi_span_depth(), base, "close_tray error path balanced");
 
-    read_toc(str_from("/dev/yukti-no-such-device"));
+    read_toc("/dev/yukti-no-such-device");
     assert_eq(sakshi_span_depth(), base, "read_toc error path balanced");
 
     var abuf[64];
-    read_audio_sectors(str_from("/dev/yukti-no-such-device"), 0, 0, &abuf, 64);
+    read_audio_sectors("/dev/yukti-no-such-device", 0, 0, &abuf, 64);
     assert_eq(sakshi_span_depth(), base, "read_audio_sectors guard balanced");
 
     storage_unmount(str_cstr(str_from("/yukti-no-such-mount")));
@@ -2930,14 +2939,26 @@ fn test_db_preference_replace_never_loses() {
         assert_eq(pref_read_only(p), 1, "replace took the new read_only");
     }
 
-    # A write patra refuses (a negative flag fails to parse) must leave the
-    # stored row alone and say so. DELETE-then-INSERT destroyed it.
-    var bad = device_db_set_preference(serial, str_from("/mnt/c"), 0 - 1, str_from("ntfs"), 0);
+    # A refused write must leave the stored row alone and say so.
+    # DELETE-then-INSERT destroyed it. (2.4.1: a negative flag used to be
+    # the refusal; I079 normalises flags to 0 / 1, so -1 now stores as 1,
+    # and an over-long mount point is what patra cannot take.)
+    var lb = str_builder_new();
+    for (var i = 0; i < 300; i = i + 1) { str_builder_add_cstr(lb, "x"); }
+    var bad = device_db_set_preference(serial, str_builder_build(lb), 0, str_from("ntfs"), 0);
     assert(bad != 0, "a refused write reports patra's code");
     var q = device_db_get_preference(serial);
     assert(q != 0, "a refused write does not delete the preference");
     if (q != 0) {
         assert(str_eq_cstr(pref_mount_point(q), "/mnt/b"), "a refused write keeps the old value");
+    }
+    # I079: a negative "true" is stored as 1 instead of failing the write.
+    assert_eq(device_db_set_preference(serial, str_from("/mnt/n"), 0 - 1, str_from("vfat"), 0 - 7), 0,
+      "negative flags are normalised and stored");
+    var nq = device_db_get_preference(serial);
+    if (nq != 0) {
+        assert_eq(pref_read_only(nq), 1, "read_only -1 is stored as 1");
+        assert_eq(pref_auto_mount(nq), 1, "auto_mount -7 is stored as 1");
     }
     device_db_close();
     xunlink(path);
@@ -3899,6 +3920,114 @@ fn test_low2_manager() {
     return 0;
 }
 
+# 2.4.1 (audit I073): a history DB yukti creates is 0600, and its fd does
+# not leak into children (workaround until patra fixes both upstream).
+fn test_db_file_mode_and_cloexec() {
+    test_group("device_db file safety");
+    var path = "/tmp/yukti_241_mode.patra";
+    xunlink(path);
+    var o_tag, o = device_db_open(path);
+    assert(is_ok(o_tag), "db opens");
+    var st = alloc(STAT_BUFSZ);
+    if (xstat(path, st) == 0) {
+        assert_eq(load32(st + STAT_MODE) & 511, 384, "a created history DB is 0600");
+    }
+    var flags = sys_fcntl(_db_fd(_yukti_db), 1, 0);   # F_GETFD
+    assert_eq(flags & 1, 1, "its descriptor is close-on-exec");
+    device_db_close();
+    xunlink(path);
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: test-quality gaps (audit I216 / I224 / I146)
+# ===================================================================
+
+# I216: write_rule's success path, and the file it writes.
+fn test_write_rule_success() {
+    test_group("2.4.1 test gaps");
+    var dir = "/tmp/yukti_rules_ok";
+    _kt_rm_tree(dir);
+    xmkdir_p(dir, 493);
+    var r = make_test_rule();
+    var w_tag, w = write_rule(r, dir);
+    assert(is_ok(w_tag), "write_rule writes a valid rule");
+    if (is_ok(w_tag)) {
+        var text = read_procfs_text(str_cstr(w), 65536);
+        assert(text != 0, "the rule file exists");
+        if (text != 0) {
+            var want = render_rule(r);
+            assert(str_contains(text, want), "the file holds the rendered rule");
+        }
+        var d_tag, d = remove_rule(ur_name(r), dir);
+        assert(is_ok(d_tag), "remove_rule removes it");
+    }
+    _kt_rm_tree(dir);
+    return 0;
+}
+
+# I224: the GPU uevent key parser (the 2.1.4 bug returned the whole text).
+fn test_gpu_uevent_key() {
+    var u = str_from("DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_SLOT_NAME=0000:03:00.0\n");
+    var drv = _parse_uevent_key(u, "DRIVER");
+    assert(drv != 0, "DRIVER found");
+    if (drv != 0) { assert(str_eq_cstr(drv, "amdgpu"), "DRIVER is the value only"); }
+    var slot = _parse_uevent_key(u, "PCI_SLOT_NAME");
+    if (slot != 0) { assert(str_eq_cstr(slot, "0000:03:00.0"), "the last line's value"); }
+    assert(slot != 0, "PCI_SLOT_NAME found");
+    assert_eq(_parse_uevent_key(u, "PCI_ID"), 0, "an absent key is 0");
+    assert_eq(_parse_uevent_key(u, "DRIV"), 0, "a key prefix is not the key");
+    return 0;
+}
+
+# I146: the statfs guards themselves are gated.
+fn test_statfs_guards() {
+    var n_tag, n = _statfs_usage_from(_sf_buf(4096, 4096, 0 - 5, 0, 0));
+    assert(is_ok(n_tag) == 0, "negative f_blocks refused");
+    var z_tag, z = _statfs_usage_from(_sf_buf(0, 0, 10, 0, 0));
+    assert(is_ok(z_tag) == 0, "a zero block size refused");
+    var c_tag, c = _statfs_usage_from(_sf_buf(4096, 4096, 10, 50, 50));
+    if (is_ok(c_tag)) {
+        assert_eq(load64(c + 8), 0, "f_bfree above f_blocks clamps: nothing used");
+        assert_eq(load64(c + 16), 40960, "f_bavail above f_blocks clamps to the total");
+    }
+    assert(is_ok(c_tag), "clamped counts still compute");
+    return 0;
+}
+
+# 2.4.1 (audit I130): GPT names decode UTF-16LE to UTF-8.
+fn _gn_put(b, i, u) {
+    store8(b + i * 2, u & 255);
+    store8(b + i * 2 + 1, (u >> 8) & 255);
+    return 0;
+}
+
+fn test_gpt_name_utf8() {
+    test_group("gpt names");
+    var b = alloc(72);
+    memset(b, 0, 72);
+    # "Daten é" then U+1F600 as a surrogate pair, then a lone low surrogate.
+    _gn_put(b, 0, 0x44); _gn_put(b, 1, 0x61); _gn_put(b, 2, 0x74); _gn_put(b, 3, 0x65);
+    _gn_put(b, 4, 0x6E); _gn_put(b, 5, 0x20); _gn_put(b, 6, 0xE9);
+    _gn_put(b, 7, 0xD83D); _gn_put(b, 8, 0xDE00);
+    _gn_put(b, 9, 0xDC00);
+    _gn_put(b, 10, 0x9B);   # C1 CSI: dropped
+    var n = _parse_gpt_name(b);
+    var want = str_builder_new();
+    str_builder_add_cstr(want, "Daten ");
+    str_builder_add_byte(want, 0xC3); str_builder_add_byte(want, 0xA9);
+    str_builder_add_byte(want, 0xF0); str_builder_add_byte(want, 0x9F);
+    str_builder_add_byte(want, 0x98); str_builder_add_byte(want, 0x80);
+    str_builder_add_byte(want, 0xEF); str_builder_add_byte(want, 0xBF); str_builder_add_byte(want, 0xBD);
+    assert(str_eq(n, str_builder_build(want)), "accents, a surrogate pair and a lone surrogate decode to UTF-8");
+    # A Cyrillic name used to come back empty.
+    memset(b, 0, 72);
+    _gn_put(b, 0, 0x0414); _gn_put(b, 1, 0x0430);   # "Да"
+    var c = _parse_gpt_name(b);
+    assert_eq(str_len(c), 4, "two Cyrillic letters are four UTF-8 bytes, not empty");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -4061,6 +4190,11 @@ fn main() {
     test_low2_db_guards();
     test_low2_device_and_parsers();
     test_low2_manager();
+    test_db_file_mode_and_cloexec();
+    test_write_rule_success();
+    test_gpu_uevent_key();
+    test_statfs_guards();
+    test_gpt_name_utf8();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();
@@ -4378,7 +4512,8 @@ fn test_device_db_preferences() {
 
 fn test_device_db_mount_count() {
     fl_init();
-    device_db_open("/tmp/yukti_test_db4.patra");
+    var o4_tag, o4 = device_db_open("/tmp/yukti_test_db4.patra");
+    assert(is_ok(o4_tag), "db open (mount count)");   # 2.4.1 (audit I220): the rest skipped silently
 
     var info = device_info_new(device_id_new_cstr("block:sdb1"), str_from("/dev/sdb1"), DC_USB_STORAGE);
     di_set_serial(info, str_from("MC_TEST"));
@@ -4414,7 +4549,8 @@ fn test_device_db_mount_count() {
 
 fn test_device_db_is_known() {
     fl_init();
-    device_db_open("/tmp/yukti_test_db5.patra");
+    var o5_tag, o5 = device_db_open("/tmp/yukti_test_db5.patra");
+    assert(is_ok(o5_tag), "db open (is_known)");
 
     assert(device_db_is_known(str_from("UNKNOWN_SN")) == 0, "not known");
     assert_eq(device_db_device_count(), 0, "empty db");
@@ -4633,7 +4769,8 @@ fn test_audio_db_str_len_boundary() {
     xunlink("/tmp/yukti_test_audio_len.patra");
     xunlink("/tmp/yukti_test_audio_len.patra.wal");
     fl_init();
-    device_db_open("/tmp/yukti_test_audio_len.patra");
+    var oa_tag, oa = device_db_open("/tmp/yukti_test_audio_len.patra");
+    assert(is_ok(oa_tag), "db open (audio length)");
 
     var hw = _mk_str_of_len(300);
     var a1 = _audio_info_new(2, 0, 0, YUKTI_AUDIO_PLAYBACK,

@@ -549,6 +549,9 @@ fn _parse_dotted_quad(host_cstr): i64 {
     return ip;
 }
 
+# host_cstr is a C STRING (audit I108). A NetworkShare's host is a Str, so
+# probe a share with network_probe_host(str_cstr(ns_host(share)), port);
+# passing the Str itself parses its header bytes and reports unreachable.
 pub fn network_probe_host(host_cstr, port) {
     # 2.4.1 (audit I110): the arguments are checked before socket(), so a
     # bad port or host costs no descriptor.

@@ -14,7 +14,7 @@
 # see src/pci.cyr for the lookup tables).
 #
 # Constructors, serializers, and sysfs queries live in src/device.cyr
-# because they pull in alloc / str_builder / SYS_STAT — userland only.
+# because they pull in alloc / str_builder / xstat — userland only.
 
 # ---------------------------------------------------------------------------
 # DeviceClass enum — 10 variants
@@ -98,6 +98,10 @@ pub fn has_cap(caps, cap) {
 # ---------------------------------------------------------------------------
 # DeviceInfo layout (168 bytes, 21 fields)
 # Constructor lives in src/device.cyr (needs alloc).
+# String fields (id is a DeviceId; dev_path, sys_path, label, vendor, model,
+# serial, fs_type, mount_point, part_table) hold a Str, not a cstr: compare
+# them with str_eq_cstr, and pass str_cstr(...) to the cstr-taking
+# detect_disc_type / filesystem_from_str (audit I058).
 # ---------------------------------------------------------------------------
 
 enum DeviceInfoField {
@@ -230,7 +234,8 @@ pub fn dh_scheduler(h) { return load64(h + DH_SCHEDULER); }
 # bare-metal PCI device identification during bus enumeration.
 # Userland callers get the same API.
 #
-# Source: PCI SIG class-code registry + pci.ids (systemd/hwdata).
+# Source: the PCI Code and ID Assignment Specification (base classes) and
+# pci.ids (hwdata) for the vendor table.
 # Kept intentionally small — covers the classes/vendors likely to
 # matter for boot-time device identification. Extend with specific
 # device_id entries only when a real consumer needs them.

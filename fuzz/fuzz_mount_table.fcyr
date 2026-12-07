@@ -4,20 +4,49 @@
 
 include "src/lib.cyr"
 
+fn _inv(cond, msg, code) {
+    if (cond == 0) {
+        sys_write(2, "INVARIANT VIOLATED: ", 20);
+        sys_write(2, msg, strlen(msg));
+        sys_write(2, "\n", 1);
+        sys_exit(code);
+    }
+    return 0;
+}
+
 fn fuzz_one(dev_path, table_cstr) {
     var table = str_from(table_cstr);
     var result = find_mount_in(dev_path, table);
-    # Result is either 0 (not found) or a Str — both are valid
+    # Result is either 0 (not found) or a Str. A found mount point is
+    # unescaped, so it never contains a raw space (2.4.1, audit I031: this
+    # harness asserted nothing).
     if (result != 0) {
-        # Verify the result is a valid Str
-        var rlen = str_len(result);
-        var rdata = str_data(result);
+        _inv(str_len(result) >= 0, "negative length", 40);
+        _inv(str_data(result) != 0, "Str with no data", 41);
     }
+    return 0;
+}
+
+# Known answers (2.4.1, audit I031), including a table carrying NUL bytes,
+# which a cstr-built table could never express.
+fn _known_answers() {
+    var t = str_from("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/usb\\040key vfat rw 0 0\n");
+    var a = find_mount_in("/dev/sdb1", t);
+    _inv(a != 0, "known mount missing", 50);
+    _inv(str_eq_cstr(a, "/mnt/usb key"), "known mount unescaped", 51);
+    _inv(find_mount_in("/dev/sdc1", t) == 0, "absent device found", 52);
+    var nb[64];
+    memcpy(&nb, "/dev/x\0y /m1 ext4 rw 0 0\n/dev/x /m2 ext4 rw 0 0\n", 50);
+    var nt = str_new(&nb, 50);
+    var r = find_mount_in("/dev/x", nt);
+    _inv(r != 0, "a NUL-carrying line must not hide the next one", 53);
+    _inv(str_eq_cstr(r, "/m2"), "the NUL-carrying source is not /dev/x", 54);
     return 0;
 }
 
 fn main() {
     alloc_init();
+    _known_answers();
 
     # Known-good table
     fuzz_one("/dev/sda1", "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/usb vfat rw 0 0\n");

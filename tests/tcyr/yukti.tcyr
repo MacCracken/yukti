@@ -814,6 +814,7 @@ fn test_db_key_index_threads() {
     _threads_active = 1;
     var own = _db_stmt(_YK_Q_DEV_KNOWN);
     assert(own != 0, "a threaded call gets a statement");
+    assert(_db_stmts != 0, "statements are kept");
     if (_db_stmts != 0) {
         assert(own != load64(_db_stmts + _YK_Q_DEV_KNOWN * 8), "not the kept one");
     }
@@ -1003,6 +1004,7 @@ fn test_mount_options_setters() {
         assert(str_eq_cstr(mount_options_fs(opts), "ext4"), "FS_EXT4 -> ext4");
     }
     mount_options_set_fs_type(opts, FS_HFSPLUS);
+    assert(mount_options_fs(opts) != 0, "FS_HFSPLUS is not auto-detect");
     if (mount_options_fs(opts) != 0) {
         assert(str_eq_cstr(mount_options_fs(opts), "hfsplus"), "FS_HFSPLUS -> hfsplus (mount's name)");
     }
@@ -2489,6 +2491,7 @@ fn test_ldm_handle_event() {
     var info = device_info_new(device_id_new_cstr("block:sdc1"), str_from("/dev/sdc1"), DC_USB_STORAGE);
     assert_eq(_ldm_notify(mgr, info, EK_MOUNTED, str_from("/run/media/STICK")), 1, "a mount notice is sent");
     assert_eq(_ldm_last_kind, EK_MOUNTED, "the listener got EK_MOUNTED");
+    assert(_ldm_last_extra != 0, "EK_MOUNTED carries an extra");
     if (_ldm_last_extra != 0) {
         assert(str_eq_cstr(_ldm_last_extra, "/run/media/STICK"), "EK_MOUNTED carries the mount point");
     }
@@ -2580,6 +2583,7 @@ fn test_udev_db_merge_enumeration() {
     var s_tag, s = _enumerate_devices_db(str_from(root), db);
     assert(is_ok(s_tag), "enumerate with a stale record");
     var sdisk = _mock_find(s, "/dev/sdz");
+    assert(sdisk != 0, "disk enumerated with a stale record");
     if (sdisk != 0) {
         assert_eq(di_part_table(sdisk), 0, "a stale record is not merged");
     }
@@ -2588,6 +2592,7 @@ fn test_udev_db_merge_enumeration() {
     var m_tag, m = enumerate_devices(str_from(root));
     assert(is_ok(m_tag), "enumerate a mock root");
     var mpart = _mock_find(m, "/dev/sdz1");
+    assert(mpart != 0, "partition enumerated under a mock root");
     if (mpart != 0) {
         assert_eq(di_label(mpart), 0, "no host record is merged for a mock root");
     }
@@ -4725,6 +4730,7 @@ fn test_write_rule_atomic() {
         assert(str_eq_cstr(victim, "keep\n"), "and was not written through the link");
     }
     var text = read_procfs_text("/tmp/yukti_rules_atomic/99-yk-test.rules", 4096);
+    assert(text != 0, "the rule file was written");
     if (text != 0) {
         assert(str_contains(text, render_rule(r)), "the rule file holds the rule");
     }
@@ -4734,18 +4740,23 @@ fn test_write_rule_atomic() {
     assert(is_ok(ro_tag) == 0, "a write into an unwritable directory fails");
     _kt_rm_tree(dir);
 
-    # A vendor rules file's name is refused.
+    # A vendor rules file's name is refused. Whether the host ships
+    # 60-persistent-storage.rules decides the answer (looked up here, not
+    # through _rule_masks_vendor, so a broken check cannot agree with
+    # itself); the three assertions run on every host.
     xunlink("/tmp/60-persistent-storage.rules");
-    if (_yk_path_exists("/usr/lib/udev/rules.d/60-persistent-storage.rules")) {
-        var v = _rule_of("60-persistent-storage", "KERNEL", "sdz", "SYMLINK+", "yk");
-        var v_tag, vv = write_rule(v, "/tmp");
-        assert(is_ok(v_tag) == 0, "a vendor rules file's name is refused");
-        if (is_ok(v_tag) == 0) {
-            assert(str_contains_cstr(yukti_err_detail(vv), "vendor"), "the refusal says why");
-        }
-        assert_eq(_yk_path_exists("/tmp/60-persistent-storage.rules"), false, "nothing was written");
-        xunlink("/tmp/60-persistent-storage.rules");
-    }
+    var vendor = false;
+    if (_yk_path_exists("/usr/lib/udev/rules.d/60-persistent-storage.rules")) { vendor = true; }
+    if (_yk_path_exists("/lib/udev/rules.d/60-persistent-storage.rules")) { vendor = true; }
+    var v = _rule_of("60-persistent-storage", "KERNEL", "sdz", "SYMLINK+", "yk");
+    var v_tag, vv = write_rule(v, "/tmp");
+    assert_eq(is_ok(v_tag) == 0, vendor, "refused exactly when a vendor file has the name");
+    var says = false;
+    if (is_ok(v_tag) == 0) { says = str_contains_cstr(yukti_err_detail(vv), "vendor"); }
+    assert_eq(says, vendor, "the refusal names the vendor file");
+    assert_eq(_yk_path_exists("/tmp/60-persistent-storage.rules"), vendor == false,
+      "written only when no vendor file has the name");
+    xunlink("/tmp/60-persistent-storage.rules");
     return 0;
 }
 
@@ -4782,13 +4793,15 @@ fn test_errno_mapping() {
     if (is_ok(h_t) == 0) {
         assert(str_contains_cstr(yukti_err_detail(h), "errno 5"), "and its errno");
     }
-    # statfs on a path the caller cannot search (non-root only).
-    if (sys_geteuid() != 0) {
-        var u_t, u = filesystem_usage("/root/.yukti-no-such");
-        if (is_ok(u_t) == 0) {
-            assert_eq(yukti_err_kind(u), YUKTI_ERR_PERMISSION_DENIED, "statfs EACCES -> PERMISSION_DENIED");
-        }
-    }
+    # statfs under a directory the caller cannot search (mode 0). Root
+    # searches it anyway and gets ENOENT, the IO default, so the expected
+    # kind follows the uid and the assertion runs on every host.
+    xmkdir("/tmp/yukti_noperm", 0);
+    var want = YUKTI_ERR_PERMISSION_DENIED;
+    if (sys_geteuid() == 0) { want = YUKTI_ERR_IO; }
+    var u_t, u = filesystem_usage("/tmp/yukti_noperm/x");
+    assert_eq(_kind_of(u_t, u), want, "statfs EACCES -> PERMISSION_DENIED (IO as root)");
+    xrmdir("/tmp/yukti_noperm");
     return 0;
 }
 
@@ -4803,33 +4816,32 @@ fn test_mount_point_collisions() {
     assert(is_ok(b_t) == 0, "the /run/media base itself is refused");
     # The root directory is always a mount root; a fresh directory is not.
     var rfd = xopen("/", O_RDONLY | O_DIRECTORY);
-    if (rfd >= 0) {
-        assert(_yk_fd_is_mount_root(rfd), "/ is a mount root");
-        sys_close(rfd);
-    }
+    assert(rfd >= 0, "/ opens");
+    assert(_yk_fd_is_mount_root(rfd), "/ is a mount root");
+    if (rfd >= 0) { sys_close(rfd); }
     xmkdir_p("/tmp/yukti_mr_test", 493);
     var dfd = xopen("/tmp/yukti_mr_test", O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        assert(_yk_fd_is_mount_root(dfd) == false, "a plain directory is not");
-        sys_close(dfd);
-    }
+    assert(dfd >= 0, "a fresh directory opens");
+    assert(_yk_fd_is_mount_root(dfd) == false, "a plain directory is not");
+    if (dfd >= 0) { sys_close(dfd); }
     xrmdir("/tmp/yukti_mr_test");
-    # A mount over a mount point is refused at the pin (where /tmp is one).
+    # A mount over a mount point is refused at the pin. Whether /tmp is one
+    # depends on the host (a tmpfs on Arch; part of / on Ubuntu runners and
+    # the Pi), so every host runs these two assertions and expects its own
+    # answer: the suite's count must not depend on the host (2.5.0's CI
+    # floor failed on exactly this).
     var tfd = xopen("/tmp", O_RDONLY | O_DIRECTORY);
-    var tmp_is_root = false;
-    if (tfd >= 0) {
-        tmp_is_root = _yk_fd_is_mount_root(tfd);
-        sys_close(tfd);
+    var tmp_is_root = _yk_fd_is_mount_root(tfd);
+    if (tfd >= 0) { sys_close(tfd); }
+    var opts = mount_options_new();
+    mount_options_set_point(opts, "/tmp");
+    var m_t, m = storage_mount("/dev/yukti-no-such-dev", opts);
+    assert(is_ok(m_t) == 0, "mounting a missing device over /tmp fails");
+    var refused = false;
+    if (is_ok(m_t) == 0) {
+        refused = str_contains_cstr(yukti_err_detail(m), "already a mount point");
     }
-    if (tmp_is_root) {
-        var opts = mount_options_new();
-        mount_options_set_point(opts, "/tmp");
-        var m_t, m = storage_mount("/dev/yukti-no-such-dev", opts);
-        assert(is_ok(m_t) == 0, "mounting over /tmp fails");
-        if (is_ok(m_t) == 0) {
-            assert(str_contains_cstr(yukti_err_detail(m), "already a mount point"), "refused as a mount point");
-        }
-    }
+    assert_eq(refused, tmp_is_root, "refused as a mount point exactly when /tmp is one");
     return 0;
 }
 

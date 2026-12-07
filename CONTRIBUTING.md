@@ -85,7 +85,14 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 
 ## Testing
 
-- 1444 assertions is the current floor — do not regress (CI enforces it)
+- 1452 assertions is the current floor — do not regress (CI enforces it)
+- The count must not depend on the host. When what a test checks differs
+  by machine (is `/tmp` a mount point, is the user root, does a vendor file
+  exist), run the same assertions everywhere and expect that machine's
+  answer (`assert_eq(refused, tmp_is_root, ...)`), never skip them
+- Guard a block of assertions with an assertion of its condition first
+  (`assert(x != 0, ...); if (x != 0) { ... }`), so a failure is reported,
+  not skipped
 - Hardware-dependent logic must be reachable from mock data (see
   `find_mount_in()` taking a string, not `/proc/mounts`)
 - Parsers get a fuzz target (`fuzz/*.fcyr`) before merge

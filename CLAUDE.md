@@ -36,7 +36,7 @@ re-learning the layout.
 - **Source**: 10,699 lines across 18 files in `src/` — 16 domain modules
   (10,656 lines, matching the `[lib]` module list in `cyrius.cyml`) plus
   the `lib.cyr` include chain and the `main.cyr` CLI entry point
-- **Tests**: 1444 assertions (+15 in `yukti_raw_include.tcyr`), 3 fuzz harnesses, 46 benchmarks;
+- **Tests**: 1452 assertions (+15 in `yukti_raw_include.tcyr`), 3 fuzz harnesses, 46 benchmarks;
   green on x86_64, under `qemu-aarch64` and `qemu-x86_64` (both in CI), and on a real Cortex-A72 (Pi 4)
 - **Binary**: ~145 KB x86_64 static ELF (148,032 bytes, `CYRIUS_DCE=1`;
   582,208 without DCE), zero external dependencies
@@ -97,7 +97,7 @@ At a glance:
 ```bash
 cyrius deps                              # resolve deps into lib/
 cyrius build src/main.cyr build/yukti    # build CLI
-cyrius test tests/tcyr/yukti.tcyr        # 1444 assertions
+cyrius test tests/tcyr/yukti.tcyr        # 1452 assertions
 cyrius distlib                           # → dist/yukti.cyr (full)
 cyrius distlib core                      # → dist/yukti-core.cyr (kernel-safe)
 ```
@@ -131,7 +131,7 @@ programs/
 dist/
   yukti.cyr        — full userland bundle (`cyrius distlib`)
   yukti-core.cyr   — kernel-safe bundle (`cyrius distlib core`)
-tests/tcyr/        — 1444 assertions across all modules
+tests/tcyr/        — 1452 assertions across all modules
 tests/bcyr/        — benchmarks with batch timing
 fuzz/              — 3 fuzz targets (uevent, mount table, partition table)
 docs/benchmarks/   — auto-generated results.md + history.csv
@@ -178,7 +178,7 @@ produce a compile-clean bundle.
 1. Cleanliness: `cyrius build` (0 warnings), `cyrius lint` (0 warnings),
    `cyrius fmt --check` diff-clean, `cyrius vet src/lib.cyr` clean (vet
    does not recurse: `src/main.cyr` reaches one dep, the 2.3.6 gate audit)
-2. Test sweep: 1444+ assertions pass, fuzz harnesses pass
+2. Test sweep: 1452+ assertions pass, fuzz harnesses pass
 3. Benchmark baseline: `cyrius bench tests/bcyr/yukti.bcyr`, save CSV
 4. Internal deep review — gaps, optimizations, correctness, docs
 5. External research — udev / sysfs / block-layer changes since last pass
@@ -229,7 +229,7 @@ Severity levels: **CRITICAL** (exploitable immediately) / **HIGH**
 
 Ship as the last patch of the current minor (e.g. 1.2.5 before 1.3.0):
 
-1. Full test suite — 1444+ pass, 0 failures
+1. Full test suite — 1452+ pass, 0 failures
 2. Benchmark baseline — `cyrius bench`, save CSV for comparison
 3. Dead code audit — review `dead:` list from `cyrius build`, remove
    unreferenced source
@@ -345,8 +345,11 @@ variant in 6.6.20); `break` has been reliable since 3.4.6.
   `src/syscalls.cyr`.
 - **Poison gate** (2.4.1): the suite also runs with `CYRIUS_POISON=1`; a
   double free or use after free in yukti's paths stops it (exit 86).
-- **Assertion floor** (2.4.1): the Test step fails below 1444 passed
-  assertions. Raise it with the count, never lower it.
+- **Assertion floor** (2.4.1): the Test step fails below 1452 passed
+  assertions. Raise it with the count, never lower it. The count must not
+  depend on the host: a test whose subject differs by machine (is `/tmp` a
+  mount point, is the user root) runs the same assertions everywhere and
+  expects that machine's answer.
 - **Predicate gate** (2.5.0): every public fn named like a predicate
   (`is_*`, `has_*`, `*_is_*`, `*_has_*`) declares `: bool`.
 - **Concurrency**: CI uses `cancel-in-progress: true` keyed on workflow + ref

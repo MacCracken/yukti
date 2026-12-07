@@ -421,11 +421,13 @@ jobs:
         #
         # The assertion floor (2.4.1, audit I009): a suite that silently loses
         # test functions still reads "N passed, 0 failed". Raise it with the
-        # count; never lower it to make a run pass.
+        # count; never lower it to make a run pass. The count must be the same
+        # on every host (2.5.0: a test that ran two assertions only where /tmp
+        # is a mount point read 1444 locally and 1442 here, and failed this).
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1444
+          floor=1452
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }

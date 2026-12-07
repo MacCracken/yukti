@@ -23,11 +23,14 @@ Also:
 
 Verification:
 
-- **Tests:** 1444/1444 in `yukti.tcyr` (245 new assertions) and 15/15 in
-  `yukti_raw_include.tcyr` under `--no-deps`. Also 1444/1444 with
-  `CYRIUS_DCE=1`, under `qemu-aarch64` and under `qemu-x86_64`, and
-  1442/1442 on the Pi 4 (two host-conditional assertions do not apply
-  there). Under the poison allocator: 1433/1433. The three fuzz harnesses
+- **Tests:** 1452/1452 in `yukti.tcyr` (253 new assertions) and 15/15 in
+  `yukti_raw_include.tcyr` under `--no-deps`. Also 1452/1452 with
+  `CYRIUS_DCE=1`, under `qemu-aarch64`, under `qemu-x86_64` and on the Pi 4.
+  Under the poison allocator: 1441/1441. The count is the same on every
+  host. A first cut ran two assertions only where `/tmp` is a mount point,
+  so it read 1444 on the build host and 1442 on the Pi and the CI runner,
+  and the new floor failed CI. Such checks now run everywhere and expect
+  each host's own answer. The three fuzz harnesses
   pass. Each fix's guards were disabled one at a time in a scratch copy of
   the tree, 70 mutations in all, and every one failed an assertion; the
   forged-uevent test also ran live under `unshare -rn`.

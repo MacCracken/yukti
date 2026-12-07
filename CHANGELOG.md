@@ -41,6 +41,32 @@ Verification:
   predicates. All 16 artifacts build with 0 warnings.
 - **Size:** Linux x86_64 DCE 137,720 → 148,032 bytes; without DCE 559,608
   → 582,208.
+- **Benchmarks:** no 2.5.0 code path is slower. The full suite's 2.4.1 vs
+  2.5.0 A/B on the x86_64 host is discarded: other jobs held it at load 20
+  on 16 cores, and its per-run geomean swung from 0.96 to 1.36. On the idle
+  Pi 4, the 17 benches that moved or are controls ran pinned to one core,
+  10 interleaved pairs:
+  - slower, with ranges that do not overlap (4): `mount_options_create`
+    +36%, `classify_optical` +28%, `validate_mount_deep` +13% and
+    `validate_mount_ok` +5%;
+  - faster, the same way (5): `detect_disc_type_cd` −20%,
+    `device_info/create` −4.5%, `find_mount_in` −3.4%, `device_id/eq` −1.6%
+    and `parse_uevent` −0.7%;
+  - overlapping (8).
+
+  Run alone in a fresh process, `classify_optical` overlapped (+7%). The
+  other three slower ones and `detect_disc_type_cd` held, and none of their
+  code changed meaningfully. `mount_options_new` disassembles to the same
+  instructions in both builds, calling `alloc` and `str_from` at the same
+  addresses. The shifts come from where the string literals land. Moving
+  only the literals (a 1-63 byte literal ahead of yukti's, code unchanged)
+  swings `mount_options_create` from 558 to 699 ns, `validate_mount_deep`
+  from 7,325 to 7,924 ns and `detect_disc_type_cd` between 244 and 314 ns.
+  The cause: the stdlib `strlen` walks bytes to an 8-byte boundary, and
+  cycc packs literals unaligned. That is the open cyrius
+  issue `2026-11-04-unaligned-literals-make-strlen-cost-layout-dependent.md`.
+  Moving the code by 88-376 bytes, or the heap by 0-56 bytes, changed none of
+  them.
 - **Downstream:** jalwa compares `device_info_is_mounted(...) == 1`, which a
   bool still satisfies. It passes untyped values to `detect_disc_type`, so
   the new `: cstring` raises no warning there. Its constructor and setter
@@ -140,14 +166,15 @@ Verification:
   `devices.serial`, `preferences.serial` and `audio_devices.hw_id`. The
   indexes are built once, when the new `yukti_schema` marker table is
   created (a new database, or one from before 2.5.0), because re-issuing
-  CREATE INDEX rebuilds the tree. Measured with 1,000 devices, interleaved
-  A/B against 2.4.1, 3 rounds:
+  CREATE INDEX rebuilds the tree. Measured with 1,000 devices in a tmpfs
+  database, interleaved A/B against 2.4.1, 3 rounds per host. The Pi 4 was
+  idle and its rounds agree within 1%; the x86_64 host carried other jobs.
 
-  | Call | 2.4.1 | 2.5.0 |
-  |---|---:|---:|
-  | `device_db_is_known` | 1.79–1.85 ms | 26 µs |
-  | `device_db_record_seen`, new device | 947–955 µs | 50–51 µs |
-  | `device_db_set_preference` | 127–129 µs | 115–117 µs |
+  | Call | x86_64 2.4.1 | x86_64 2.5.0 | Pi 4 2.4.1 | Pi 4 2.5.0 |
+  |---|---:|---:|---:|---:|
+  | `device_db_is_known` | 1.79–1.85 ms | 26 µs | 23.1–23.2 ms | 160 µs |
+  | `device_db_record_seen`, new device | 947–955 µs | 50–51 µs | 11.9 ms | 298 µs |
+  | `device_db_set_preference` | 127–129 µs | 115–117 µs | 893–907 µs | 643–651 µs |
 - **Preference keys (audit I075, MEDIUM).** The preference, mount-count and
   is-known calls take a serial, but `device_db` stores a serial-less device
   under `vendor:model`, which no caller could compute, and a 0 serial matched

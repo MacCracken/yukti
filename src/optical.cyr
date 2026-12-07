@@ -47,33 +47,33 @@ pub fn disc_type_to_str(dt) {
     return "Unknown";
 }
 
-pub fn disc_type_has_audio(dt) {
-    if (dt == DT_CD_AUDIO) { return 1; }
-    if (dt == DT_CD_MIXED) { return 1; }
-    return 0;
+pub fn disc_type_has_audio(dt): bool {
+    if (dt == DT_CD_AUDIO) { return true; }
+    if (dt == DT_CD_MIXED) { return true; }
+    return false;
 }
 
-pub fn disc_type_has_data(dt) {
-    if (dt == DT_CD_DATA) { return 1; }
-    if (dt == DT_CD_MIXED) { return 1; }
-    if (dt == DT_DVD_ROM) { return 1; }
-    if (dt == DT_DVD_WRITABLE) { return 1; }
-    if (dt == DT_DVD_VIDEO) { return 1; }
-    if (dt == DT_BLURAY) { return 1; }
-    if (dt == DT_BLURAY_VIDEO) { return 1; }
-    if (dt == DT_DVD_WRITABLE_DL) { return 1; }
-    if (dt == DT_DVD_ROM_DL) { return 1; }
-    if (dt == DT_DVD_DUAL_SIDED) { return 1; }
-    if (dt == DT_BLURAY_DL) { return 1; }
-    if (dt == DT_BLURAY_XL) { return 1; }
-    return 0;
+pub fn disc_type_has_data(dt): bool {
+    if (dt == DT_CD_DATA) { return true; }
+    if (dt == DT_CD_MIXED) { return true; }
+    if (dt == DT_DVD_ROM) { return true; }
+    if (dt == DT_DVD_WRITABLE) { return true; }
+    if (dt == DT_DVD_VIDEO) { return true; }
+    if (dt == DT_BLURAY) { return true; }
+    if (dt == DT_BLURAY_VIDEO) { return true; }
+    if (dt == DT_DVD_WRITABLE_DL) { return true; }
+    if (dt == DT_DVD_ROM_DL) { return true; }
+    if (dt == DT_DVD_DUAL_SIDED) { return true; }
+    if (dt == DT_BLURAY_DL) { return true; }
+    if (dt == DT_BLURAY_XL) { return true; }
+    return false;
 }
 
-pub fn disc_type_is_writable(dt) {
-    if (dt == DT_DVD_WRITABLE) { return 1; }
-    if (dt == DT_DVD_WRITABLE_DL) { return 1; }
-    if (dt == DT_BLANK) { return 1; }
-    return 0;
+pub fn disc_type_is_writable(dt): bool {
+    if (dt == DT_DVD_WRITABLE) { return true; }
+    if (dt == DT_DVD_WRITABLE_DL) { return true; }
+    if (dt == DT_BLANK) { return true; }
+    return false;
 }
 
 # Nominal sector capacity for a disc type (for size estimation when
@@ -164,21 +164,30 @@ enum OpticalIoctl {
 #  32: duration_secs_x100 (integer, e.g. 18050 = 180.50s)
 # ---------------------------------------------------------------------------
 
+enum TocEntryField {
+    TE_NUMBER = 0;
+    TE_TRACK_TYPE = 8;
+    TE_START_LBA = 16;
+    TE_LENGTH_SECTORS = 24;
+    TE_DURATION_X100 = 32;
+    TE_SIZE = 40;
+}
+
 pub fn toc_entry_new(number, track_type, start_lba, length_sectors, duration_x100) {
-    var e = alloc(40);
-    store64(e, number);
-    store64(e + 8, track_type);
-    store64(e + 16, start_lba);
-    store64(e + 24, length_sectors);
-    store64(e + 32, duration_x100);
+    var e = alloc(TE_SIZE);
+    store64(e + TE_NUMBER, number);
+    store64(e + TE_TRACK_TYPE, track_type);
+    store64(e + TE_START_LBA, start_lba);
+    store64(e + TE_LENGTH_SECTORS, length_sectors);
+    store64(e + TE_DURATION_X100, duration_x100);
     return e;
 }
 
-pub fn te_number(e) { return load64(e); }
-pub fn te_track_type(e) { return load64(e + 8); }
-pub fn te_start_lba(e) { return load64(e + 16); }
-pub fn te_length_sectors(e) { return load64(e + 24); }
-pub fn te_duration_x100(e) { return load64(e + 32); }
+pub fn te_number(e) { return load64(e + TE_NUMBER); }
+pub fn te_track_type(e) { return load64(e + TE_TRACK_TYPE); }
+pub fn te_start_lba(e) { return load64(e + TE_START_LBA); }
+pub fn te_length_sectors(e) { return load64(e + TE_LENGTH_SECTORS); }
+pub fn te_duration_x100(e) { return load64(e + TE_DURATION_X100); }
 
 # ---------------------------------------------------------------------------
 # DiscToc struct
@@ -188,17 +197,24 @@ pub fn te_duration_x100(e) { return load64(e + 32); }
 #  16: total_size_bytes
 # ---------------------------------------------------------------------------
 
+enum DiscTocField {
+    TOC_DISC_TYPE = 0;
+    TOC_TRACKS = 8;
+    TOC_TOTAL_SIZE = 16;
+    TOC_SIZE = 24;
+}
+
 pub fn disc_toc_new(disc_type, tracks_vec, total_size) {
-    var t = alloc(24);
-    store64(t, disc_type);
-    store64(t + 8, tracks_vec);
-    store64(t + 16, total_size);
+    var t = alloc(TOC_SIZE);
+    store64(t + TOC_DISC_TYPE, disc_type);
+    store64(t + TOC_TRACKS, tracks_vec);
+    store64(t + TOC_TOTAL_SIZE, total_size);
     return t;
 }
 
-pub fn toc_disc_type(t) { return load64(t); }
-pub fn toc_tracks(t) { return load64(t + 8); }
-pub fn toc_total_size(t) { return load64(t + 16); }
+pub fn toc_disc_type(t) { return load64(t + TOC_DISC_TYPE); }
+pub fn toc_tracks(t) { return load64(t + TOC_TRACKS); }
+pub fn toc_total_size(t) { return load64(t + TOC_TOTAL_SIZE); }
 
 pub fn toc_audio_track_count(toc) {
     var tracks = toc_tracks(toc);
@@ -249,17 +265,12 @@ fn _optical_errno_err(errno, what_cstr, dev_path_cstr): Result {
     # str_clone: str_from keeps the CALLER's pointer, so a path built in a
     # reused buffer would change under the error (2.4.1, audit I112).
     var dp = str_clone(str_from(dev_path_cstr));
-    if (errno == ENOMEDIUM) { return err_no_media(dp); }
-    if (errno == 13) { return err_permission_denied(str_from(what_cstr), dp); }
-    if (errno == 1) { return err_permission_denied(str_from(what_cstr), dp); }
+    var c_tag, c = _yk_errno_common(errno, what_cstr, dp);
+    if (is_ok(c_tag) == 0) { return Err(c); }
     if (errno == 2) { return err_device_not_found(dp); }    # ENOENT
     if (errno == 6) { return err_device_not_found(dp); }    # ENXIO
     if (errno == 19) { return err_device_not_found(dp); }   # ENODEV
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, what_cstr);
-    str_builder_add_cstr(sb, ": errno ");
-    str_builder_add_int(sb, errno);
-    return err_tray_failed(str_builder_build(sb));
+    return err_tray_failed(_yk_errno_detail(what_cstr, errno));
 }
 
 fn _open_optical_device(dev_path_cstr): Result {
@@ -271,7 +282,8 @@ fn _open_optical_device(dev_path_cstr): Result {
         if (0 - fd == 2) { return _optical_errno_err(2, "open", dev_path_cstr); }
         if (0 - fd == 6) { return _optical_errno_err(6, "open", dev_path_cstr); }
         if (0 - fd == 19) { return _optical_errno_err(19, "open", dev_path_cstr); }
-        return err_io(str_from(dev_path_cstr));
+        if (0 - fd == 16) { return _optical_errno_err(16, "open", dev_path_cstr); }
+        return err_io(_yk_errno_detail(dev_path_cstr, 0 - fd));
     }
     return Ok(fd);
 }
@@ -280,7 +292,7 @@ fn _open_optical_device(dev_path_cstr): Result {
 # open_tray — eject/open optical drive tray
 # ---------------------------------------------------------------------------
 
-pub fn open_tray(dev_path_cstr): Result {
+pub fn open_tray(dev_path_cstr: cstring): Result {
     sakshi_span_enter("open_tray", 9);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -305,7 +317,7 @@ pub fn open_tray(dev_path_cstr): Result {
 # close_tray — close optical drive tray
 # ---------------------------------------------------------------------------
 
-pub fn close_tray(dev_path_cstr): Result {
+pub fn close_tray(dev_path_cstr: cstring): Result {
     sakshi_span_enter("close_tray", 10);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -330,7 +342,7 @@ pub fn close_tray(dev_path_cstr): Result {
 # drive_status — query tray state
 # ---------------------------------------------------------------------------
 
-pub fn drive_status(dev_path_cstr): Result {
+pub fn drive_status(dev_path_cstr: cstring): Result {
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) { return Err(fd_r); }
     var fd = fd_r;
@@ -440,7 +452,7 @@ fn _toc_track_length(start_lba, next_lba, this_is_data, next_is_data, ms_lba): i
 # back as a CD type and total_size is the MSF lead-out times 2048, which tops
 # out near 2.39 GB. Take a DVD / BD's capacity from the block device (sysfs
 # `size`), not from here.
-pub fn read_toc(dev_path_cstr): Result {
+pub fn read_toc(dev_path_cstr: cstring): Result {
     sakshi_span_enter("read_toc", 8);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -601,7 +613,7 @@ pub fn read_toc(dev_path_cstr): Result {
 #   16..23 buf u64 (user pointer)
 # ---------------------------------------------------------------------------
 
-pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Result {
+pub fn read_audio_sectors(dev_path_cstr: cstring, start_lba, nframes, buf, buflen): Result {
     if (nframes <= 0) { return err_tray_failed(str_from("nframes must be > 0")); }
     # 2.4.1 (audit I120): the request carries a 32-bit LBA; 2^32 + 16 read
     # LBA 16 and returned Ok.
@@ -651,7 +663,7 @@ fn _read_audio_fd(fd, start_lba, nframes, buf): i64 {
 # Convenience: read the whole audio track described by a TocEntry
 # into `buf`. Returns Ok(bytes_read) or Err. Loops the single-ioctl
 # cap internally — a 4-minute track is ~18000 sectors ≈ 240 calls.
-pub fn read_audio_track(dev_path_cstr, entry, buf, buflen): Result {
+pub fn read_audio_track(dev_path_cstr: cstring, entry, buf, buflen): Result {
     if (te_track_type(entry) != TT_AUDIO) {
         return err_tray_failed(str_from("read_audio_track: not an audio track"));
     }
@@ -715,7 +727,7 @@ pub fn classify_toc_tracks(has_audio, has_data) {
 # Zero-alloc case-insensitive matching
 # ---------------------------------------------------------------------------
 
-pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
+pub fn detect_disc_type(media_type_cstr: cstring, has_audio, has_data) {
     # 2.4.1 (audit I122): a NULL media type crashed the process (strlen(0)).
     if (media_type_cstr == 0) { return DT_UNKNOWN; }
     if (_str_eq_ci(media_type_cstr, "cd")) {
@@ -758,17 +770,17 @@ pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
 # is_dvd_video — check if mount point contains VIDEO_TS directory
 # ---------------------------------------------------------------------------
 
-pub fn is_dvd_video(mount_point_cstr) {
-    if (mount_point_cstr == 0) { return 0; }   # 2.4.1 (audit I122)
+pub fn is_dvd_video(mount_point_cstr: cstring): bool {
+    if (mount_point_cstr == 0) { return false; }   # 2.4.1 (audit I122)
     var sb1 = str_builder_new();
     str_builder_add_cstr(sb1, mount_point_cstr);
     str_builder_add_cstr(sb1, "/VIDEO_TS");
-    if (is_dir(str_builder_build(sb1))) { return 1; }
+    if (is_dir(str_builder_build(sb1))) { return true; }
 
     var sb2 = str_builder_new();
     str_builder_add_cstr(sb2, mount_point_cstr);
     str_builder_add_cstr(sb2, "/video_ts");
-    if (is_dir(str_builder_build(sb2))) { return 1; }
+    if (is_dir(str_builder_build(sb2))) { return true; }
 
-    return 0;
+    return false;
 }

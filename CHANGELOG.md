@@ -5,6 +5,352 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - Unreleased
+
+**The surface release.** 2.5.0 takes the 2026-12-06 audit findings that 2.4.1
+could not: the ones that change an API, a stored identifier or a contract
+(`docs/audit/2026-12-06-audit.md`, disposition 2.5.0). The audit's two open
+HIGH items close:
+- enumeration merges udevd's database (I185);
+- the hotplug monitor reads udevd's own events, checking who sent them
+  (I198).
+
+Also:
+- `LinuxDeviceManager` owns its cache and runs a wired hotplug path;
+- device_db binds every value and indexes its lookups;
+- audio keys survive firmware updates, port moves and SoC boards;
+- udev rules can be written safely from device strings.
+
+Verification:
+
+- **Tests:** 1444/1444 in `yukti.tcyr` (245 new assertions) and 15/15 in
+  `yukti_raw_include.tcyr` under `--no-deps`. Also 1444/1444 with
+  `CYRIUS_DCE=1`, under `qemu-aarch64` and under `qemu-x86_64`, and
+  1442/1442 on the Pi 4 (two host-conditional assertions do not apply
+  there). Under the poison allocator: 1433/1433. The three fuzz harnesses
+  pass. Each fix's guards were disabled one at a time in a scratch copy of
+  the tree, 70 mutations in all, and every one failed an assertion; the
+  forged-uevent test also ran live under `unshare -rn`.
+- **Hardware:** on the Pi 4 all six aarch64 targets ran green, and its
+  three built-in sound cards key as `platform:bcm2835-audio:dev0:p`,
+  `platform:fef00700.hdmi:dev0:p` and `platform:fef05700.hdmi:dev0:p`
+  (2.4.1: `card0_dev0_p` ...).
+- **Gates:** lint, fmt, vet, the stdlib-name scan (0 redeclared), the
+  security scan and `core_smoke` pass. The header gate reports 54
+  pair-returning prototypes and 0 refusals, and the new predicate gate 26
+  predicates. All 16 artifacts build with 0 warnings.
+- **Size:** Linux x86_64 DCE 137,720 → 148,032 bytes; without DCE 559,608
+  → 582,208.
+- **Downstream:** jalwa compares `device_info_is_mounted(...) == 1`, which a
+  bool still satisfies. It passes untyped values to `detect_disc_type`, so
+  the new `: cstring` raises no warning there. Its constructor and setter
+  calls hit the parameters left unannotated. vani only prints
+  `yukti_audio_hw_id`.
+
+### Fixed
+
+- **Enumeration reads the udev database (audit I185, the rest of the 2.4.1
+  HIGH).** `enumerate_devices` built its events from sysfs alone, so no
+  enumerated device had a filesystem label, type or UUID, an ATA or USB
+  serial, or a partition table type: those come from udevd. It now merges
+  udevd's record, `/run/udev/data/b<MAJ>:<MIN>` (the `E:` lines), into each
+  device's properties:
+  - a key sysfs set keeps its value, and a key the kernel's own uevent carries
+    (`MAJOR`, `DEVNAME`, ...) is never taken from a record. A SAT USB
+    enclosure's record says `ID_BUS=ata`; its class still comes from the
+    `usb<N>` path;
+  - a record for another `diskseq` is refused. Its `disk/by-diskseq/` link
+    names the device that held this major:minor before, whose remove udevd
+    has not processed yet. A record with no such link (systemd < 250) is used;
+  - an empty value is no value, and a record of 16 KiB or more is refused;
+  - only the real `/sys` reads `/run/udev/data`. Under any other root the
+    host's record for the same major:minor would describe another device.
+
+  On the build host the CLI lists `AGNOSBOOT`, `agnos-fs`, `fstest` and
+  `zram0` where 2.4.1 listed `/dev/nvme0n1p1` ... `/dev/zram0`. Tests: a mock
+  tree with records; each guard was disabled in turn and its assertion
+  failed (no merge: 4; no diskseq check, `MAJOR` taken, record over sysfs,
+  empty value, mock root merging: 1 or 2 each).
+- **Unknown ownership is -1 (I062).** `DeviceInfo` reported uid 0, gid 0,
+  mode 0 (a root-owned node with mode 0000) whenever ownership was unknown,
+  which is every hotplug-attached DeviceInfo: that path never stats the
+  node. uid, gid and mode are now -1 until enumeration stats the node, as the
+  USB ids already were.
+- **`UdevDeviceInfo.syspath` is an owned `/sys` path (I211).** `list_devices`
+  stored udevadm's `P:` line, the devpath without `/sys`, which
+  `trigger_device` and `query_device` both refuse; `query_device` stored the
+  caller's own spelling (a class symlink). Both now store `"/sys"` +
+  DEVPATH. On the build host `query_device` accepts 8 of the 8 block devices
+  `list_devices` returns; 2.4.1 refused all 8.
+- **MountOptions (I151).** The setters stored an untyped argument, so
+  `mount_options_set_fs(opts, "vfat")` stored the cstr and `storage_mount`
+  read its bytes as a Str header, and `set_fs(opts, FS_VFAT)` stored the enum
+  as a pointer. The Str setters declare `: Str`, so a literal converts at the
+  call. `storage_mount` refuses a field that cannot be a Str (1..4095) before
+  reading it, and treats 0 options as the defaults (both were a SIGSEGV).
+- **The hotplug monitor reads udevd's events and checks who sent them (audit
+  I198, the 2.4.1 HIGH left open).** `udev_monitor_new` /
+  `udev_monitor_with_filter` bound the kernel's uevent group (1), so a
+  hotplug DeviceInfo had no label, filesystem type or serial, and the event
+  could arrive before udevd had created the node. They now bind udevd's group
+  (2), as libudev's monitors do. Every message must pass the checks
+  sd-device's monitor makes. Through 2.4.1 the only check was the kernel
+  group's `nl_pid == 0`:
+  - it came whole (no `MSG_TRUNC` / `MSG_CTRUNC`);
+  - it came to the multicast group the monitor bound, not as unicast to its
+    port;
+  - its `SCM_CREDENTIALS` say uid 0 (the socket sets `SO_PASSCRED`;
+    `recvmsg` replaces `recvfrom`). A message with no credentials is refused;
+  - kernel group: `nl_pid` is 0. udev group: the libudev header, with the
+    `libudev\0` prefix, the `0xfeedcafe` magic in network order, and a
+    properties offset and length that lie inside the message.
+
+  `udev_monitor_with_source(filter, UDEV_MONITOR_KERNEL)` keeps the kernel
+  group for a system with no udevd. Tests: the credential walk, the sender
+  checks and the header byte for byte, and a whole udevd message through to
+  a DeviceInfo with udevd's label. A live test forges a uevent to each
+  monitor's own port. Without `CAP_NET_ADMIN` the kernel refuses the send
+  (EPERM: the uevent family has no `NL_CFG_F_NONROOT_SEND`). Under
+  `unshare -rn` the send goes through and both monitors drop it.
+- **`LinuxDeviceManager` owns its cache (audit I092, MEDIUM).** The cache
+  held the very DeviceInfos `linux_dm_enumerate` returned. A caller that
+  freed them, as the 2.3.7 contract asks, left `linux_dm_get` returning a
+  block the next `device_info_new` handed to another device. The manager
+  now caches its own copies and releases the previous generation on each
+  enumerate. `linux_dm_refresh` returns the manager's copy and releases the
+  DeviceInfos of the enumerate it ran, which it had dropped unreleased. Test:
+  free the enumerate result, create new DeviceInfos, and `linux_dm_get` still
+  answers `/dev/sdz`, where it answered `/dev/clobber`.
+- **The manager's hotplug path is wired (audit I096).**
+  `linux_dm_start_monitor` opened a socket and ran nothing, nothing fed the
+  listeners, hotplug never touched the cache, and `EK_MOUNTED` /
+  `EK_UNMOUNTED` were never sent. See Added.
+- **device_db binds every value (audit I069; the roadmap's prepared-statement
+  item, and audit 2026-04-19 HIGH-1).** Each value was escaped into the SQL
+  text (`_sql_escape_str`). Every statement is now prepared once per open
+  database and its values bound (`patra_bind_text` / `patra_bind_int`), so
+  no byte of a value is ever parsed as SQL. `_db_norm` keeps the stored form
+  2.4.1 wrote: the first 255 bytes, with NUL and LF dropped, and quotes as
+  they are. So every key already stored still matches. With a thread
+  running, each call prepares and finalizes its own statement, because a
+  statement's bind slots are shared. Tests: the 2026-04-19 injection payload
+  and a quoted mount point round-trip; a serial with a NUL matches itself
+  again.
+- **Lookups use an index (audit I074).** `device_db_open` now indexes
+  `devices.serial`, `preferences.serial` and `audio_devices.hw_id`. The
+  indexes are built once, when the new `yukti_schema` marker table is
+  created (a new database, or one from before 2.5.0), because re-issuing
+  CREATE INDEX rebuilds the tree. Measured with 1,000 devices, interleaved
+  A/B against 2.4.1, 3 rounds:
+
+  | Call | 2.4.1 | 2.5.0 |
+  |---|---:|---:|
+  | `device_db_is_known` | 1.79–1.85 ms | 26 µs |
+  | `device_db_record_seen`, new device | 947–955 µs | 50–51 µs |
+  | `device_db_set_preference` | 127–129 µs | 115–117 µs |
+- **Preference keys (audit I075, MEDIUM).** The preference, mount-count and
+  is-known calls take a serial, but `device_db` stores a serial-less device
+  under `vendor:model`, which no caller could compute, and a 0 serial matched
+  the `""` row every such call shared. `device_db_key(info)` returns the key
+  a device is stored under. A 0 or empty key is refused: `set_preference`
+  returns `PATRA_ERR_PARAM`, and the reads return 0.
+- **Audio `hw_id`s re-keyed (audit I052 / I053 / I054 / I055 / I056 / I232).**
+  - USB: the key took the interface's `PRODUCT` (`vid/pid/bcdDevice`), so a
+    firmware update changed it (I052); two serial-less units of one model got
+    one key (I053); the raw serial carried control bytes into the key and
+    device_db (I054); and a long serial pushed the playback / capture letter
+    past device_db's 255-byte cut, merging the two rows (I055). Now
+    `usb:{idVendor}:{idProduct}:dev{M}:{p|c}:sn={serial}`. The serial is
+    `%XX`-escaped outside `[A-Za-z0-9._-]` and cut at 128 bytes. A
+    serial-less device gets `:port={host controller}-usb-0:{chain}`, as
+    udev's path_id spells it.
+  - ASoC / SOF cards (a platform device on a PCI function) fell to the
+    transient `card{N}_dev{M}_{p|c}`. Now `pci:{BDF}/{device}:dev{M}:{p|c}`
+    (I056). On the build host the ACP microphone moves from `card2_dev0_c`
+    to `pci:0000:04:00.5/acp_pdm_mach.0:dev0:c`.
+  - SoC audio (every built-in card on a Raspberry Pi 4) is
+    `platform:{device}:dev{M}:{p|c}`, an auto-assigned `.N.auto` instance
+    dropped (I232).
+  - PCI keys do not change.
+- **A USB device cannot rewrite another card's driver (audit I054).**
+  `/proc/asound/cards` prints a USB device's own name unfiltered, so a
+  crafted name could add a line that read as another card's header. A
+  header is now taken only in the kernel's exact layout from column 0, with
+  a printable driver, and an index seen on two header lines (the kernel
+  prints each card once) reports no driver.
+- **udev rules are written whole or not at all (audit I205).** `write_rule`
+  opened `<name>.rules` with `O_WRONLY | O_CREAT | O_TRUNC`, so a failed
+  write destroyed the previous rule and left a cut one, and a symlink at the
+  target was followed and its file truncated. It now writes through
+  `file_write_atomic`: an exclusive `O_NOFOLLOW` temp whose name does not
+  end in `.rules`, fsynced and renamed over the target. Test: a symlink at
+  the target is replaced, and the file it named is untouched (2.4.1 wrote
+  through it).
+- **udev rules udev would not load are refused (audit I204).** Keys were
+  checked only for unsafe bytes, so an empty key, an unknown key or `==` on an
+  assignment-only key passed, and `write_rule` reported Ok for a file udev
+  refuses. Keys are now allowlisted per udev(7): match keys (ACTION, KERNEL,
+  SUBSYSTEM, ATTR{}, ENV{}, ...) and assignment keys (NAME, SYMLINK, OWNER,
+  MODE, RUN, ENV{}, IMPORT{}, ...), the latter with an optional `+` / `-` /
+  `:` operator.
+- **A device string can be a literal rule value (audit I203).** A match
+  value is a udev pattern (`*` `?` `[` `|`), and an action value is
+  substituted (`$...` `%...`), so a serial or label in a rule widened the
+  match or substituted. `pair_new_literal_match` escapes `* ? [` as
+  `\* \? \[` and refuses `|` `$` `%`; `pair_new_literal_action` doubles `$`
+  and `%` and refuses whitespace and `'`. A match value may now hold a
+  backslash right before `* ? [`, udev's literal form, and nowhere else.
+- **A rule cannot mask a vendor rules file (audit I202).**
+  `write_rule("60-persistent-storage", "/etc/udev/rules.d")` replaced the
+  distribution's persistent-storage rules. A name that
+  `/usr/lib/udev/rules.d` or `/lib/udev/rules.d` already holds is refused.
+- **One errno mapping (audit I111).** Each site mapped errno by hand, so one
+  EACCES gave four kinds, and eject and statfs failures dropped the errno: a
+  caller without permission, or with the tray locked, saw only "failed".
+  `_yk_errno_common` maps EPERM / EACCES to PERMISSION_DENIED, EBUSY to
+  DEVICE_BUSY and ENOMEDIUM to NO_MEDIA everywhere: mount, unmount, eject,
+  statfs, optical, partition reads. Every other errno keeps the site's own
+  kind, with "op: errno N" as the detail.
+- **Mount-point collisions (audit I158).** Labels that sanitise to one name
+  (`NO NAME`, `NO_NAME`) got one `default_mount_point`, and the second mount
+  silently covered the first. `storage_mount` and `network_mount` now refuse
+  a target that is already a mount point (`STATX_ATTR_MOUNT_ROOT`, read from
+  the pinned fd, so a bind mount counts). An empty label falls back to the
+  device id (it gave `/run/media/` itself), and `validate_mount_point`
+  refuses the `/run/media` base.
+- **Constructors refuse a missing required field (audit I235).**
+  `device_info_new` (0 id or dev_path), `network_share_new` (0 host or path)
+  and `udev_event_new` (0 action, sys_path or subsystem) return 0. They
+  stored the 0, and a reader crashed later in an unrelated call.
+  `device_info_from_udev(0)` is an Err and `udev_event_to_device_event(0)`
+  is 0 (audit I227: parse_uevent's 0 is the natural next argument).
+  `validate_rule` and `validate_mount_point` return Err for a 0 rule, name,
+  match or action list, or path, where they crashed. CONTRIBUTING.md now
+  states the policy.
+- **agnos reports an audio output only when the kernel has one (audit I233).**
+  The endpoint was reported on every agnos host, under a PCI address taken
+  from a development machine. Its presence is now checked with
+  `snd_open` / `snd_close`, and its id is `agnos:hda0:dev0:p`.
+
+### Added
+
+- `mount_options_set_options` (I160): the options string, which
+  `storage_mount` honours since 2.4.1, had no setter.
+- `mount_options_set_fs_type(opts, fs)` takes the Filesystem enum
+  (`FS_HFSPLUS` is mount's `hfsplus`; `FS_UNKNOWN` is auto-detect), and
+  `mount_options_point` / `_read_only` / `_options` / `_fs` read the fields.
+- Named struct offsets: `MO_*` (MountOptions), `UDI_*` (UdevDeviceInfo),
+  `UM_*` (UdevMonitor).
+- `PCI_SUB_MM_VIDEO` / `_AUDIO` / `_TELEPHONY` / `_HDA`, and
+  `PCI_VENDOR_ASPEED`, `_MATROX`, `_REDHAT_QEMU` (QXL), `_MICROSOFT`.
+- `udev_monitor_with_source(filter, source)` with `UDEV_MONITOR_UDEV` /
+  `UDEV_MONITOR_KERNEL`, and `udev_monitor_source(mon)` (I198).
+- `linux_dm_handle_event(mgr, event)` updates the manager's cache from a
+  DeviceEvent (an attach or media change caches a copy, a detach drops the
+  device), then calls the listeners. `linux_dm_run_monitor(mgr)` runs the
+  monitor `linux_dm_start_monitor` opened, feeding it every event: the
+  manager reaches the loop as a context, so no global is needed.
+  `linux_dm_mount` / `linux_dm_unmount` send `EK_MOUNTED` / `EK_UNMOUNTED`
+  with the mount point (I096).
+- `device_db_key(info)` (I075).
+- `pair_new_literal_match` / `pair_new_literal_action` (I203); `UR_*` and
+  `PAIR_*` offsets.
+- Named offsets for every remaining yukti struct (audit I150): `YE_*`
+  (error), `PERM_*`, `PREF_*`, `TE_*` / `TOC_*` (optical TOC), `CE_*`,
+  `FSU_*`, `MR_*`, `PTB_*`, `GI_*`, plus the GPT entry's on-disk layout.
+  `fsu_*` accessors for FilesystemUsage and `ce_class` / `ce_caps` for
+  `classify_and_extract`, which had none.
+- CI: "Every public predicate declares bool" fails on a public fn named like
+  a predicate (`is_*`, `has_*`, `*_is_*`, `*_has_*`) without `: bool`.
+
+### Changed
+
+- `pci_class_to_device_type` maps PCI audio controllers (04/01) and HDA
+  (04/03) to `DC_AUDIO` (I143). This is in the kernel-safe profile too.
+- `gpu_vendor_name` names an id outside its four through `pci_vendor_name`
+  (I085): VMware SVGA read `Unknown`. The suite pins the GPU ids to the PCI
+  table's.
+- The socket-family bridges (`_yk_socket`, `_yk_bind`, `_yk_connect`,
+  `_yk_setsockopt`, `_yk_recvfrom`) are gone (I176). The agnos peer has
+  declined netlink, setsockopt and recvfrom itself since cyrius 6.6.17, so
+  yukti calls the stdlib wrappers, as 2.3.17 did for ioctl. `_yk_recvmsg`
+  stays, because Windows has no `sys_recvmsg`. On agnos `network_probe_host`
+  still returns 0 before connecting: `fd_set_nonblocking` declines there.
+- **The 26 public predicates declare `: bool`** (the roadmap's item; 2.3.16
+  did the private ones): `has_cap`, `device_info_is_mounted`, `pci_is_*`,
+  `filesystem_is_*`, `disc_type_*`, `udev_event_is_*`, `is_mounted`,
+  `device_db_is_known` and the rest. cyrius then refuses a return that is
+  not a boolean expression. The values read the same to every caller:
+  compared with 1, added, passed on.
+- **Typed string parameters (audit I113 / I140 / I234, route (a)).** 69 Str
+  parameters declare `: Str`, so a string literal passed to one converts at
+  the call: `read_partition_table_by_name("sda")` read a Str header out of the
+  literal's bytes. 33 cstr parameters declare `: cstring`, so a Str-typed
+  value passed to one warns at compile time. Neither is a type check for an
+  untyped variable, which still passes as it is. The `: Str` half is
+  byte-identical in all 16 artifacts. The `: cstring` half changes code only
+  in `map_errno_to_err` and `network.cyr`: three `return f(...)` tail jumps
+  compile to a call and a return. Instruction streams otherwise match after
+  address normalisation. Left out, per I234, are the 10 parameters that
+  change what jalwa's literal-passing code stores: `device_id_new`,
+  `device_event_new`'s dev_path, `de_set_extra`, and the 7 DeviceInfo Str
+  setters. They wait for a jalwa change made with them.
+- **Dependencies (audit I090).** `args` (never called) and `tagged` (only its
+  `result.cyr` was used) left `src/lib.cyr` and `[deps].stdlib`; `result` is
+  named instead. `cyrius.lock` drops `args`, `args_win`, `boxed` and
+  `tagged` (40 locked). Every target builds as before.
+- **Landlock on mount points: dropped.** The roadmap planned Landlock rules
+  around the mount path. A library cannot apply Landlock: it is irreversible
+  for the calling thread and its children, so it would sandbox the host
+  process (jalwa, argonaut) for good. And the kernel denies a landlocked
+  thread any change to the mount topology (`mount(2)`, `pivot_root(2)`), so
+  every mount would fail.
+- **Deferred.** I126 (`partition_table_free`): the table, entries and names
+  are bump-allocated, so a real free needs the allocator-taking API the
+  2.6.0 pool item adds. I167 (`defer` for span exits): a refactor of about
+  50 exit sites, not a fix.
+- **The listener contract stays as 2.3.7 set it.** The roadmap proposed "the
+  listener copies what it keeps", so the loop could deliver from its scratch
+  arena (a delivered event costs ~1.5 KB). jalwa's handler keeps the
+  delivered DeviceInfo (`jlw_hw_dev_insert`), so that change would turn
+  jalwa's hotplug path into a use-after-free. Delivered events are the
+  rare ones (attach, detach, media change); the undelivered stream already
+  costs 0.
+
+### Consumer-visible
+
+- Enumerated devices carry udevd's properties: label, filesystem type and
+  UUID, serial, partition table type. A partition reports its disk's
+  vendor, model and serial, as udev's own record for it does, so an
+  unlabelled partition's display name is the disk's model where it was its
+  device path.
+- `di_uid` / `di_gid` / `di_mode` are -1 when not known.
+- `udi_syspath` starts with `/sys`.
+- `mount_options_set_point` / `_set_fs` take a Str (a literal converts).
+  `storage_mount(dev, 0)` mounts with the defaults.
+- `udev_monitor_new` / `udev_monitor_with_filter` deliver udevd's events:
+  they arrive after udevd's rules ran and carry its properties. On a system
+  with no udevd they deliver nothing; use `udev_monitor_with_source(filter,
+  UDEV_MONITOR_KERNEL)` there. A message without uid-0 credentials is
+  dropped. The UdevMonitor struct is 32 bytes.
+- What `linux_dm_get` / `linux_dm_refresh` return is the manager's, valid
+  until the next enumerate / refresh or a hotplug event for that device, and
+  never to be freed. `linux_dm_enumerate`'s vec and DeviceInfos are the
+  caller's. Mount, unmount and eject update the manager's copy, not a
+  DeviceInfo from an enumerate result.
+- `LDM_MONITOR_THREAD` is gone (nothing set or read it); `LDM_SIZE` is 32.
+- **Migration: USB, ASoC and SoC audio keys change.** An `audio_devices` row
+  stored under a 2.4.1 USB / ASoC / SoC key is not matched again; the device
+  gets a new row at its next sighting, and the old row stays (it is counted
+  by `device_db_audio_count`). PCI keys and the `devices` / `preferences` /
+  `mount_history` keys do not change. No consumer reads audio history today
+  (vani prints `yukti_audio_hw_id`).
+- `device_db_set_preference` with a 0 or empty key returns `PATRA_ERR_PARAM`
+  (it returned 0). Pass `device_db_key(info)` rather than `di_serial(info)`.
+- `_sql_escape_str_pub` is gone: nothing is escaped any more.
+- agnos: `yukti_audio_devices()` is empty when `snd_open` finds no
+  controller, and the endpoint's dev_path / sys_path are 0.
+
 ## [2.4.1] - 2026-12-06
 
 **The P(-1) repair release.** The 2026-12-06 audit (`docs/audit/2026-12-06-audit.md`)

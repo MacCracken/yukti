@@ -11,51 +11,142 @@
 #  16: actions (vec of pairs — each pair is [key Str, value Str])
 # ---------------------------------------------------------------------------
 
-pub fn udev_rule_new(name, match_attrs, actions) {
-    var r = alloc(24);
-    store64(r, name);
-    store64(r + 8, match_attrs);
-    store64(r + 16, actions);
+enum UdevRuleField {
+    UR_NAME = 0;
+    UR_MATCHES = 8;
+    UR_ACTIONS = 16;
+    UR_SIZE = 24;
+}
+
+pub fn udev_rule_new(name: Str, match_attrs, actions) {
+    var r = alloc(UR_SIZE);
+    store64(r + UR_NAME, name);
+    store64(r + UR_MATCHES, match_attrs);
+    store64(r + UR_ACTIONS, actions);
     return r;
 }
 
-pub fn ur_name(r) { return load64(r); }
-pub fn ur_match_attrs(r) { return load64(r + 8); }
-pub fn ur_actions(r) { return load64(r + 16); }
+pub fn ur_name(r) { return load64(r + UR_NAME); }
+pub fn ur_match_attrs(r) { return load64(r + UR_MATCHES); }
+pub fn ur_actions(r) { return load64(r + UR_ACTIONS); }
 
-# A pair is 16 bytes: [key Str, value Str]
-pub fn pair_new(key, value) {
-    var p = alloc(16);
-    store64(p, key);
-    store64(p + 8, value);
+# A pair is 16 bytes: [key Str, value Str].
+#
+# What udev does with a value (udev(7); 2.5.0, audit I203): a MATCH value is
+# a pattern (`*`, `?`, `[...]` glob, `|` alternatives), and an ACTION value
+# is substituted (`$kernel` / `%k`, `$attr{...}`, `$env{...}`), RUN's then
+# split into argv. pair_new stores both as given, for rules written with
+# those meanings (KERNEL=="sd*"). A string from a device (a serial, a label,
+# a model) must not go through pair_new: it would widen the match, or
+# substitute in an action. Use pair_new_literal_match /
+# pair_new_literal_action for it.
+enum UdevPairField {
+    PAIR_KEY = 0;
+    PAIR_VALUE = 8;
+    PAIR_SIZE = 16;
+}
+
+pub fn pair_new(key: Str, value: Str) {
+    var p = alloc(PAIR_SIZE);
+    store64(p + PAIR_KEY, key);
+    store64(p + PAIR_VALUE, value);
     return p;
 }
 
-pub fn pair_key(p) { return load64(p); }
-pub fn pair_value(p) { return load64(p + 8); }
+# A match pair whose value matches only itself: `*`, `?`, `[` escaped with
+# a backslash. 0 when the value holds `|` (udev has no escape for an
+# alternative), `$` or `%` (substituted in some match keys, PROGRAM among
+# them), or a byte validate_rule refuses. validate_rule refuses a 0 pair.
+pub fn pair_new_literal_match(key: Str, value: Str) {
+    if (value == 0) { return 0; }
+    var d = str_data(value);
+    var n = str_len(value);
+    var sb = str_builder_new();
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c == 124) { return 0; }   # |
+        if (c == 36) { return 0; }    # $
+        if (c == 37) { return 0; }    # %
+        if (c == 92) { return 0; }    # \
+        if (c == 42) { str_builder_add_byte(sb, 92); }   # \*
+        if (c == 63) { str_builder_add_byte(sb, 92); }   # \?
+        if (c == 91) { str_builder_add_byte(sb, 92); }   # \[
+        str_builder_add_byte(sb, c);
+    }
+    return pair_new(key, str_builder_build(sb));
+}
+
+# An action pair whose value is taken as written: `$` and `%` doubled
+# (`$$` / `%%` are udev's literal forms). 0 when the value holds whitespace
+# or `'` (RUN splits its value into argv on them) or a backslash.
+pub fn pair_new_literal_action(key: Str, value: Str) {
+    if (value == 0) { return 0; }
+    var d = str_data(value);
+    var n = str_len(value);
+    var sb = str_builder_new();
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c == 32) { return 0; }
+        if (c == 39) { return 0; }    # '
+        if (c == 92) { return 0; }    # \
+        if (c < 32) { return 0; }
+        str_builder_add_byte(sb, c);
+        if (c == 36) { str_builder_add_byte(sb, c); }   # $$
+        if (c == 37) { str_builder_add_byte(sb, c); }   # %%
+    }
+    return pair_new(key, str_builder_build(sb));
+}
+
+pub fn pair_key(p) { return load64(p + PAIR_KEY); }
+pub fn pair_value(p) { return load64(p + PAIR_VALUE); }
 
 # ---------------------------------------------------------------------------
 # UdevDeviceInfo struct (from udevadm query)
-# Layout: 48 bytes
+# Layout: 48 bytes, all Strs. syspath is an owned "/sys" + DEVPATH (2.5.0,
+# audit I211), the form trigger_device and query_device accept: list_devices
+# stored udevadm's P: line, which is the devpath with no /sys, and
+# query_device the caller's own spelling. devtype, driver and devnode are
+# 0 when udev gave none.
 # ---------------------------------------------------------------------------
 
-pub fn udev_device_info_new(syspath, devpath, subsystem, devtype, driver, devnode) {
-    var info = alloc(48);
-    store64(info, syspath);
-    store64(info + 8, devpath);
-    store64(info + 16, subsystem);
-    store64(info + 24, devtype);
-    store64(info + 32, driver);
-    store64(info + 40, devnode);
+enum UdevDeviceInfoField {
+    UDI_SYSPATH = 0;
+    UDI_DEVPATH = 8;
+    UDI_SUBSYSTEM = 16;
+    UDI_DEVTYPE = 24;
+    UDI_DRIVER = 32;
+    UDI_DEVNODE = 40;
+    UDI_SIZE = 48;
+}
+
+pub fn udev_device_info_new(syspath: Str, devpath: Str, subsystem: Str, devtype: Str, driver: Str, devnode: Str) {
+    var info = alloc(UDI_SIZE);
+    store64(info + UDI_SYSPATH, syspath);
+    store64(info + UDI_DEVPATH, devpath);
+    store64(info + UDI_SUBSYSTEM, subsystem);
+    store64(info + UDI_DEVTYPE, devtype);
+    store64(info + UDI_DRIVER, driver);
+    store64(info + UDI_DEVNODE, devnode);
     return info;
 }
 
-pub fn udi_syspath(i) { return load64(i); }
-pub fn udi_devpath(i) { return load64(i + 8); }
-pub fn udi_subsystem(i) { return load64(i + 16); }
-pub fn udi_devtype(i) { return load64(i + 24); }
-pub fn udi_driver(i) { return load64(i + 32); }
-pub fn udi_devnode(i) { return load64(i + 40); }
+pub fn udi_syspath(i) { return load64(i + UDI_SYSPATH); }
+pub fn udi_devpath(i) { return load64(i + UDI_DEVPATH); }
+pub fn udi_subsystem(i) { return load64(i + UDI_SUBSYSTEM); }
+pub fn udi_devtype(i) { return load64(i + UDI_DEVTYPE); }
+pub fn udi_driver(i) { return load64(i + UDI_DRIVER); }
+pub fn udi_devnode(i) { return load64(i + UDI_DEVNODE); }
+
+# "/sys" + devpath, owned. 0 for a devpath that is not absolute.
+fn _udi_sys_of(devpath): i64 {
+    if (devpath == 0) { return 0; }
+    if (str_len(devpath) == 0) { return 0; }
+    if (load8(str_data(devpath)) != 47) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/sys");
+    str_builder_add_str(sb, devpath);
+    return str_builder_build(sb);
+}
 
 # ---------------------------------------------------------------------------
 # render_rule — render udev rule to .rules file format
@@ -103,10 +194,11 @@ pub fn render_rule(rule) {
 #
 #   1. PATH. write_rule and remove_rule concatenate ur_name(rule) straight
 #      into "<rules_dir>/<name>.rules". A name of "../../../etc/cron.d/evil"
-#      escapes rules_dir entirely; write_rule then opens it O_WRONLY|O_CREAT|
-#      O_TRUNC (577), so that is arbitrary file CREATE-and-TRUNCATE, and
-#      remove_rule is arbitrary unlink. Both run with whatever privilege the
-#      caller holds, and writing udev rules already implies root.
+#      escapes rules_dir entirely; write_rule then opened it O_WRONLY|O_CREAT|
+#      O_TRUNC (577), so that was arbitrary file CREATE-and-TRUNCATE (2.5.0
+#      writes through file_write_atomic instead), and remove_rule is
+#      arbitrary unlink. Both run with whatever privilege the caller holds,
+#      and writing udev rules already implies root.
 #
 #   2. RULE CONTENT. render_rule emits KEY=="VALUE" by raw concatenation with
 #      no escaping. A value containing a double quote and a newline closes the
@@ -149,6 +241,15 @@ fn _is_safe_rule_name(name): i64 {
 }
 
 fn _is_safe_rule_token(s): i64 {
+    return _rule_token_ok(s, 0);
+}
+
+# match_value 1 (2.5.0, audit I203): a backslash is accepted right before
+# `*`, `?` or `[`, udev's literal form of a glob character, so a literal
+# match is expressible. Nowhere else: udev reads `\"` as an escaped quote,
+# which would reopen the 2.3.4 breakout, and in keys and action values udev
+# keeps a backslash as it is, so it escapes nothing there.
+fn _rule_token_ok(s, match_value): i64 {
     if (s == 0) { return 0; }
     var n = str_len(s);
     var d = str_data(s);
@@ -157,14 +258,118 @@ fn _is_safe_rule_token(s): i64 {
         var c = load8(d + i);
         if (c < 32) { ok = 0; }        # NUL, LF, CR, TAB, all control bytes
         if (c == 34) { ok = 0; }       # "  — closes the value
-        if (c == 92) { ok = 0; }       # \  — escape into the next token
         if (c == 127) { ok = 0; }      # DEL
+        if (c == 92) {                 # \  — escape into the next token
+            var esc_ok = 0;
+            if (match_value == 1) {
+                if (i + 1 < n) {
+                    var nx = load8(d + i + 1);
+                    if (nx == 42) { esc_ok = 1; }
+                    if (nx == 63) { esc_ok = 1; }
+                    if (nx == 91) { esc_ok = 1; }
+                }
+            }
+            if (esc_ok == 0) { ok = 0; }
+        }
     }
     return ok;
 }
 
+# Is key one udev(7) knows, used the way render_rule writes it (2.5.0, audit
+# I204)? A match renders KEY=="v", an action KEY="v". udev refuses to load a
+# rules file with an empty key, an unknown key or `==` on an assignment-only
+# key, and write_rule reported Ok for such a file. An action key may end in
+# one operator character (+ - :), giving += -= :=. A {...} argument must be
+# non-empty and token-safe.
+fn _rule_key_ok(key, action): bool {
+    if (key == 0) { return false; }
+    var n = str_len(key);
+    if (n == 0) { return false; }
+    var d = str_data(key);
+    var end = n;
+    if (action) {
+        var last = load8(d + n - 1);
+        if (last == 43) { end = n - 1; }   # +
+        if (last == 45) { end = n - 1; }   # -
+        if (last == 58) { end = n - 1; }   # :
+    }
+    if (end == 0) { return false; }
+    var brace = str_index_of(key, 123);    # {
+    var base_end = end;
+    if (brace >= 0) {
+        if (brace >= end) { return false; }
+        if (load8(d + end - 1) != 125) { return false; }   # }
+        if (end - brace < 3) { return false; }             # {x}
+        var arg = str_substr(key, brace + 1, end - 1);
+        if (_rule_token_ok(arg, 0) == 0) { return false; }
+        if (str_index_of(arg, 123) >= 0) { return false; }
+        if (str_index_of(arg, 125) >= 0) { return false; }
+        base_end = brace;
+    }
+    var base = str_substr(key, 0, base_end);
+    var has_arg = brace >= 0;
+    if (action) { return _rule_action_key(base, has_arg); }
+    return _rule_match_key(base, has_arg);
+}
+
+fn _rule_match_key(b, has_arg): bool {
+    if (has_arg) {
+        if (str_eq_cstr(b, "ATTR")) { return true; }
+        if (str_eq_cstr(b, "ATTRS")) { return true; }
+        if (str_eq_cstr(b, "SYSCTL")) { return true; }
+        if (str_eq_cstr(b, "ENV")) { return true; }
+        if (str_eq_cstr(b, "CONST")) { return true; }
+        if (str_eq_cstr(b, "TEST")) { return true; }
+        return false;
+    }
+    if (str_eq_cstr(b, "ACTION")) { return true; }
+    if (str_eq_cstr(b, "DEVPATH")) { return true; }
+    if (str_eq_cstr(b, "KERNEL")) { return true; }
+    if (str_eq_cstr(b, "KERNELS")) { return true; }
+    if (str_eq_cstr(b, "NAME")) { return true; }
+    if (str_eq_cstr(b, "SYMLINK")) { return true; }
+    if (str_eq_cstr(b, "SUBSYSTEM")) { return true; }
+    if (str_eq_cstr(b, "SUBSYSTEMS")) { return true; }
+    if (str_eq_cstr(b, "DRIVER")) { return true; }
+    if (str_eq_cstr(b, "DRIVERS")) { return true; }
+    if (str_eq_cstr(b, "TAG")) { return true; }
+    if (str_eq_cstr(b, "TAGS")) { return true; }
+    if (str_eq_cstr(b, "PROGRAM")) { return true; }
+    if (str_eq_cstr(b, "RESULT")) { return true; }
+    if (str_eq_cstr(b, "TEST")) { return true; }
+    return false;
+}
+
+fn _rule_action_key(b, has_arg): bool {
+    if (has_arg) {
+        if (str_eq_cstr(b, "ATTR")) { return true; }
+        if (str_eq_cstr(b, "SYSCTL")) { return true; }
+        if (str_eq_cstr(b, "ENV")) { return true; }
+        if (str_eq_cstr(b, "SECLABEL")) { return true; }
+        if (str_eq_cstr(b, "RUN")) { return true; }
+        if (str_eq_cstr(b, "IMPORT")) { return true; }
+        return false;
+    }
+    if (str_eq_cstr(b, "NAME")) { return true; }
+    if (str_eq_cstr(b, "SYMLINK")) { return true; }
+    if (str_eq_cstr(b, "OWNER")) { return true; }
+    if (str_eq_cstr(b, "GROUP")) { return true; }
+    if (str_eq_cstr(b, "MODE")) { return true; }
+    if (str_eq_cstr(b, "TAG")) { return true; }
+    if (str_eq_cstr(b, "RUN")) { return true; }
+    if (str_eq_cstr(b, "LABEL")) { return true; }
+    if (str_eq_cstr(b, "GOTO")) { return true; }
+    if (str_eq_cstr(b, "OPTIONS")) { return true; }
+    return false;
+}
+
 pub fn validate_rule(rule): Result {
+    # 2.5.0 (audit I227): a validator returns Err for a 0 field, never crashes.
+    if (rule == 0) { return err_udev(str_from("no rule")); }
     var name = ur_name(rule);
+    if (name == 0) { return err_udev(str_from("rule name cannot be empty")); }
+    if (ur_match_attrs(rule) == 0) { return err_udev(str_from("rule must have at least one match")); }
+    if (ur_actions(rule) == 0) { return err_udev(str_from("rule must have at least one action")); }
     if (str_len(name) == 0) {
         return err_udev(str_from("rule name cannot be empty"));
     }
@@ -183,22 +388,35 @@ pub fn validate_rule(rule): Result {
     }
 
     # Every key and value must survive rendering into KEY=="VALUE" without
-    # being able to terminate the token or the line.
+    # being able to terminate the token or the line, and every key must be
+    # one udev loads (2.5.0, audit I204). A 0 pair is a refused literal.
     var nm2 = vec_len(matches);
     for (var i = 0; i < nm2; i = i + 1) {
         var mp = vec_get(matches, i);
+        if (mp == 0) {
+            return err_udev(str_from("rule match was refused (pair_new_literal_match)"));
+        }
         if (_is_safe_rule_token(pair_key(mp)) == 0) {
             return err_udev(str_from("rule match key has unsafe characters"));
         }
-        if (_is_safe_rule_token(pair_value(mp)) == 0) {
+        if (_rule_key_ok(pair_key(mp), false) == false) {
+            return err_udev(str_from("rule match key is not a udev match key"));
+        }
+        if (_rule_token_ok(pair_value(mp), 1) == 0) {
             return err_udev(str_from("rule match value has unsafe characters"));
         }
     }
     var na2 = vec_len(actions);
     for (var i = 0; i < na2; i = i + 1) {
         var ap = vec_get(actions, i);
+        if (ap == 0) {
+            return err_udev(str_from("rule action was refused (pair_new_literal_action)"));
+        }
         if (_is_safe_rule_token(pair_key(ap)) == 0) {
             return err_udev(str_from("rule action key has unsafe characters"));
+        }
+        if (_rule_key_ok(pair_key(ap), true) == false) {
+            return err_udev(str_from("rule action key is not a udev assignment key"));
         }
         if (_is_safe_rule_token(pair_value(ap)) == 0) {
             return err_udev(str_from("rule action value has unsafe characters"));
@@ -212,7 +430,23 @@ pub fn validate_rule(rule): Result {
 # write_rule — write rule file to rules directory
 # ---------------------------------------------------------------------------
 
-pub fn write_rule(rule, rules_dir_cstr): Result {
+# Does a vendor rules file named <name>.rules exist (the two places
+# distributions install them)?
+fn _rule_masks_vendor(name): bool {
+    var a = str_builder_new();
+    str_builder_add_cstr(a, "/usr/lib/udev/rules.d/");
+    str_builder_add_str(a, name);
+    str_builder_add_cstr(a, ".rules");
+    if (_yk_path_exists(str_cstr(str_builder_build(a)))) { return true; }
+    var b = str_builder_new();
+    str_builder_add_cstr(b, "/lib/udev/rules.d/");
+    str_builder_add_str(b, name);
+    str_builder_add_cstr(b, ".rules");
+    if (_yk_path_exists(str_cstr(str_builder_build(b)))) { return true; }
+    return false;
+}
+
+pub fn write_rule(rule, rules_dir_cstr: cstring): Result {
     var val_r_tag, val_r = validate_rule(rule);
     if (is_ok(val_r_tag) == 0) { return Err(val_r); }
 
@@ -227,33 +461,37 @@ pub fn write_rule(rule, rules_dir_cstr): Result {
     var path = str_builder_build(sb);
     var path_cstr = str_cstr(path);
 
-    # Write file: open + write + close
-    var fd = file_open(path_cstr, O_WRONLY | O_CREAT | O_TRUNC, 420);
-    if (fd < 0) {
+    # 2.5.0 (audit I202): a name a vendor rules file already has would mask
+    # it (a file in /etc/udev/rules.d overrides the one in
+    # /usr/lib/udev/rules.d with the same name), so
+    # write_rule("60-persistent-storage", ...) replaced the distro's
+    # persistent-storage rules. Refused.
+    if (_rule_masks_vendor(ur_name(rule))) {
+        var vsb = str_builder_new();
+        str_builder_add_cstr(vsb, "rule name is a vendor rules file's: ");
+        str_builder_add_str(vsb, ur_name(rule));
+        return err_udev(str_builder_build(vsb));
+    }
+
+    # 2.5.0 (audit I205): written whole or not at all. The open was
+    # O_WRONLY | O_CREAT | O_TRUNC, so a failed write destroyed the previous
+    # rule and left a cut one, and a symlink at the target was followed and
+    # its file truncated. file_write_atomic writes an exclusive O_NOFOLLOW
+    # temp (whose name does not end in .rules, so udev never reads it half
+    # written), fsyncs it and renames it over the target; on any failure the
+    # target is untouched. A new rule gets 0644, a replaced one keeps its mode.
+    var body_sb = str_builder_new();
+    str_builder_add_str(body_sb, rendered);
+    str_builder_add_cstr(body_sb, "\n");
+    var body = str_builder_build(body_sb);
+    var wr = file_write_atomic(path_cstr, str_data(body), str_len(body));
+    if (wr < 0) {
         var esb = str_builder_new();
         str_builder_add_cstr(esb, "failed to write rule: ");
         str_builder_add_str(esb, path);
+        str_builder_add_cstr(esb, ": error ");
+        str_builder_add_int(esb, 0 - wr);
         return err_udev(str_builder_build(esb));
-    }
-
-    # 2.3.2: both writes previously discarded their return, so a full disk or a
-    # short write produced a truncated rule file and still returned Ok(path).
-    var data = str_cstr(rendered);
-    var dlen = strlen(data);
-    var w1 = sys_write(fd, data, dlen);
-    var w2 = sys_write(fd, "\n", 1);
-    sys_close(fd);
-    if (w1 != dlen) {
-        var wsb = str_builder_new();
-        str_builder_add_cstr(wsb, "short write on rule file: ");
-        str_builder_add_str(wsb, path);
-        return err_udev(str_builder_build(wsb));
-    }
-    if (w2 != 1) {
-        var nsb = str_builder_new();
-        str_builder_add_cstr(nsb, "short write on rule terminator: ");
-        str_builder_add_str(nsb, path);
-        return err_udev(str_builder_build(nsb));
     }
 
     return Ok(path);
@@ -263,7 +501,7 @@ pub fn write_rule(rule, rules_dir_cstr): Result {
 # remove_rule — delete rule file
 # ---------------------------------------------------------------------------
 
-pub fn remove_rule(name, rules_dir_cstr): Result {
+pub fn remove_rule(name: Str, rules_dir_cstr: cstring): Result {
     # remove_rule never called validate_rule, so the name reached xunlink
     # unchecked — "../../../etc/passwd" unlinks outside rules_dir entirely.
     if (_is_safe_rule_name(name) == 0) {
@@ -357,7 +595,7 @@ pub fn reload_rules(): Result {
 # trigger_device — udevadm trigger --action=change <syspath>
 # ---------------------------------------------------------------------------
 
-pub fn trigger_device(syspath_cstr): Result {
+pub fn trigger_device(syspath_cstr: cstring): Result {
     if (_is_sysfs_path(syspath_cstr) == 0) {
         return err_udev(str_from("trigger_device: path must be under /sys/"));
     }
@@ -377,7 +615,7 @@ pub fn trigger_device(syspath_cstr): Result {
 # query_device — udevadm info --query=property --path=<syspath>
 # ---------------------------------------------------------------------------
 
-pub fn query_device(syspath_cstr): Result {
+pub fn query_device(syspath_cstr: cstring): Result {
     if (_is_sysfs_path(syspath_cstr) == 0) {
         return err_udev(str_from("query_device: path must be under /sys/"));
     }
@@ -394,33 +632,33 @@ pub fn query_device(syspath_cstr): Result {
         return err_udev(str_from("device query failed"));
     }
 
-    # Parse output into UdevDeviceInfo
-    var output = str_from_buf(&buf, n);
-    var info = udev_device_info_new(
-      _yk_own_cstr(syspath_cstr),
-      str_from(""),
-      str_from(""),
-      0, 0, 0
-      );
+    return Ok(_query_device_parse(syspath_cstr, str_from_buf(&buf, n)));
+}
 
-    # Parse KEY=VALUE lines
+# query_device's parse of `udevadm info --query=property` output (KEY=VALUE
+# lines). syspath is "/sys" + the DEVPATH udev reports, or an owned copy of
+# the caller's path when it reports none (2.5.0, audit I211).
+fn _query_device_parse(syspath_cstr, output): i64 {
+    var info = udev_device_info_new(0, str_from(""), str_from(""), 0, 0, 0);
     var lines = str_split(output, 10);
     var nlines = vec_len(lines);
     for (var i = 0; i < nlines; i = i + 1) {
         var line = str_trim(vec_get(lines, i));
         var eq = str_index_of(line, 61);
-        if (eq < 0) { continue; }
-        var key = str_substr(line, 0, eq);
-        var val = str_substr(line, eq + 1, str_len(line));
-
-        if (str_eq_cstr(key, "DEVPATH")) { store64(info + 8, val); }
-        elif (str_eq_cstr(key, "SUBSYSTEM")) { store64(info + 16, val); }
-        elif (str_eq_cstr(key, "DEVTYPE")) { store64(info + 24, val); }
-        elif (str_eq_cstr(key, "DRIVER")) { store64(info + 32, val); }
-        elif (str_eq_cstr(key, "DEVNAME")) { store64(info + 40, val); }
+        if (eq >= 0) {
+            var key = str_substr(line, 0, eq);
+            var val = str_substr(line, eq + 1, str_len(line));
+            if (str_eq_cstr(key, "DEVPATH")) { store64(info + UDI_DEVPATH, val); }
+            elif (str_eq_cstr(key, "SUBSYSTEM")) { store64(info + UDI_SUBSYSTEM, val); }
+            elif (str_eq_cstr(key, "DEVTYPE")) { store64(info + UDI_DEVTYPE, val); }
+            elif (str_eq_cstr(key, "DRIVER")) { store64(info + UDI_DRIVER, val); }
+            elif (str_eq_cstr(key, "DEVNAME")) { store64(info + UDI_DEVNODE, val); }
+        }
     }
-
-    return Ok(info);
+    var sys = _udi_sys_of(udi_devpath(info));
+    if (sys == 0) { sys = _yk_own_cstr(syspath_cstr); }
+    store64(info + UDI_SYSPATH, sys);
+    return info;
 }
 
 # ---------------------------------------------------------------------------
@@ -451,7 +689,7 @@ enum UdevadmCapture {
     UDEVADM_CAP = 1048576;   # 1 MB — ~3x the measured real-world size
 }
 
-pub fn list_devices(subsystem) {
+pub fn list_devices(subsystem: Str) {
     if (_ld_buf == 0) { _ld_buf = alloc(UDEVADM_CAP); }
     var args = vec_new();
     vec_push(args, _udevadm_path());
@@ -468,8 +706,14 @@ pub fn list_devices(subsystem) {
         sakshi_warn("list_devices: udevadm output hit 1MB cap, device list truncated", 63);
     }
 
-    # Parse output: device blocks separated by blank lines
-    var output = str_from_buf(_ld_buf, n);
+    return _list_devices_parse(str_from_buf(_ld_buf, n), subsystem);
+}
+
+# list_devices' parse of `udevadm info --export-db`: device blocks separated
+# by blank lines, "P: <devpath>" and "E: KEY=VALUE" lines. 2.5.0 (audit
+# I211): syspath is "/sys" + the P: devpath, owned. It was the bare devpath,
+# which trigger_device and query_device refuse.
+fn _list_devices_parse(output, subsystem): i64 {
     var devices = vec_new();
     var lines = str_split(output, 10);
     var nlines = vec_len(lines);
@@ -510,7 +754,7 @@ pub fn list_devices(subsystem) {
 
         # Parse P: (syspath), E: (property)
         if (_yk_starts_with_cstr(line, "P: ")) {
-            cur_syspath = str_substr(line, 3, str_len(line));
+            cur_syspath = _udi_sys_of(str_substr(line, 3, str_len(line)));
         } elif (_yk_starts_with_cstr(line, "E: ")) {
             var kv = str_substr(line, 3, str_len(line));
             var eq = str_index_of(kv, 61);

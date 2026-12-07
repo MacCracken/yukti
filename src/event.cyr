@@ -93,20 +93,20 @@ pub fn device_event_with_info(e, info) {
 }
 
 # Predicate methods
-pub fn device_event_is_attach(e) {
+pub fn device_event_is_attach(e): bool {
     return de_kind(e) == EK_ATTACHED;
 }
 
-pub fn device_event_is_detach(e) {
+pub fn device_event_is_detach(e): bool {
     return de_kind(e) == EK_DETACHED;
 }
 
-pub fn device_event_is_removable(e) {
+pub fn device_event_is_removable(e): bool {
     var class = de_device_class(e);
-    if (class == DC_USB_STORAGE) { return 1; }
-    if (class == DC_OPTICAL) { return 1; }
-    if (class == DC_SD_CARD) { return 1; }
-    return 0;
+    if (class == DC_USB_STORAGE) { return true; }
+    if (class == DC_OPTICAL) { return true; }
+    if (class == DC_SD_CARD) { return true; }
+    return false;
 }
 
 # Format event kind with extra data for display

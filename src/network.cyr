@@ -48,7 +48,11 @@ enum NetShareField {
     NS_SIZE = 48;
 }
 
-pub fn network_share_new(host, path, fs_type) {
+pub fn network_share_new(host: Str, path: Str, fs_type) {
+    # 2.5.0 (audit I235): 0 for a 0 host or path, which network_mount_source
+    # dereferences.
+    if (host == 0) { return 0; }
+    if (path == 0) { return 0; }
     var ns = alloc(NS_SIZE);
     store64(ns + NS_HOST, host);
     store64(ns + NS_PATH, path);
@@ -69,8 +73,8 @@ pub fn ns_password(ns) { return load64(ns + NS_PASSWORD); } # Str or 0
 
 # NetworkShare setters (builder pattern — returns ns)
 pub fn ns_set_port(ns, port) { store64(ns + NS_PORT, port); return ns; }
-pub fn ns_set_username(ns, user) { store64(ns + NS_USERNAME, user); return ns; }
-pub fn ns_set_password(ns, pass) { store64(ns + NS_PASSWORD, pass); return ns; }
+pub fn ns_set_username(ns, user: Str) { store64(ns + NS_USERNAME, user); return ns; }
+pub fn ns_set_password(ns, pass: Str) { store64(ns + NS_PASSWORD, pass); return ns; }
 
 # Default port for filesystem type
 pub fn ns_default_port(fs_type) {
@@ -260,7 +264,7 @@ fn _build_nfs_options(share): i64 {
 # Mount a network share
 # ---------------------------------------------------------------------------
 
-pub fn network_mount(share, mount_point_cstr): Result {
+pub fn network_mount(share, mount_point_cstr: cstring): Result {
     sakshi_span_enter("net_mount", 9);
 
     var source = network_mount_source(share);
@@ -380,7 +384,7 @@ pub fn network_mount(share, mount_point_cstr): Result {
 # Unmount a network share (delegates to storage_unmount)
 # ---------------------------------------------------------------------------
 
-pub fn network_unmount(mount_point_cstr): Result {
+pub fn network_unmount(mount_point_cstr: cstring): Result {
     return storage_unmount(mount_point_cstr);
 }
 
@@ -552,7 +556,7 @@ fn _parse_dotted_quad(host_cstr): i64 {
 # host_cstr is a C STRING (audit I108). A NetworkShare's host is a Str, so
 # probe a share with network_probe_host(str_cstr(ns_host(share)), port);
 # passing the Str itself parses its header bytes and reports unreachable.
-pub fn network_probe_host(host_cstr, port) {
+pub fn network_probe_host(host_cstr: cstring, port) {
     # 2.4.1 (audit I110): the arguments are checked before socket(), so a
     # bad port or host costs no descriptor.
     if (port < 1) { return 0; }
@@ -576,7 +580,7 @@ pub fn network_probe_host(host_cstr, port) {
     if (ip < 0) { return 0; }
 
     # Create TCP socket: AF_INET = 2, SOCK_STREAM = 1
-    var fd = _yk_socket(2, 1, 0);
+    var fd = sys_socket(2, 1, 0);
     if (fd < 0) { return 0; }
     sys_fcntl(fd, 2, 1);   # F_SETFD, FD_CLOEXEC: no leak into a child
 
@@ -599,7 +603,7 @@ pub fn network_probe_host(host_cstr, port) {
         sys_close(fd);
         return 0;
     }
-    var r = _yk_connect(fd, &addr, 16);
+    var r = sys_connect(fd, &addr, 16);
     var up = 0;
     if (r == 0) {
         up = 1;
@@ -625,10 +629,10 @@ enum ProbeConst {
 # Probe common network share ports
 # ---------------------------------------------------------------------------
 
-pub fn network_probe_smb(host_cstr) {
+pub fn network_probe_smb(host_cstr: cstring) {
     return network_probe_host(host_cstr, 445);
 }
 
-pub fn network_probe_nfs(host_cstr) {
+pub fn network_probe_nfs(host_cstr: cstring) {
     return network_probe_host(host_cstr, 2049);
 }

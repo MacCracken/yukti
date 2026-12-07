@@ -258,6 +258,17 @@ fn test_device_info_new() {
     assert_eq(di_mount_point(info), 0, "info no mp");
     assert_eq(di_size_bytes(info), 0, "info size 0");
     assert_eq(di_part_table(info), 0, "info no pt");
+    # 2.5.0 (audit I062): unknown ownership is -1, not root-owned mode 0000.
+    assert_eq(di_uid(info), 0 - 1, "info uid unknown");
+    assert_eq(di_gid(info), 0 - 1, "info gid unknown");
+    assert_eq(di_mode(info), 0 - 1, "info mode unknown");
+    # A recycled block starts unknown too.
+    di_set_uid(info, 0);
+    di_set_mode(info, 432);
+    device_info_free(info);
+    var again = device_info_new(device_id_new_cstr("block:sdb2"), str_from("/dev/sdb2"), DC_USB_STORAGE);
+    assert_eq(di_uid(again), 0 - 1, "recycled uid unknown");
+    assert_eq(di_mode(again), 0 - 1, "recycled mode unknown");
     return 0;
 }
 
@@ -707,20 +718,125 @@ fn test_xmkdir_creates_directory() {
     return 0;
 }
 
-# Audit 2026-04-19 HIGH-1 — SQL escape helper
-fn test_sql_escape() {
-    assert(str_eq_cstr(_sql_escape_str_pub(str_from("abc")), "abc"), "no metachars");
-    assert(str_eq_cstr(_sql_escape_str_pub(str_from("a'b")), "a''b"), "single quote doubled");
-    assert(str_eq_cstr(_sql_escape_str_pub(str_from("'")), "''"), "bare quote doubled");
-    # Newline dropped (defense-in-depth)
-    var r_nl = _sql_escape_str_pub(str_from("a\nb"));
-    assert(str_eq_cstr(r_nl, "ab"), "newline dropped");
-    # Injection payload neutralized
-    var payload = str_from("'); DROP TABLE devices; --");
-    var esc = _sql_escape_str_pub(payload);
-    assert(str_eq_cstr(esc, "''); DROP TABLE devices; --"), "injection doubled");
-    # Empty / null
-    assert(str_len(_sql_escape_str_pub(0)) == 0, "null -> empty");
+# Audit 2026-04-19 HIGH-1, 2.5.0 (audit I069): values are bound, never
+# spliced into SQL. _db_norm keeps 2.4.1's stored form: the first 255 bytes,
+# NUL and LF dropped, quotes as they are.
+fn test_db_norm() {
+    assert(str_eq_cstr(_db_norm(str_from("abc")), "abc"), "plain value unchanged");
+    assert(str_eq_cstr(_db_norm(str_from("a'b")), "a'b"), "a quote is kept, not doubled");
+    assert(str_eq_cstr(_db_norm(str_from("a\nb")), "ab"), "newline dropped");
+    var nul[8];
+    memcpy(&nul, "AB", 2);
+    store8(&nul + 2, 0);
+    memcpy(&nul + 3, "CD", 2);
+    assert(str_eq_cstr(_db_norm(str_new(&nul, 5)), "ABCD"), "NUL dropped");
+    assert_eq(str_len(_db_norm(0)), 0, "null -> empty");
+    return 0;
+}
+
+# The 2026-04-19 HIGH-1 payload, stored and found again through binds. A
+# quote cannot end a bound value, so the table survives and the value
+# round-trips byte for byte; a serial with a NUL matches itself again.
+fn test_db_bound_values_round_trip() {
+    test_group("device_db bound values");
+    var path = "/tmp/yukti_test_db_bind.patra";
+    xunlink(path);
+    xunlink("/tmp/yukti_test_db_bind.patra.wal");
+    var r_tag, r = device_db_open(path);
+    assert(is_ok(r_tag), "db open");
+    if (is_ok(r_tag) == 0) { return 0; }
+    var evil = str_from("'); DROP TABLE devices; --");
+    var info = device_info_new(device_id_new_cstr("block:sdq"), str_from("/dev/sdq"), DC_USB_STORAGE);
+    di_set_serial(info, evil);
+    di_set_vendor(info, str_from("O'Brien"));
+    assert_eq(device_db_record_seen(info), 0, "the payload is stored");
+    assert_eq(device_db_is_known(evil), 1, "and found again");
+    assert_eq(device_db_device_count(), 1, "the table is still there");
+    assert_eq(device_db_set_preference(evil, str_from("/run/media/it's"), 0, str_from("vfat"), 1), 0,
+      "a quoted mount point is stored");
+    var pref = device_db_get_preference(evil);
+    assert(pref != 0, "its preference is found");
+    if (pref != 0) {
+        assert(str_eq_cstr(pref_mount_point(pref), "/run/media/it's"), "the quote round-trips");
+    }
+    var nul[8];
+    memcpy(&nul, "SN", 2);
+    store8(&nul + 2, 0);
+    memcpy(&nul + 3, "77", 2);
+    var nserial = str_new(&nul, 5);
+    var ninfo = device_info_new(device_id_new_cstr("block:sdr"), str_from("/dev/sdr"), DC_USB_STORAGE);
+    di_set_serial(ninfo, nserial);
+    assert_eq(device_db_record_seen(ninfo), 0, "a serial with a NUL is stored");
+    assert_eq(device_db_is_known(nserial), 1, "and matches itself again");
+    assert_eq(device_db_is_known(str_from("SN77")), 1, "stored as SN77");
+    device_db_close();
+    xunlink(path);
+    xunlink("/tmp/yukti_test_db_bind.patra.wal");
+    return 0;
+}
+
+# 2.5.0 (audit I075 / I074): device_db_key reaches a serial-less device's
+# rows, the lookup indexes come with a yukti_schema marker, and with a
+# thread running every call prepares its own statement.
+fn test_db_key_index_threads() {
+    test_group("device_db keys");
+    var path = "/tmp/yukti_test_db_key.patra";
+    xunlink(path);
+    xunlink("/tmp/yukti_test_db_key.patra.wal");
+    var r_tag, r = device_db_open(path);
+    assert(is_ok(r_tag), "db open");
+    if (is_ok(r_tag) == 0) { return 0; }
+    var info = device_info_new(device_id_new_cstr("block:sds"), str_from("/dev/sds"), DC_USB_STORAGE);
+    di_set_vendor(info, str_from("Generic"));
+    di_set_model(info, str_from("Flash Disk"));
+    var key = device_db_key(info);
+    assert(key != 0, "a serial-less device has a key");
+    if (key == 0) {
+        device_db_close();
+        return 0;
+    }
+    assert(str_eq_cstr(key, "Generic:Flash Disk"), "a serial-less key is vendor:model");
+    assert_eq(device_db_key(0), 0, "device_db_key(0) is 0");
+    device_db_record_seen(info);
+    assert_eq(device_db_is_known(key), 1, "the device is known by its key");
+    assert_eq(device_db_is_known(di_serial(info)), 0, "not by its (0) serial");
+    assert_eq(device_db_set_preference(key, str_from("/run/media/flash"), 1, 0, 0), 0, "preference by key");
+    var pref = device_db_get_preference(key);
+    assert(pref != 0, "preference found by key");
+    if (pref != 0) { assert_eq(pref_read_only(pref), 1, "read_only round-trips"); }
+
+    var mk = patra_query(device_db_handle(), "SELECT v FROM yukti_schema");
+    assert(mk != 0, "the yukti_schema marker exists");
+    if (mk != 0) { patra_result_free(mk); }
+
+    # With a thread running, each call prepares and finalizes its own.
+    var saved = _threads_active;
+    _threads_active = 1;
+    var own = _db_stmt(_YK_Q_DEV_KNOWN);
+    assert(own != 0, "a threaded call gets a statement");
+    if (_db_stmts != 0) {
+        assert(own != load64(_db_stmts + _YK_Q_DEV_KNOWN * 8), "not the kept one");
+    }
+    _db_done(own, _YK_Q_DEV_KNOWN);
+    var other = device_info_new(device_id_new_cstr("block:sdt"), str_from("/dev/sdt"), DC_USB_STORAGE);
+    di_set_serial(other, str_from("THREADED-1"));
+    assert_eq(device_db_record_seen(other), 0, "record_seen with threads");
+    assert_eq(device_db_is_known(str_from("THREADED-1")), 1, "is_known with threads");
+    assert_eq(device_db_set_preference(str_from("THREADED-1"), str_from("/run/media/t"), 0, 0, 1), 0,
+      "set_preference with threads");
+    var tp = device_db_get_preference(str_from("THREADED-1"));
+    assert(tp != 0, "get_preference with threads");
+    _threads_active = saved;
+
+    # Reopen: the marker exists, so no index is rebuilt, and lookups work.
+    device_db_close();
+    var o_tag, o = device_db_open(path);
+    assert(is_ok(o_tag), "reopen");
+    assert_eq(device_db_is_known(key), 1, "known after reopen");
+    assert_eq(device_db_is_known(str_from("THREADED-1")), 1, "threaded row after reopen");
+    device_db_close();
+    xunlink(path);
+    xunlink("/tmp/yukti_test_db_key.patra.wal");
     return 0;
 }
 
@@ -817,9 +933,97 @@ fn test_default_mount_point_no_label() {
 
 fn test_mount_options_new() {
     var opts = mount_options_new();
-    assert_eq(load64(opts), 0, "opts no mp");
-    assert_eq(load64(opts + 8), 0, "opts not ro");
-    assert_eq(load64(opts + 24), 0, "opts no fstype");
+    assert_eq(mount_options_point(opts), 0, "opts no mp");
+    assert_eq(mount_options_read_only(opts), 0, "opts not ro");
+    assert_eq(mount_options_fs(opts), 0, "opts no fstype");
+    assert(str_eq_cstr(mount_options_options(opts), "nosuid,nodev"), "opts default nosuid,nodev");
+    assert_eq(MO_SIZE, 32, "MountOptions is 32 bytes");
+    return 0;
+}
+
+# 2.5.0 (audit I151 / I160): typed setters, the options setter, the enum
+# setter, and storage_mount refusing a field that cannot be a Str.
+# 2.5.0 (audit I211): UdevDeviceInfo.syspath is an owned "/sys" + devpath,
+# the form trigger_device / query_device accept. list_devices stored the
+# bare P: devpath, which both refused.
+fn test_udevadm_parse_syspath() {
+    test_group("udevadm syspath");
+    var dsb = str_builder_new();
+    str_builder_add_cstr(dsb, "P: /devices/virtual/block/loop0\nN: loop0\n");
+    str_builder_add_cstr(dsb, "E: DEVPATH=/devices/virtual/block/loop0\nE: SUBSYSTEM=block\n");
+    str_builder_add_cstr(dsb, "E: DEVTYPE=disk\nE: DEVNAME=/dev/loop0\n\n");
+    str_builder_add_cstr(dsb, "P: /devices/LNXSYSTM:00\nE: DEVPATH=/devices/LNXSYSTM:00\n");
+    str_builder_add_cstr(dsb, "E: SUBSYSTEM=acpi\n\n");
+    var db = str_builder_build(dsb);
+    var all = _list_devices_parse(db, 0);
+    assert_eq(vec_len(all), 2, "two device blocks");
+    if (vec_len(all) == 2) {
+        var d = vec_get(all, 0);
+        assert(str_eq_cstr(udi_syspath(d), "/sys/devices/virtual/block/loop0"), "listed syspath has /sys");
+        assert_eq(_is_sysfs_path(str_cstr(udi_syspath(d))), 1, "trigger / query accept a listed syspath");
+        assert(str_eq_cstr(udi_devpath(d), "/devices/virtual/block/loop0"), "devpath stays the devpath");
+        assert(str_eq_cstr(udi_devnode(d), "/dev/loop0"), "devnode");
+    }
+    var blk = _list_devices_parse(db, str_from("block"));
+    assert_eq(vec_len(blk), 1, "subsystem filter keeps one");
+
+    var q = _query_device_parse("/sys/class/block/loop0",
+      str_from("DEVPATH=/devices/virtual/block/loop0\nSUBSYSTEM=block\nDEVNAME=/dev/loop0\n"));
+    assert(str_eq_cstr(udi_syspath(q), "/sys/devices/virtual/block/loop0"), "query: /sys + DEVPATH");
+    # No DEVPATH: an owned copy of the caller's path.
+    var path[64];
+    memcpy(&path, "/sys/class/block/loop0", 23);
+    var q2 = _query_device_parse(&path, str_from("SUBSYSTEM=block\n"));
+    store8(&path + 5, 88);
+    assert(str_eq_cstr(udi_syspath(q2), "/sys/class/block/loop0"), "query: syspath is owned, not the caller's buffer");
+    return 0;
+}
+
+fn test_mount_options_setters() {
+    test_group("mount options setters");
+    var opts = mount_options_new();
+    # A literal converts at the call (it was stored as a cstr and read as a Str header).
+    mount_options_set_fs(opts, "vfat");
+    assert(str_eq_cstr(mount_options_fs(opts), "vfat"), "set_fs takes a literal");
+    mount_options_set_point(opts, "/run/media/yk-test");
+    assert(str_eq_cstr(mount_options_point(opts), "/run/media/yk-test"), "set_point takes a literal");
+    mount_options_set_options(opts, "ro,uid=1000");
+    var o = mount_options_options(opts);
+    assert(str_eq_cstr(o, "ro,uid=1000"), "set_options stores the string");
+    assert((_parse_mount_flags(o, 0) & _YK_MS_RDONLY) != 0, "set_options 'ro' reaches the flags");
+    var ud = _mount_user_data(o);
+    assert(ud != 0, "set_options 'uid=' reaches the mount data");
+    if (ud != 0) {
+        assert(str_eq_cstr(ud, "uid=1000"), "mount data is uid=1000");
+    }
+
+    mount_options_set_fs_type(opts, FS_EXT4);
+    assert(mount_options_fs(opts) != 0, "FS_EXT4 is ext4, not auto-detect");
+    if (mount_options_fs(opts) != 0) {
+        assert(str_eq_cstr(mount_options_fs(opts), "ext4"), "FS_EXT4 -> ext4");
+    }
+    mount_options_set_fs_type(opts, FS_HFSPLUS);
+    if (mount_options_fs(opts) != 0) {
+        assert(str_eq_cstr(mount_options_fs(opts), "hfsplus"), "FS_HFSPLUS -> hfsplus (mount's name)");
+    }
+    mount_options_set_fs_type(opts, FS_UNKNOWN);
+    assert_eq(mount_options_fs(opts), 0, "FS_UNKNOWN -> auto-detect");
+    mount_options_set_fs_type(opts, 99);
+    assert_eq(mount_options_fs(opts), 0, "out of range -> auto-detect");
+    mount_options_set_fs_type(opts, 0 - 1);
+    assert_eq(mount_options_fs(opts), 0, "negative -> auto-detect");
+
+    # The enum stored raw is refused, not dereferenced.
+    var bad = mount_options_new();
+    store64(bad + MO_FS_TYPE, FS_VFAT);
+    var b_tag, b = storage_mount("/dev/yukti-no-such-dev", bad);
+    assert(is_ok(b_tag) == 0, "a raw Filesystem value is refused");
+    if (is_ok(b_tag) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(b), "fs_type is not a Str"), "refusal names fs_type");
+    }
+    # 0 options is the defaults, not a crash.
+    var z_tag, z = storage_mount("/dev/yukti-no-such-dev", 0);
+    assert(is_ok(z_tag) == 0, "0 options on a missing device is an Err, not a crash");
     return 0;
 }
 
@@ -2180,6 +2384,215 @@ fn test_mock_sysfs_reenumerate_rebuilds_cache() {
     assert(_mock_find(second, "/dev/sdz") != 0, "sdz still found after re-enumerate");
 
     _mock_sysfs_teardown(root);
+    return 0;
+}
+
+# 2.5.0 (audit I092): the manager caches its own copies. A caller that frees
+# its enumerate result (the 2.3.7 contract) used to free the cache's blocks
+# too, and linux_dm_get then returned whatever device_info_new put there.
+fn test_ldm_owns_its_cache() {
+    test_group("manager ownership");
+    var root = "/tmp/yukti_mock_sys_own";
+    _mock_sysfs_build(root);
+    var mgr = linux_dm_with_root(str_from(root));
+    var r_tag, devices = linux_dm_enumerate(mgr);
+    assert(is_ok(r_tag), "enumerate ok");
+    var mine = _mock_find(devices, "/dev/sdz");
+    assert(mine != 0, "sdz enumerated");
+    if (mine == 0) {
+        _mock_sysfs_teardown(root);
+        return 0;
+    }
+    var id = device_id_new_cstr("block:sdz");
+    var g_tag, cached = linux_dm_get(mgr, id);
+    assert(cached != 0, "cached by id");
+    assert(cached != mine, "the cache holds its own copy");
+
+    # The caller frees its result, and new DeviceInfos reuse those blocks.
+    var n = vec_len(devices);
+    for (var i = 0; i < n; i = i + 1) { device_info_free(vec_get(devices, i)); }
+    for (var j = 0; j < n + 2; j = j + 1) {
+        device_info_new(device_id_new_cstr("block:clobber"), str_from("/dev/clobber"), DC_LOOP);
+    }
+    var a_tag, again = linux_dm_get(mgr, id);
+    assert(again != 0, "still cached after the caller freed its result");
+    if (again != 0) {
+        assert(str_eq_cstr(di_dev_path(again), "/dev/sdz"), "the cached DeviceInfo is not reused");
+    }
+
+    # refresh returns the manager's copy, not an element of a dropped vec.
+    var f_tag, fresh = linux_dm_refresh(mgr, id);
+    assert(is_ok(f_tag), "refresh ok");
+    var c_tag, now = linux_dm_get(mgr, id);
+    assert_eq(fresh, now, "refresh returns the cached DeviceInfo");
+    _mock_sysfs_teardown(root);
+    return 0;
+}
+
+# 2.5.0 (audit I096): hotplug events reach the manager's cache and listeners.
+var _ldm_seen = 0;
+var _ldm_last_kind = 0 - 1;
+var _ldm_last_extra = 0;
+
+fn _ldm_listener(ev) {
+    _ldm_seen = _ldm_seen + 1;
+    _ldm_last_kind = de_kind(ev);
+    _ldm_last_extra = de_extra(ev);
+    return 0;
+}
+
+var _ctx_got = 0;
+
+fn _ctx_listener(ctx, ev) {
+    _ctx_got = ctx;
+    return 0;
+}
+
+fn test_ldm_handle_event() {
+    test_group("manager hotplug");
+    var mgr = linux_dm_with_root(str_from("/tmp/yukti_no_such_sysfs_root"));
+    linux_dm_add_listener(mgr, &_ldm_listener, 0);
+    _ldm_seen = 0;
+
+    var ev = udev_event_to_device_event(_ku_usb_disk());
+    assert(ev != 0, "attach event");
+    if (ev == 0) { return 0; }
+    linux_dm_handle_event(mgr, ev);
+    assert_eq(_ldm_seen, 1, "the listener got the attach");
+    var id = device_id_new_cstr("block:sdb");
+    var g_tag, got = linux_dm_get(mgr, id);
+    assert(got != 0, "an attach caches the device");
+    if (got != 0) {
+        assert(got != de_device_info(ev), "the cache keeps a copy, not the event's DeviceInfo");
+        assert(str_eq_cstr(di_dev_path(got), "/dev/sdb"), "cached dev path");
+    }
+    # A second attach for the same device replaces the copy.
+    linux_dm_handle_event(mgr, udev_event_to_device_event(_ku_usb_disk()));
+    assert_eq(map_size(load64(mgr + LDM_DEVICES)), 1, "one entry per device");
+
+    _ku_start("remove@/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb");
+    _ku_add("ACTION=remove");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DEVNAME=sdb");
+    _ku_add("DEVTYPE=disk");
+    var rm = udev_event_to_device_event(_ku_parse());
+    assert(rm != 0, "detach event");
+    if (rm != 0) {
+        linux_dm_handle_event(mgr, rm);
+        var d_tag, gone = linux_dm_get(mgr, id);
+        assert_eq(gone, 0, "a detach drops the device from the cache");
+        assert_eq(_ldm_last_kind, EK_DETACHED, "the listener got the detach");
+    }
+
+    # Mount / unmount notices.
+    var info = device_info_new(device_id_new_cstr("block:sdc1"), str_from("/dev/sdc1"), DC_USB_STORAGE);
+    assert_eq(_ldm_notify(mgr, info, EK_MOUNTED, str_from("/run/media/STICK")), 1, "a mount notice is sent");
+    assert_eq(_ldm_last_kind, EK_MOUNTED, "the listener got EK_MOUNTED");
+    if (_ldm_last_extra != 0) {
+        assert(str_eq_cstr(_ldm_last_extra, "/run/media/STICK"), "EK_MOUNTED carries the mount point");
+    }
+    var quiet = linux_dm_with_root(str_from("/tmp/yukti_no_such_sysfs_root"));
+    assert_eq(_ldm_notify(quiet, info, EK_UNMOUNTED, 0), 0, "no listener: no event is made");
+
+    # The run loop needs a started monitor; its delivery passes the manager.
+    var x_tag, x = linux_dm_run_monitor(quiet);
+    assert(is_ok(x_tag) == 0, "run_monitor without start_monitor is an Err");
+    var mon = alloc(32);
+    store64(mon + 0, 0 - 1);
+    store64(mon + 8, 0);
+    store64(mon + 16, 0);
+    store64(mon + 24, 0);
+    _ctx_got = 0;
+    assert_eq(_udev_handle_event_ctx(mon, &_ctx_listener, 7777, _ku_usb_disk()), 1, "delivered with a context");
+    assert_eq(_ctx_got, 7777, "the listener got the context");
+    return 0;
+}
+
+# 2.5.0 (audit I185): enumeration merges udevd's record for each device.
+# sysfs keeps the keys it set, the kernel's own keys never come from a
+# record, a record for an older diskseq is refused, and only the real /sys
+# reads /run/udev/data.
+fn _udb_teardown(root, db) {
+    xunlink(_mock_path(root, "/block/sdz/dev"));
+    xunlink(_mock_path(root, "/block/sdz/diskseq"));
+    xunlink(_mock_path(root, "/block/sdz/sdz1/dev"));
+    xunlink(_mock_path(db, "/b8:240"));
+    xunlink(_mock_path(db, "/b8:241"));
+    xrmdir(db);
+    _mock_sysfs_teardown(root);
+    return 0;
+}
+
+fn test_udev_db_merge_enumeration() {
+    test_group("udev database merge");
+    var root = "/tmp/yukti_mock_sys_udb";
+    var db = "/tmp/yukti_mock_sys_udb_db";
+    _udb_teardown(root, db);
+    _mock_sysfs_build(root);
+    _mock_write(_mock_path(root, "/block/sdz/dev"), "8:240\n");
+    _mock_write(_mock_path(root, "/block/sdz/diskseq"), "41\n");
+    _mock_write(_mock_path(root, "/block/sdz/sdz1/dev"), "8:241\n");
+    xmkdir_p(db, 493);
+    var rsb = str_builder_new();
+    str_builder_add_cstr(rsb, "S:disk/by-diskseq/41\nI:123\nE:ID_SERIAL_SHORT=DBSERIAL\n");
+    str_builder_add_cstr(rsb, "E:ID_BUS=ata\nE:MAJOR=11\nE:ID_PART_TABLE_TYPE=gpt\n");
+    str_builder_add_cstr(rsb, "E:ID_FS_LABEL=\nG:systemd\n");
+    _mock_write(_mock_path(db, "/b8:240"), str_cstr(str_builder_build(rsb)));
+    _mock_write(_mock_path(db, "/b8:241"),
+      "S:disk/by-diskseq/41-part1\nE:ID_FS_LABEL=MOCKVOL\nE:ID_FS_TYPE=vfat\nE:ID_FS_UUID=A04E-AAD9");
+
+    var r_tag, r = _enumerate_devices_db(str_from(root), db);
+    assert(is_ok(r_tag), "enumerate with a udev database");
+    var disk = _mock_find(r, "/dev/sdz");
+    var part = _mock_find(r, "/dev/sdz1");
+    assert(disk != 0, "disk enumerated");
+    assert(part != 0, "partition enumerated");
+    if (disk != 0) {
+        assert(str_eq_cstr(di_serial(disk), "MOCKSN01"), "sysfs serial outranks the record's");
+        assert(di_part_table(disk) != 0, "record supplies the partition table type");
+        if (di_part_table(disk) != 0) {
+            assert(str_eq_cstr(di_part_table(disk), "gpt"), "partition table type is gpt");
+        }
+        assert_eq(di_class(disk), DC_BLOCK_INTERNAL, "record's MAJOR=11 does not make it optical");
+        assert_eq(map_get(di_properties(disk), "MAJOR"), 0, "MAJOR never comes from a record");
+        assert_eq(di_label(disk), 0, "an empty ID_FS_LABEL is no label");
+    }
+    if (part != 0) {
+        assert(di_label(part) != 0, "record supplies the partition's label");
+        if (di_label(part) != 0) {
+            assert(str_eq_cstr(di_label(part), "MOCKVOL"), "partition label MOCKVOL");
+        }
+        assert(di_fs_type(part) != 0, "record supplies the partition's fs type");
+        if (di_fs_type(part) != 0) {
+            assert(str_eq_cstr(di_fs_type(part), "vfat"), "partition fs type vfat");
+        }
+        var uuid = map_get(di_properties(part), "ID_FS_UUID");
+        assert(uuid != 0, "an unterminated last line is read");
+        if (uuid != 0) {
+            assert(str_eq_cstr(uuid, "A04E-AAD9"), "ID_FS_UUID value");
+        }
+    }
+
+    # A record for diskseq 40 is a previous device's: refused whole.
+    _mock_write(_mock_path(db, "/b8:240"),
+      "S:disk/by-diskseq/40\nE:ID_PART_TABLE_TYPE=dos\n");
+    var s_tag, s = _enumerate_devices_db(str_from(root), db);
+    assert(is_ok(s_tag), "enumerate with a stale record");
+    var sdisk = _mock_find(s, "/dev/sdz");
+    if (sdisk != 0) {
+        assert_eq(di_part_table(sdisk), 0, "a stale record is not merged");
+    }
+
+    # The public entry point merges nothing under a mock root.
+    var m_tag, m = enumerate_devices(str_from(root));
+    assert(is_ok(m_tag), "enumerate a mock root");
+    var mpart = _mock_find(m, "/dev/sdz1");
+    if (mpart != 0) {
+        assert_eq(di_label(mpart), 0, "no host record is merged for a mock root");
+    }
+
+    _udb_teardown(root, db);
     return 0;
 }
 
@@ -3615,6 +4028,251 @@ fn test_low_batch_mount_cleanup() {
 var _sa_kept = 0;
 fn _sa_listener(ev) { _sa_kept = ev; return 0; }
 
+# ===================================================================
+# 2.5.0 (audit I198): the udev group, sender credentials, libudev header
+# ===================================================================
+
+var _lu_buf = 0;
+
+# A libudev monitor message around _ku_buf's NUL-separated properties:
+# "libudev\0", magic 0xfeedcafe big-endian, header size / properties
+# offset / length in host order, four zero filter words. Returns its length.
+fn _lu_build() {
+    if (_lu_buf == 0) { _lu_buf = alloc(8192); }
+    memset(_lu_buf, 0, 40);
+    memcpy(_lu_buf, "libudev", 8);
+    store8(_lu_buf + 8, 0xFE);
+    store8(_lu_buf + 9, 0xED);
+    store8(_lu_buf + 10, 0xCA);
+    store8(_lu_buf + 11, 0xFE);
+    store32(_lu_buf + 12, 40);
+    store32(_lu_buf + 16, 40);
+    store32(_lu_buf + 20, _ku_len);
+    memcpy(_lu_buf + 40, _ku_buf, _ku_len);
+    return 40 + _ku_len;
+}
+
+# An SCM_CREDENTIALS control message for uid into buf (32 bytes).
+fn _cred_ctl(buf, uid) {
+    memset(buf, 0, 32);
+    store64(buf, 28);
+    store32(buf + 8, 1);       # SOL_SOCKET
+    store32(buf + 12, 2);      # SCM_CREDENTIALS
+    store32(buf + 16, 4321);   # pid
+    store32(buf + 20, uid);
+    return 32;
+}
+
+# A sockaddr_nl from pid to groups into buf (12 bytes).
+fn _nl_src(buf, pid, groups) {
+    store16(buf, 16);
+    store16(buf + 2, 0);
+    store32(buf + 4, pid);
+    store32(buf + 8, groups);
+    return 0;
+}
+
+fn _lu_usb_stick_props() {
+    _ku_start("ACTION=add");
+    _ku_add2("DEVPATH=/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6",
+      "/target6:0:0/6:0:0:0/block/sdb/sdb1");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DEVNAME=/dev/sdb1");
+    _ku_add("DEVTYPE=partition");
+    _ku_add("MAJOR=8");
+    _ku_add("MINOR=17");
+    _ku_add("ID_BUS=usb");
+    _ku_add("ID_FS_TYPE=vfat");
+    _ku_add("ID_FS_LABEL=STICK");
+    _ku_add("ID_SERIAL_SHORT=4C530001");
+    return 0;
+}
+
+fn test_udev_cred_uid() {
+    test_group("udev monitor credentials");
+    var ctl[64];
+    var n = _cred_ctl(&ctl, 0);
+    assert_eq(_udev_cred_uid(&ctl, n), 0, "uid 0 read from SCM_CREDENTIALS");
+    _cred_ctl(&ctl, 1000);
+    assert_eq(_udev_cred_uid(&ctl, n), 1000, "uid 1000 read");
+    assert_eq(_udev_cred_uid(&ctl, 0), 0 - 1, "no control data: no uid");
+    store32(&ctl + 12, 1);   # SCM_RIGHTS
+    assert_eq(_udev_cred_uid(&ctl, n), 0 - 1, "another cmsg type is not credentials");
+    store64(&ctl, 8);        # cmsg_len below its own header
+    assert_eq(_udev_cred_uid(&ctl, n), 0 - 1, "a short cmsg_len stops the walk");
+    store64(&ctl, 200);      # past the buffer
+    assert_eq(_udev_cred_uid(&ctl, n), 0 - 1, "a cmsg_len past the data stops the walk");
+    # SCM_RIGHTS (one fd, len 20 -> 24 aligned), then the credentials.
+    memset(&ctl, 0, 64);
+    store64(&ctl, 20);
+    store32(&ctl + 8, 1);
+    store32(&ctl + 12, 1);
+    _cred_ctl(&ctl + 24, 0);
+    assert_eq(_udev_cred_uid(&ctl, 56), 0, "credentials found after another cmsg");
+    return 0;
+}
+
+fn test_udev_msg_trusted() {
+    test_group("udev monitor sender checks");
+    var ctl[32];
+    var src[12];
+    var cl = _cred_ctl(&ctl, 0);
+    _nl_src(&src, 0, 1);
+    assert(_udev_msg_trusted(UDEV_MONITOR_KERNEL, &src, 0, &ctl, cl), "kernel group, pid 0, uid 0");
+    _nl_src(&src, 4242, 1);
+    assert(_udev_msg_trusted(UDEV_MONITOR_KERNEL, &src, 0, &ctl, cl) == false, "kernel group from a process port");
+    _nl_src(&src, 0, 0);
+    assert(_udev_msg_trusted(UDEV_MONITOR_KERNEL, &src, 0, &ctl, cl) == false, "unicast to a kernel monitor");
+    _nl_src(&src, 777, 2);
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 0, &ctl, cl), "udev group from udevd, uid 0");
+    assert(_udev_msg_trusted(UDEV_MONITOR_KERNEL, &src, 0, &ctl, cl) == false, "udev group to a kernel monitor");
+    _nl_src(&src, 777, 0);
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 0, &ctl, cl) == false, "unicast to a udev monitor");
+    _nl_src(&src, 777, 2);
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 32, &ctl, cl) == false, "MSG_TRUNC refused");
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 8, &ctl, cl) == false, "MSG_CTRUNC refused");
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 0, &ctl, 0) == false, "no credentials refused");
+    _cred_ctl(&ctl, 1000);
+    assert(_udev_msg_trusted(UDEV_MONITOR_UDEV, &src, 0, &ctl, cl) == false, "uid 1000 refused");
+    return 0;
+}
+
+fn test_udev_msg_payload() {
+    test_group("udev monitor libudev header");
+    var lenv[8];
+    _lu_usb_stick_props();
+    var n = _lu_build();
+    var off = _udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv);
+    assert_eq(off, 40, "properties start after the header");
+    assert_eq(load64(&lenv), _ku_len, "properties length from the header");
+    # The whole path: parse, classify, DeviceInfo.
+    var ue = parse_uevent(_lu_buf + off, load64(&lenv));
+    assert(ue != 0, "a header-less property list parses");
+    if (ue != 0) {
+        assert(str_eq_cstr(ue_action(ue), "add"), "ACTION from the properties");
+        assert(str_eq_cstr(ue_dev_path(ue), "/dev/sdb1"), "absolute DEVNAME kept");
+        var ev = udev_event_to_device_event(ue);
+        assert(ev != 0, "a udev-group event converts");
+        if (ev != 0) {
+            assert_eq(de_device_class(ev), DC_USB_STORAGE, "usb path -> usb-storage");
+            var info = de_device_info(ev);
+            assert(info != 0, "attach carries a DeviceInfo");
+            if (info != 0) {
+                assert(di_label(info) != 0, "udevd's label reaches the DeviceInfo");
+                if (di_label(info) != 0) {
+                    assert(str_eq_cstr(di_label(info), "STICK"), "label STICK");
+                }
+                assert(di_fs_type(info) != 0, "udevd's fs type reaches the DeviceInfo");
+            }
+        }
+    }
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_KERNEL, _lu_buf, n, &lenv), 0, "kernel source: whole buffer");
+    assert_eq(load64(&lenv), n, "kernel source: whole length");
+
+    store8(_lu_buf + 6, 0x58);   # "libudeX"
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "wrong prefix refused");
+    _lu_build();
+    store8(_lu_buf + 11, 0xFF);
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "wrong magic refused");
+    _lu_build();
+    store32(_lu_buf + 16, 20);
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "offset inside the header refused");
+    _lu_build();
+    store32(_lu_buf + 16, n + 1);
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "offset past the message refused");
+    _lu_build();
+    store32(_lu_buf + 20, n);
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "length past the message refused");
+    _lu_build();
+    store32(_lu_buf + 20, 0);
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, n, &lenv), 0 - 1, "empty properties refused");
+    _lu_build();
+    assert_eq(_udev_msg_payload(UDEV_MONITOR_UDEV, _lu_buf, 20, &lenv), 0 - 1, "a short message refused");
+    return 0;
+}
+
+# Live: a process sends a well-formed uevent to the monitor's own port.
+# Unicast needs no privilege on NETLINK_KOBJECT_UEVENT, so this is the
+# CVE-2009-1185-class forgery; it must never be delivered.
+fn _forged_seen(mon) {
+    var seen = 0;
+    for (var i = 0; i < 16; i = i + 1) {
+        var p_tag, p = udev_monitor_poll(mon, 50);
+        if (is_ok(p_tag)) {
+            if (p != 0) {
+                if (str_contains_cstr(ue_sys_path(p), "yukti-forged")) { seen = 1; }
+            }
+        }
+    }
+    return seen;
+}
+
+# sendto's result, or -1000 when the sending socket could not be set up.
+# Without CAP_NET_ADMIN the send is -EPERM: NETLINK_KOBJECT_UEVENT has no
+# NL_CFG_F_NONROOT_SEND, so the kernel refuses an explicit destination, a
+# unicast one included. Under `unshare -rn` (or as root) it goes through,
+# and the monitor's own checks must drop it.
+fn _forge_to(mon, n) {
+    var me[12];
+    var me_len[4];
+    store32(&me_len, 12);
+    if (sys_getsockname(load64(mon + UM_FD), &me, &me_len) < 0) { return 0 - 1000; }
+    var sfd = sys_socket(16, 2 | 524288, 15);
+    if (sfd < 0) { return 0 - 1000; }
+    var dst[12];
+    _nl_src(&dst, load32(&me + 4), 0);
+    var sent = sys_sendto(sfd, _lu_buf, n, 0, &dst, 12);
+    sys_close(sfd);
+    return sent;
+}
+
+fn test_monitor_drops_forged_unicast() {
+    test_group("udev monitor forged unicast");
+    var u_tag, umon = udev_monitor_new();
+    assert(is_ok(u_tag), "udev monitor opens");
+    var k_tag, kmon = udev_monitor_with_source(0, UDEV_MONITOR_KERNEL);
+    assert(is_ok(k_tag), "kernel monitor opens");
+    var x_tag, x = udev_monitor_with_source(0, 3);
+    assert(is_ok(x_tag) == 0, "an unknown source is refused");
+    if (is_ok(u_tag) == 0) { return 0; }
+    if (is_ok(k_tag) == 0) { return 0; }
+    assert_eq(udev_monitor_source(umon), UDEV_MONITOR_UDEV, "udev_monitor_new reads udevd's group");
+    assert_eq(udev_monitor_source(kmon), UDEV_MONITOR_KERNEL, "the kernel group is an explicit choice");
+
+    _ku_start("ACTION=add");
+    _ku_add("DEVPATH=/devices/virtual/block/yukti-forged");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DEVNAME=yukti-forged");
+    _ku_add("DEVTYPE=disk");
+    var n = _lu_build();
+    var su = _forge_to(umon, n);
+    assert(su != 0 - 1000, "forging socket set up");
+    if (su == 0 - 1) {
+        assert_eq(su, 0 - 1, "unprivileged forgery: the kernel refuses it (EPERM)");
+    } else {
+        assert_eq(su, n, "a forged libudev message reaches the udev monitor's port");
+        assert_eq(_forged_seen(umon), 0, "the udev monitor drops it");
+    }
+
+    _ku_start("add@/devices/virtual/block/yukti-forged");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/virtual/block/yukti-forged");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DEVNAME=yukti-forged");
+    memcpy(_lu_buf, _ku_buf, _ku_len);
+    var sk = _forge_to(kmon, _ku_len);
+    assert(sk != 0 - 1000, "forging socket set up (kernel)");
+    if (sk == 0 - 1) {
+        assert_eq(sk, 0 - 1, "unprivileged forgery: the kernel refuses it (EPERM, kernel)");
+    } else {
+        assert_eq(sk, _ku_len, "a forged kernel message reaches the kernel monitor's port");
+        assert_eq(_forged_seen(kmon), 0, "the kernel monitor drops it");
+    }
+    udev_monitor_close(umon);
+    udev_monitor_close(kmon);
+    return 0;
+}
+
 fn _sa_mon(filter) {
     var mon = alloc(32);
     store64(mon + 0, 0 - 1);
@@ -3838,7 +4496,13 @@ fn test_low2_db_guards() {
     var rm = device_db_record_mount(0, str_from("/mnt/x"), str_from("vfat"), str_from("mount"));
     assert_eq(rm, 0, "record_mount(0) is harmless");
     var sp0 = device_db_set_preference(0, str_from("/mnt/x"), 0, str_from("vfat"), 0);
-    assert_eq(sp0, 0, "set_preference(0 serial) is harmless");
+    # 2.5.0 (audit I075): refused with PATRA_ERR_PARAM, not reported as stored.
+    assert_eq(sp0, PATRA_ERR_PARAM, "set_preference(0 serial) is refused");
+    var spe = device_db_set_preference(str_from(""), str_from("/mnt/x"), 0, str_from("vfat"), 0);
+    assert_eq(spe, PATRA_ERR_PARAM, "set_preference(empty key) is refused");
+    assert_eq(device_db_get_preference(str_from("")), 0, "no preference for an empty key");
+    assert_eq(device_db_is_known(0), 0, "is_known(0) is 0");
+    assert_eq(device_db_mount_count(str_from("")), 0, "mount_count(empty) is 0");
     # I081: a too-long mount point is refused, not stored truncated.
     var serial = str_from("SN-LONG");
     device_db_set_preference(serial, str_from("/mnt/short"), 0, str_from("vfat"), 0);
@@ -3967,6 +4631,233 @@ fn test_write_rule_success() {
         assert(is_ok(d_tag), "remove_rule removes it");
     }
     _kt_rm_tree(dir);
+    return 0;
+}
+
+# ===================================================================
+# 2.5.0 (audit I202 / I203 / I204 / I205): udev rules
+# ===================================================================
+
+fn _rule_of(name_cstr, mkey, mval, akey, aval) {
+    var m = vec_new();
+    vec_push(m, pair_new(str_from(mkey), str_from(mval)));
+    var a = vec_new();
+    vec_push(a, pair_new(str_from(akey), str_from(aval)));
+    return udev_rule_new(str_from(name_cstr), m, a);
+}
+
+fn _rule_valid(r) {
+    var t, v = validate_rule(r);
+    return is_ok(t);
+}
+
+fn test_rule_keys_allowlisted() {
+    test_group("udev rule keys");
+    assert(_rule_valid(_rule_of("99-yk", "KERNEL", "sd*", "SYMLINK+", "usbdisk")), "KERNEL / SYMLINK+");
+    assert(_rule_valid(_rule_of("99-yk", "ATTRS{idVendor}", "0951", "MODE", "0660")), "ATTRS{} / MODE");
+    assert(_rule_valid(_rule_of("99-yk", "ENV{ID_BUS}", "usb", "ENV{UDISKS_IGNORE}", "1")), "ENV{} both sides");
+    assert(_rule_valid(_rule_of("99-yk", "SUBSYSTEM", "block", "OWNER:", "root")), "OWNER:=");
+    assert(_rule_valid(_rule_of("99-yk", "KERNEL", "sd*", "", "x")) == 0, "an empty action key is refused");
+    assert(_rule_valid(_rule_of("99-yk", "BOGUS", "x", "MODE", "0660")) == 0, "an unknown match key is refused");
+    assert(_rule_valid(_rule_of("99-yk", "KERNEL", "x", "KERNELS", "y")) == 0, "a match-only action key refused");
+    assert(_rule_valid(_rule_of("99-yk", "OWNER", "root", "MODE", "0660")) == 0,
+      "an assignment-only match key refused");
+    assert(_rule_valid(_rule_of("99-yk", "ATTR{}", "x", "MODE", "0660")) == 0, "an empty {} is refused");
+    assert(_rule_valid(_rule_of("99-yk", "KERNEL+", "x", "MODE", "0660")) == 0, "a match key takes no operator");
+    assert(_rule_valid(_rule_of("99-yk", "ATTR", "x", "MODE", "0660")) == 0, "ATTR needs its {file}");
+    return 0;
+}
+
+fn test_rule_literal_values() {
+    test_group("udev rule literal values");
+    # A literal glob character is expressible in a match value.
+    assert(_rule_valid(_rule_of("99-yk", "ENV{ID_SERIAL}", "A\\*B", "MODE", "0660")), "\\* in a match value");
+    assert(_rule_valid(_rule_of("99-yk", "ENV{ID_SERIAL}", "A\\\"", "MODE", "0660")) == 0, "\\\" still refused");
+    assert(_rule_valid(_rule_of("99-yk", "ENV{ID_SERIAL}", "AB\\", "MODE", "0660")) == 0, "trailing backslash refused");
+    assert(_rule_valid(_rule_of("99-yk", "ENV{ID_SERIAL}", "A\\x", "MODE", "0660")) == 0,
+      "\\ before a plain byte refused");
+    assert(_rule_valid(_rule_of("99-yk", "KERNEL", "sd", "SYMLINK+", "a\\*")) == 0, "no backslash in an action value");
+
+    var m = pair_new_literal_match(str_from("ENV{ID_SERIAL_SHORT}"), str_from("SN*1?[x]"));
+    assert(m != 0, "a literal match is made");
+    if (m != 0) {
+        assert(str_eq_cstr(pair_value(m), "SN\\*1\\?\\[x]"), "glob characters escaped");
+    }
+    assert_eq(pair_new_literal_match(str_from("ENV{X}"), str_from("a|b")), 0, "| has no literal form");
+    assert_eq(pair_new_literal_match(str_from("PROGRAM"), str_from("$kernel")), 0, "$ refused in a literal match");
+    var a = pair_new_literal_action(str_from("SYMLINK+"), str_from("disk$1%k"));
+    assert(a != 0, "a literal action is made");
+    if (a != 0) {
+        assert(str_eq_cstr(pair_value(a), "disk$$1%%k"), "$ and % doubled");
+    }
+    assert_eq(pair_new_literal_action(str_from("RUN+"), str_from("/bin/x y")), 0, "whitespace refused");
+    assert_eq(pair_new_literal_action(str_from("RUN+"), str_from("it's")), 0, "a quote refused");
+
+    # A refused literal (0) inside a rule makes the rule invalid, not a crash.
+    var ms = vec_new();
+    vec_push(ms, pair_new_literal_match(str_from("ENV{X}"), str_from("a|b")));
+    var as = vec_new();
+    vec_push(as, pair_new(str_from("MODE"), str_from("0660")));
+    assert(_rule_valid(udev_rule_new(str_from("99-yk"), ms, as)) == 0, "a 0 pair is refused");
+    # Literal pairs validate.
+    var ms2 = vec_new();
+    vec_push(ms2, m);
+    var as2 = vec_new();
+    vec_push(as2, a);
+    assert(_rule_valid(udev_rule_new(str_from("99-yk"), ms2, as2)), "literal pairs validate");
+    return 0;
+}
+
+fn test_write_rule_atomic() {
+    test_group("udev rule writes");
+    var dir = "/tmp/yukti_rules_atomic";
+    _kt_rm_tree(dir);
+    xmkdir_p(dir, 493);
+    # A symlink at the target is replaced, never written through.
+    _mock_write("/tmp/yukti_rules_atomic/victim", "keep\n");
+    xsymlink("victim", "/tmp/yukti_rules_atomic/99-yk-test.rules");
+    var r = _rule_of("99-yk-test", "KERNEL", "sdz", "SYMLINK+", "yk");
+    var w_tag, w = write_rule(r, dir);
+    assert(is_ok(w_tag), "write_rule over a symlink");
+    var victim = read_procfs_text("/tmp/yukti_rules_atomic/victim", 4096);
+    assert(victim != 0, "the symlink's target still exists");
+    if (victim != 0) {
+        assert(str_eq_cstr(victim, "keep\n"), "and was not written through the link");
+    }
+    var text = read_procfs_text("/tmp/yukti_rules_atomic/99-yk-test.rules", 4096);
+    if (text != 0) {
+        assert(str_contains(text, render_rule(r)), "the rule file holds the rule");
+    }
+    # A failed write leaves the previous rule whole (an unwritable dir).
+    var r2 = _rule_of("99-yk-test", "KERNEL", "sdy", "SYMLINK+", "yk2");
+    var ro_tag, ro = write_rule(r2, "/proc");
+    assert(is_ok(ro_tag) == 0, "a write into an unwritable directory fails");
+    _kt_rm_tree(dir);
+
+    # A vendor rules file's name is refused.
+    xunlink("/tmp/60-persistent-storage.rules");
+    if (_yk_path_exists("/usr/lib/udev/rules.d/60-persistent-storage.rules")) {
+        var v = _rule_of("60-persistent-storage", "KERNEL", "sdz", "SYMLINK+", "yk");
+        var v_tag, vv = write_rule(v, "/tmp");
+        assert(is_ok(v_tag) == 0, "a vendor rules file's name is refused");
+        if (is_ok(v_tag) == 0) {
+            assert(str_contains_cstr(yukti_err_detail(vv), "vendor"), "the refusal says why");
+        }
+        assert_eq(_yk_path_exists("/tmp/60-persistent-storage.rules"), false, "nothing was written");
+        xunlink("/tmp/60-persistent-storage.rules");
+    }
+    return 0;
+}
+
+# 2.5.0 (audit I111): one errno mapping. One EACCES gave four kinds, and an
+# eject or statfs failure dropped the errno.
+fn _kind_of(t, v) {
+    if (is_ok(t)) { return 0 - 1; }
+    return yukti_err_kind(v);
+}
+
+fn test_errno_mapping() {
+    test_group("errno mapping");
+    var sp = str_from("/dev/sr9");
+    var a_t, a = _yk_errno_common(123, "x", sp);
+    assert_eq(_kind_of(a_t, a), YUKTI_ERR_NO_MEDIA, "ENOMEDIUM -> NO_MEDIA");
+    var b_t, b = _yk_errno_common(16, "x", sp);
+    assert_eq(_kind_of(b_t, b), YUKTI_ERR_DEVICE_BUSY, "EBUSY -> DEVICE_BUSY");
+    var c_t, c = _yk_errno_common(13, "x", sp);
+    assert_eq(_kind_of(c_t, c), YUKTI_ERR_PERMISSION_DENIED, "EACCES -> PERMISSION_DENIED");
+    var d_t, d = _yk_errno_common(5, "x", sp);
+    assert(is_ok(d_t), "EIO is left to the caller's default");
+
+    var e_t, e = _eject_errno_err(13, "open device", sp);
+    assert_eq(_kind_of(e_t, e), YUKTI_ERR_PERMISSION_DENIED, "eject without permission");
+    var f_t, f = _eject_errno_err(5, "CDROMEJECT", sp);
+    assert_eq(_kind_of(f_t, f), YUKTI_ERR_EJECT_FAILED, "eject's default kind");
+    if (is_ok(f_t) == 0) {
+        assert(str_eq_cstr(yukti_err_detail(f), "CDROMEJECT: errno 5"), "eject keeps the errno");
+    }
+    var g_t, g = _optical_errno_err(16, "open", "/dev/sr9");
+    assert_eq(_kind_of(g_t, g), YUKTI_ERR_DEVICE_BUSY, "a busy optical drive is DEVICE_BUSY");
+    var h_t, h = _pt_errno_err(5, "/dev/sdz");
+    assert_eq(_kind_of(h_t, h), YUKTI_ERR_IO, "partition read's default kind");
+    if (is_ok(h_t) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(h), "errno 5"), "and its errno");
+    }
+    # statfs on a path the caller cannot search (non-root only).
+    if (sys_geteuid() != 0) {
+        var u_t, u = filesystem_usage("/root/.yukti-no-such");
+        if (is_ok(u_t) == 0) {
+            assert_eq(yukti_err_kind(u), YUKTI_ERR_PERMISSION_DENIED, "statfs EACCES -> PERMISSION_DENIED");
+        }
+    }
+    return 0;
+}
+
+# 2.5.0 (audit I158): default_mount_point collisions and an empty label.
+fn test_mount_point_collisions() {
+    test_group("mount point collisions");
+    var info = device_info_new(device_id_new_cstr("block:sdq1"), str_from("/dev/sdq1"), DC_USB_STORAGE);
+    di_set_label(info, str_from(""));
+    var mp = default_mount_point(info);
+    assert(str_eq_cstr(mp, "/run/media/block_sdq1"), "an empty label falls back to the device id");
+    var b_t, b = validate_mount_point("/run/media");
+    assert(is_ok(b_t) == 0, "the /run/media base itself is refused");
+    # The root directory is always a mount root; a fresh directory is not.
+    var rfd = xopen("/", O_RDONLY | O_DIRECTORY);
+    if (rfd >= 0) {
+        assert(_yk_fd_is_mount_root(rfd), "/ is a mount root");
+        sys_close(rfd);
+    }
+    xmkdir_p("/tmp/yukti_mr_test", 493);
+    var dfd = xopen("/tmp/yukti_mr_test", O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        assert(_yk_fd_is_mount_root(dfd) == false, "a plain directory is not");
+        sys_close(dfd);
+    }
+    xrmdir("/tmp/yukti_mr_test");
+    # A mount over a mount point is refused at the pin (where /tmp is one).
+    var tfd = xopen("/tmp", O_RDONLY | O_DIRECTORY);
+    var tmp_is_root = false;
+    if (tfd >= 0) {
+        tmp_is_root = _yk_fd_is_mount_root(tfd);
+        sys_close(tfd);
+    }
+    if (tmp_is_root) {
+        var opts = mount_options_new();
+        mount_options_set_point(opts, "/tmp");
+        var m_t, m = storage_mount("/dev/yukti-no-such-dev", opts);
+        assert(is_ok(m_t) == 0, "mounting over /tmp fails");
+        if (is_ok(m_t) == 0) {
+            assert(str_contains_cstr(yukti_err_detail(m), "already a mount point"), "refused as a mount point");
+        }
+    }
+    return 0;
+}
+
+# 2.5.0 (audit I235 / I227): a constructor refuses a 0 required field, and
+# a 0 that yukti returns for "nothing" is accepted where it naturally goes.
+fn test_required_fields() {
+    test_group("required fields");
+    var id = device_id_new_cstr("block:sdq");
+    assert_eq(device_info_new(0, str_from("/dev/sdq"), DC_USB_STORAGE), 0, "device_info_new(0 id) is 0");
+    assert_eq(device_info_new(id, 0, DC_USB_STORAGE), 0, "device_info_new(0 dev_path) is 0");
+    assert_eq(network_share_new(0, str_from("/srv"), NET_FS_NFS), 0, "network_share_new(0 host) is 0");
+    assert_eq(network_share_new(str_from("10.0.0.1"), 0, NET_FS_NFS), 0, "network_share_new(0 path) is 0");
+    var s = str_from("x");
+    assert_eq(udev_event_new(0, s, s, s, s, 0), 0, "udev_event_new(0 action) is 0");
+    assert_eq(udev_event_new(s, 0, s, s, s, 0), 0, "udev_event_new(0 sys_path) is 0");
+    assert_eq(udev_event_new(s, s, s, 0, s, 0), 0, "udev_event_new(0 subsystem) is 0");
+    assert(udev_event_new(s, s, 0, s, 0, 0) != 0, "dev_path / dev_type / props may be 0");
+    var e_t, e = device_info_from_udev(0);
+    assert(is_ok(e_t) == 0, "device_info_from_udev(0) is an Err");
+    var v_t, v = validate_rule(0);
+    assert(is_ok(v_t) == 0, "validate_rule(0) is an Err");
+    var n_t, n = validate_rule(udev_rule_new(0, vec_new(), vec_new()));
+    assert(is_ok(n_t) == 0, "a 0 rule name is an Err");
+    var m_t, m = validate_rule(udev_rule_new(str_from("99-yk"), 0, 0));
+    assert(is_ok(m_t) == 0, "0 match / action vecs are an Err");
+    var p_t, pm = validate_mount_point(0);
+    assert(is_ok(p_t) == 0, "validate_mount_point(0) is an Err");
+    assert_eq(udev_event_to_device_event(parse_uevent("x", 1)), 0, "a non-uevent converts to 0");
     return 0;
 }
 
@@ -4191,7 +5082,9 @@ fn main() {
     test_unmount_rmdir_gate();
     test_xmkdir_creates_directory();
     test_unescape_mount_path();
-    test_sql_escape();
+    test_db_norm();
+    test_db_bound_values_round_trip();
+    test_db_key_index_threads();
     test_udevadm_sysfs_path_gate();
     test_find_mount_in_simple();
     test_find_mount_in_no_match();
@@ -4202,6 +5095,8 @@ fn main() {
     test_default_mount_point();
     test_default_mount_point_no_label();
     test_mount_options_new();
+    test_mount_options_setters();
+    test_udevadm_parse_syspath();
     test_filesystem_usage_root();
     test_filesystem_usage_nonexistent();
     test_private_flags_match_linux_peer();
@@ -4277,6 +5172,10 @@ fn main() {
     test_low_batch_media();
     test_low_batch_mount_cleanup();
     test_monitor_scratch_arena();
+    test_udev_cred_uid();
+    test_udev_msg_trusted();
+    test_udev_msg_payload();
+    test_monitor_drops_forged_unicast();
     test_parse_uevent_header_rule();
     test_statfs_frsize_unit();
     test_mount_target_pinned();
@@ -4286,6 +5185,12 @@ fn main() {
     test_low2_manager();
     test_db_file_mode_and_cloexec();
     test_write_rule_success();
+    test_rule_keys_allowlisted();
+    test_rule_literal_values();
+    test_write_rule_atomic();
+    test_errno_mapping();
+    test_mount_point_collisions();
+    test_required_fields();
     test_gpu_uevent_key();
     test_statfs_guards();
     test_gpt_name_utf8();
@@ -4349,6 +5254,9 @@ fn main() {
     test_mock_sysfs_dm_get_by_id();
     test_mock_sysfs_dm_refresh();
     test_mock_sysfs_reenumerate_rebuilds_cache();
+    test_udev_db_merge_enumeration();
+    test_ldm_owns_its_cache();
+    test_ldm_handle_event();
 
     # Device database tests (8)
     test_device_db_open_close();
@@ -4411,6 +5319,9 @@ fn main() {
     test_classify_audio_drops_control();
     test_classify_audio_drops_seq();
     test_classify_audio_drops_timer();
+    test_audio_hw_id_forms();
+    test_audio_serial_bounds();
+    test_audio_cards_forgery();
     test_audio_db_open_creates_table();
     test_audio_db_record_seen();
     test_audio_db_record_seen_upsert();
@@ -4863,9 +5774,10 @@ fn test_device_db_str_len_boundary() {
 }
 
 fn test_audio_db_str_len_boundary() {
-    # audio.cyr's USB hw_id concatenates "usb:" + PRODUCT + ":" + serial +
-    # ":devN:p", where PRODUCT and serial are each their own 256-byte
-    # _read_sysfs_attr read — so it clears 255 easily.
+    # Through 2.4.1 audio.cyr's USB hw_id concatenated "usb:" + PRODUCT + ":"
+    # + serial + ":devN:p", each part its own sysfs read, so it cleared 255
+    # easily. 2.5.0 cuts the serial at 128 bytes, but a caller-built
+    # AudioDeviceInfo can still carry any length, so the clamp stays tested.
     xunlink("/tmp/yukti_test_audio_len.patra");
     xunlink("/tmp/yukti_test_audio_len.patra.wal");
     fl_init();
@@ -5073,6 +5985,15 @@ fn test_gpu_vendor_name() {
     assert(streq(gpu_vendor_name(0x10DE), "NVIDIA") == 1, "NVIDIA vendor");
     assert(streq(gpu_vendor_name(0x1AF4), "VirtIO") == 1, "VirtIO vendor");
     assert(streq(gpu_vendor_name(0x9999), "Unknown") == 1, "unknown vendor");
+    # 2.5.0 (audit I085): other ids are named by the PCI table.
+    assert(streq(gpu_vendor_name(PCI_VENDOR_VMWARE), "VMware") == 1, "VMware SVGA vendor");
+    assert(streq(gpu_vendor_name(PCI_VENDOR_ASPEED), "ASPEED") == 1, "ASPEED vendor");
+    assert(streq(gpu_vendor_name(PCI_VENDOR_REDHAT_QEMU), "Red Hat (QEMU)") == 1, "QXL vendor");
+    # The two tables cannot drift.
+    assert_eq(GPU_VENDOR_AMD, PCI_VENDOR_ATI, "GPU AMD id is PCI ATI");
+    assert_eq(GPU_VENDOR_INTEL, PCI_VENDOR_INTEL, "GPU Intel id is PCI Intel");
+    assert_eq(GPU_VENDOR_NVIDIA, PCI_VENDOR_NVIDIA, "GPU NVIDIA id is PCI NVIDIA");
+    assert_eq(GPU_VENDOR_VIRTIO, PCI_VENDOR_REDHAT, "GPU virtio id is PCI Red Hat");
     return 0;
 }
 
@@ -5162,6 +6083,11 @@ fn test_pci_class_to_device_type() {
 
     # Serial bus / USB host controller → unknown (host controller, not the devices)
     assert_eq(pci_class_to_device_type(PCI_CLASS_SERIAL_BUS, PCI_SUB_SERIAL_USB), DC_UNKNOWN, "USB host -> unknown");
+
+    # 2.5.0 (audit I143): audio controllers and HDA are DC_AUDIO.
+    assert_eq(pci_class_to_device_type(PCI_CLASS_MULTIMEDIA, PCI_SUB_MM_HDA), DC_AUDIO, "HDA -> audio");
+    assert_eq(pci_class_to_device_type(PCI_CLASS_MULTIMEDIA, PCI_SUB_MM_AUDIO), DC_AUDIO, "audio controller -> audio");
+    assert_eq(pci_class_to_device_type(PCI_CLASS_MULTIMEDIA, PCI_SUB_MM_VIDEO), DC_UNKNOWN, "video -> unknown");
 
     # Everything else → unknown
     assert_eq(pci_class_to_device_type(PCI_CLASS_BRIDGE, 0), DC_UNKNOWN, "bridge -> unknown");
@@ -5349,6 +6275,163 @@ fn test_classify_audio_drops_timer() {
 # ---------------------------------------------------------------------------
 # Audio device_db persistence (2.2.1)
 # ---------------------------------------------------------------------------
+
+# ===================================================================
+# 2.5.0 (audit I052 / I053 / I054 / I055 / I056 / I232): audio hw_ids
+# from mock sysfs trees laid out as the kernel lays them out:
+# class/sound/card{N} -> ../../devices/<parent path>/sound/card{N}, and
+# card{N}/device -> the parent (a USB interface, a platform device).
+# ===================================================================
+
+var _at_root = "/tmp/yukti_mock_audio";
+
+fn _at_path(tail_cstr) { return _mock_path(_at_root, tail_cstr); }
+
+# A card under devices/<parent_tail>, class link and device link included.
+fn _at_card(card, parent_tail_cstr) {
+    var cb = str_builder_new();
+    str_builder_add_cstr(cb, _at_root);
+    str_builder_add_cstr(cb, "/devices/");
+    str_builder_add_cstr(cb, parent_tail_cstr);
+    str_builder_add_cstr(cb, "/sound/card");
+    str_builder_add_int(cb, card);
+    var card_real = str_cstr(str_builder_build(cb));
+    xmkdir_p(card_real, 493);
+    var dl = str_builder_new();
+    str_builder_add_cstr(dl, card_real);
+    str_builder_add_cstr(dl, "/device");
+    xsymlink("../..", str_cstr(str_builder_build(dl)));
+    xmkdir_p(_at_path("/class/sound"), 493);
+    var lt = str_builder_new();
+    str_builder_add_cstr(lt, "../../devices/");
+    str_builder_add_cstr(lt, parent_tail_cstr);
+    str_builder_add_cstr(lt, "/sound/card");
+    str_builder_add_int(lt, card);
+    var ln = str_builder_new();
+    str_builder_add_cstr(ln, _at_root);
+    str_builder_add_cstr(ln, "/class/sound/card");
+    str_builder_add_int(ln, card);
+    var link = str_builder_build(ln);
+    xsymlink(str_cstr(str_builder_build(lt)), str_cstr(link));
+    return link;
+}
+
+fn _at_teardown() {
+    var argv = vec_new();
+    vec_push(argv, "/bin/rm");
+    vec_push(argv, "-rf");
+    vec_push(argv, _at_root);
+    exec_vec(argv);
+    return 0;
+}
+
+fn test_audio_hw_id_forms() {
+    test_group("audio hw_id forms");
+    _at_teardown();
+    var usb_if = "pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/1-2.3:1.0";
+    var c1 = _at_card(1, usb_if);
+    _mock_write(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/1-2.3:1.0/uevent"),
+      "DEVTYPE=usb_interface\nPRODUCT=46d/825/12\nINTERFACE=1/2/0\n");
+    _mock_write(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/idVendor"), "046d\n");
+    _mock_write(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/idProduct"), "0825\n");
+    # No serial: the port tells two units of one model apart (I053).
+    var k1 = _audio_hw_id_at(c1, 1, 0, 1);
+    assert(str_eq_cstr(k1, "usb:046d:0825:dev0:c:port=0000:00:14.0-usb-0:2.3"), "USB key without a serial");
+    # A serial, escaped (I054); idVendor / idProduct, not bcdDevice (I052).
+    var sw = str_builder_new();
+    str_builder_add_cstr(sw, "AB C");
+    str_builder_add_byte(sw, 27);
+    str_builder_add_cstr(sw, "\n");
+    _mock_write(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/serial"), str_cstr(str_builder_build(sw)));
+    var k2 = _audio_hw_id_at(c1, 1, 0, 0);
+    assert(str_eq_cstr(k2, "usb:046d:0825:dev0:p:sn=AB%20C%1B"), "USB key with an escaped serial");
+    # No idVendor / idProduct: PRODUCT's fields, zero-padded.
+    xunlink(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/idVendor"));
+    xunlink(_at_path("/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3/idProduct"));
+    var k3 = _audio_hw_id_at(c1, 1, 0, 0);
+    assert(str_eq_cstr(k3, "usb:046d:0825:dev0:p:sn=AB%20C%1B"), "USB ids from PRODUCT, padded");
+
+    # ASoC / SOF: a platform device on a PCI function (I056).
+    var c2 = _at_card(2, "pci0000:00/0000:04:00.5/acp_pdm_mach.0");
+    _mock_write(_at_path("/devices/pci0000:00/0000:04:00.5/uevent"),
+      "DRIVER=snd_pci_acp6x\nPCI_SLOT_NAME=0000:04:00.5\n");
+    _mock_write(_at_path("/devices/pci0000:00/0000:04:00.5/acp_pdm_mach.0/uevent"), "DRIVER=acp_pdm_mach\n");
+    var k4 = _audio_hw_id_at(c2, 2, 0, 1);
+    assert(str_eq_cstr(k4, "pci:0000:04:00.5/acp_pdm_mach.0:dev0:c"), "ASoC card anchors on its PCI function");
+
+    # SoC audio: a device-tree platform device (I232).
+    var c3 = _at_card(0, "platform/soc/fef00700.hdmi");
+    _mock_write(_at_path("/devices/platform/soc/fef00700.hdmi/uevent"), "OF_NAME=hdmi\n");
+    var k5 = _audio_hw_id_at(c3, 0, 0, 0);
+    assert(str_eq_cstr(k5, "platform:fef00700.hdmi:dev0:p"), "SoC card anchors on its platform device");
+    var c4 = _at_card(3, "platform/bcm2835_audio.3.auto");
+    _mock_write(_at_path("/devices/platform/bcm2835_audio.3.auto/uevent"), "DRIVER=bcm2835_audio\n");
+    var k6 = _audio_hw_id_at(c4, 3, 1, 0);
+    assert(str_eq_cstr(k6, "platform:bcm2835_audio:dev1:p"), "an .N.auto instance is dropped");
+
+    # Nothing to anchor on: the card-index fallback.
+    var k7 = _audio_hw_id_at(str_from("/tmp/yukti_mock_audio/class/sound/card9"), 9, 0, 0);
+    assert(str_eq_cstr(k7, "card9_dev0_p"), "fallback");
+    _at_teardown();
+
+    assert(str_eq_cstr(_audio_platform_name(str_from("fe00b840.mailbox")), "fe00b840.mailbox"), "a fixed name stays");
+    assert(str_eq_cstr(_audio_platform_name(str_from("a.12.auto")), "a"), "a.12.auto -> a");
+    return 0;
+}
+
+# I055: a long serial cannot push the direction past device_db's 255-byte
+# cut, and the escape is cut at 128 bytes between escapes.
+fn test_audio_serial_bounds() {
+    var long = str_builder_new();
+    for (var i = 0; i < 300; i = i + 1) { str_builder_add_cstr(long, "%"); }
+    var e = _audio_escape_serial(str_builder_build(long));
+    assert_eq(str_len(e), 126, "42 whole %25 escapes fit 128 bytes");
+    var plain = str_builder_new();
+    for (var j = 0; j < 300; j = j + 1) { str_builder_add_cstr(plain, "A"); }
+    assert_eq(str_len(_audio_escape_serial(str_builder_build(plain))), 128, "plain serial cut at 128");
+    var kp = str_builder_new();
+    str_builder_add_cstr(kp, "usb:046d:0825:dev0:p:sn=");
+    str_builder_add_str(kp, _audio_escape_serial(str_builder_build(plain)));
+    var kc = str_builder_new();
+    str_builder_add_cstr(kc, "usb:046d:0825:dev0:c:sn=");
+    str_builder_add_str(kc, _audio_escape_serial(str_builder_build(plain)));
+    assert(str_eq(_db_norm(str_builder_build(kp)), _db_norm(str_builder_build(kc))) == 0,
+      "playback and capture keys stay apart after the 255-byte cut");
+    return 0;
+}
+
+# I054: a forged header line cannot give a card another driver.
+fn test_audio_cards_forgery() {
+    test_group("audio cards forgery");
+    var cb = str_builder_new();
+    str_builder_add_cstr(cb, " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n");
+    str_builder_add_cstr(cb, "                      HD-Audio Generic at 0xfcbc8000 irq 94\n");
+    str_builder_add_cstr(cb, " 1 [Device         ]: USB-Audio - X\n");
+    str_builder_add_cstr(cb, "                      0 [x              ]: EvilDrv - y\n");
+    str_builder_add_cstr(cb, " 0 [x              ]: EvilDrv - y\n");
+    str_builder_add_cstr(cb, "0 [x]: EvilDrv - y\n");
+    str_builder_add_cstr(cb, " 3 [aaaaaaaaaaaaaaaX: Evil - y\n");
+    var d = _audio_parse_cards_text(str_builder_build(cb));
+    assert_eq(vec_len(d), 2, "two cards");
+    if (vec_len(d) == 2) {
+        assert_eq(vec_get(d, 0), 0, "a card with a second header line reports no driver");
+        assert(vec_get(d, 1) != 0, "card 1 keeps its driver");
+        if (vec_get(d, 1) != 0) {
+            assert(str_eq_cstr(vec_get(d, 1), "USB-Audio"), "card 1 is USB-Audio");
+        }
+    }
+    var ctl = str_builder_new();
+    str_builder_add_cstr(ctl, " 2 [Ctl            ]: Bad");
+    str_builder_add_byte(ctl, 27);
+    str_builder_add_cstr(ctl, "Drv - z\n10 [Ten            ]: Ten - t\n");
+    var d2 = _audio_parse_cards_text(str_builder_build(ctl));
+    assert(vec_len(d2) == 11, "a two-digit index parses");
+    if (vec_len(d2) == 11) {
+        assert_eq(vec_get(d2, 2), 0, "a driver with a control byte is refused");
+        assert(str_eq_cstr(vec_get(d2, 10), "Ten"), "card 10 parses");
+    }
+    return 0;
+}
 
 fn _make_audio_info(card, device, direction, name_cstr, driver_cstr, hw_id_cstr) {
     return _audio_info_new(card, device, 0, direction,

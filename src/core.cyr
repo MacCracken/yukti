@@ -83,7 +83,7 @@ enum DeviceCap {
     CAP_BURN = 512;
 }
 
-pub fn has_cap(caps, cap) {
+pub fn has_cap(caps, cap): bool {
     return (caps & cap) != 0;
 }
 
@@ -94,6 +94,9 @@ pub fn has_cap(caps, cap) {
 # serial, fs_type, mount_point, part_table) hold a Str, not a cstr: compare
 # them with str_eq_cstr, and pass str_cstr(...) to the cstr-taking
 # detect_disc_type / filesystem_from_str (audit I058).
+# uid, gid, mode, usb_vid and usb_pid are -1 when not known (2.5.0, audit
+# I062: uid / gid / mode were 0, a root-owned node with mode 0000). Only
+# enumeration stats the device node; a hotplug-attached DeviceInfo keeps -1.
 # ---------------------------------------------------------------------------
 
 enum DeviceInfoField {
@@ -166,23 +169,23 @@ pub fn di_set_properties(info, v) { store64(info + DI_PROPERTIES, v); return 0; 
 
 # Pure predicates / selectors
 
-pub fn device_info_has_cap(info, cap) {
+pub fn device_info_has_cap(info, cap): bool {
     return has_cap(di_caps(info), cap);
 }
 
-pub fn device_info_is_mounted(info) {
-    if (di_state(info) == DS_MOUNTED) { return 1; }
-    if (di_mount_point(info) != 0) { return 1; }
-    return 0;
+pub fn device_info_is_mounted(info): bool {
+    if (di_state(info) == DS_MOUNTED) { return true; }
+    if (di_mount_point(info) != 0) { return true; }
+    return false;
 }
 
-pub fn device_info_is_removable(info) {
+pub fn device_info_is_removable(info): bool {
     var class = di_class(info);
-    if (class == DC_USB_STORAGE) { return 1; }
-    if (class == DC_OPTICAL) { return 1; }
-    if (class == DC_SD_CARD) { return 1; }
-    if (has_cap(di_caps(info), CAP_REMOVABLE)) { return 1; }
-    return 0;
+    if (class == DC_USB_STORAGE) { return true; }
+    if (class == DC_OPTICAL) { return true; }
+    if (class == DC_SD_CARD) { return true; }
+    if (has_cap(di_caps(info), CAP_REMOVABLE)) { return true; }
+    return false;
 }
 
 pub fn device_info_display_name(info) {

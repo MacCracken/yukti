@@ -29,19 +29,25 @@
 #
 # `hw_id` construction (anchors NEVER on the ALSA card index, since
 # adding a PCIe sound card reorders cards and breaks device_db
-# history):
+# history). 2.5.0 re-keyed USB, ASoC and SoC audio (audit I052-I056,
+# I232); PCI keys did not change:
 #   - PCI device (built-in HDA, discrete sound card, GPU HDMI):
-#       PCI BDF from card{N}/device/uevent's PCI_SLOT_NAME — e.g.
-#       "pci:0000:04:00.1:dev0:p". Stable across reboots and ALSA
-#       reorderings.
+#       "pci:{BDF}:dev{M}:{p|c}", the BDF from card{N}/device/uevent's
+#       PCI_SLOT_NAME — e.g. "pci:0000:04:00.1:dev0:p".
 #   - USB device (USB DAC, USB headset):
-#       "usb:{PRODUCT}[:{serial}]:dev{M}:{p|c}", where PRODUCT is the
-#       interface uevent's PRODUCT value, "vid/pid/bcdDevice" in
-#       unpadded lowercase hex (e.g. "usb:46d/825/12:dev0:c"), and the
-#       serial, when the device has one, comes from the USB device
-#       directory. bcdDevice is part of it, so a firmware update re-keys
-#       the device; moving to idVendor / idProduct re-keys stored history
-#       and waits for a minor (audit I044 / I052).
+#       "usb:{vid}:{pid}:dev{M}:{p|c}:sn={serial}" — vid / pid from the
+#       USB device's idVendor / idProduct ("046d"), so a firmware update
+#       keeps the key, and the serial %XX-escaped outside [A-Za-z0-9._-]
+#       and cut at 128 bytes. With no serial (most budget adapters):
+#       ":port={host controller}-usb-0:{port chain}" in its place, as
+#       udev's path_id spells it ("port=0000:00:14.0-usb-0:2.3"), so two
+#       units of one model on two ports differ. The dev / direction part
+#       comes before the variable part.
+#   - ASoC / SOF card (a platform device on a PCI function):
+#       "pci:{BDF}/{platform device}:dev{M}:{p|c}".
+#   - SoC audio (a device-tree platform device, e.g. a Raspberry Pi):
+#       "platform:{device}:dev{M}:{p|c}" ("platform:fef00700.hdmi:dev0:p"),
+#       an auto-assigned ".N.auto" instance dropped.
 #   - Anything else (loopback, bluetooth, virtual):
 #       "card{N}_dev{M}_{p|c}" — last-resort fallback. Not stable
 #       across reboots; consumers that care should treat this as
@@ -218,82 +224,96 @@ fn _audio_load_drivers(): i64 {
     return _audio_parse_cards_text(content);
 }
 
+# The driver of a /proc/asound/cards header line, laid out exactly as the
+# kernel prints it ("%2i [%-15s]: %s - %s", from column 0), with the card
+# index stored at idxp; 0 when the line is not such a header or the driver
+# is empty or has a byte outside printable ASCII (2.5.0, audit I054).
+fn _audio_card_header(line, idxp): i64 {
+    var n = str_len(line);
+    var d = str_data(line);
+    var p = 0;
+    if (n > 0) {
+        if (load8(d) == 32) { p = 1; }
+    }
+    var idx = 0;
+    var digits = 0;
+    var going = 1;
+    while (going == 1) {
+        if (p + digits >= n) {
+            going = 0;
+        } else {
+            var ch = load8(d + p + digits);
+            if (ch >= 48) {
+                if (ch <= 57) {
+                    idx = idx * 10 + (ch - 48);
+                    digits = digits + 1;
+                } else { going = 0; }
+            } else { going = 0; }
+        }
+    }
+    if (digits == 0) { return 0; }
+    if (digits > 3) { return 0; }
+    # "%2i": one digit takes a leading space, two or three take none.
+    var w = p + digits;
+    if (digits == 1) {
+        if (p != 1) { return 0; }
+    } else {
+        if (p != 0) { return 0; }
+    }
+    if (w + 20 > n) { return 0; }
+    if (load8(d + w) != 32) { return 0; }
+    if (load8(d + w + 1) != 91) { return 0; }    # '['
+    if (load8(d + w + 17) != 93) { return 0; }   # ']' after the 15-wide id
+    if (load8(d + w + 18) != 58) { return 0; }   # ':'
+    if (load8(d + w + 19) != 32) { return 0; }
+    var dstart = w + 20;
+    var dash = _audio_str_index_from(line, " - ", dstart);
+    if (dash < 0) { return 0; }
+    if (dash <= dstart) { return 0; }
+    for (var i = dstart; i < dash; i = i + 1) {
+        var c = load8(d + i);
+        if (c < 32) { return 0; }
+        if (c > 126) { return 0; }
+    }
+    store64(idxp, idx);
+    return str_substr(line, dstart, dash);
+}
+
 fn _audio_parse_cards_text(content): i64 {
     var drivers = vec_new();
     if (content == 0) { return drivers; }
 
-    # Parse line by line — expect even-numbered lines to start with
-    # " N [...]: DRIVER - ..." where N is the card index. Odd-numbered
-    # lines are continuation (location info) and ignored here.
+    # 2.5.0 (audit I054): a USB device names itself, and the kernel prints
+    # that name (the shortname after " - ", the longname under it) without
+    # filtering, so a crafted name could add a line that reads as another
+    # card's header and rewrite its driver. A header is taken only in the
+    # kernel's exact layout from column 0 (an indented longname never is),
+    # and the kernel prints each present card's header once, so an index
+    # seen on two header lines is forged: it reports no driver at all.
+    var hits = vec_new();
     var lines = str_split(content, 10);
     var nlines = vec_len(lines);
     for (var li = 0; li < nlines; li = li + 1) {
-        var line = vec_get(lines, li);
-        var llen = str_len(line);
-        if (llen < 5) { continue; }
-        var ld = str_data(line);
-
-        # Skip leading spaces (use done-flag to keep position accurate)
-        var p = 0;
-        var skip_done = 0;
-        while (skip_done == 0) {
-            if (p >= llen) { skip_done = 1; }
-            elif (load8(ld + p) != 0x20) { skip_done = 1; }
-            else { p = p + 1; }
-        }
-        if (p >= llen) { continue; }
-        # 2.4.1 (audit I048): the kernel prints a card line as "%2i [" (at
-        # most one leading space) and the longname under it indented by 22
-        # spaces. The longname is device-controlled (a USB device names
-        # itself), so an indented line is never taken for a card line.
-        if (p > 1) { continue; }
-
-        # Card index — leading digits
-        var idx = 0;
-        var idx_digits = 0;
-        var idx_done = 0;
-        while (idx_done == 0) {
-            if (p >= llen) { idx_done = 1; }
-            else {
-                var ch = load8(ld + p);
-                if (ch >= 0x30) {
-                    if (ch <= 0x39) {
-                        idx = idx * 10 + (ch - 0x30);
-                        idx_digits = idx_digits + 1;
-                        p = p + 1;
-                    } else { idx_done = 1; }
-                } else { idx_done = 1; }
+        var idxv[8];
+        var driver = _audio_card_header(vec_get(lines, li), &idxv);
+        if (driver != 0) {
+            var idx = load64(&idxv);
+            # 2.3.8: a crafted index drove an O(n^2) fill; anything at or
+            # above AUDIO_MAX_CARDS is not a card number.
+            if (idx < AUDIO_MAX_CARDS) {
+                while (vec_len(drivers) <= idx) {
+                    vec_push(drivers, 0);
+                    vec_push(hits, 0);
+                }
+                var seen = vec_get(hits, idx) + 1;
+                vec_set(hits, idx, seen);
+                if (seen == 1) {
+                    vec_set(drivers, idx, driver);
+                } else {
+                    vec_set(drivers, idx, 0);
+                }
             }
         }
-        if (idx_digits == 0) { continue; }
-
-        # Find ']: ' — driver starts after that
-        var rb = str_index_of_cstr(line, "]: ");
-        if (rb < 0) { continue; }
-        var dstart = rb + 3;
-        # Driver ends at ' - '
-        var dash = _audio_str_index_from(line, " - ", dstart);
-        if (dash < 0) { dash = llen; }
-        var driver = str_substr(line, dstart, dash);
-
-        # 2.3.8: `idx` is parsed straight out of /proc/asound/cards and was
-        # used unbounded as a vec fill count, so a crafted or corrupted line
-        # ("999999999 [x]: drv - x") drove this pad loop that many times —
-        # and the rebuild below is O(n) per line, making it O(n^2). ALSA's own
-        # ceiling is SNDRV_CARDS = 32; anything at or above that is not a card
-        # index, so drop the line rather than allocate for it.
-        if (idx >= AUDIO_MAX_CARDS) { idx_digits = 0; }
-        if (idx_digits == 0) { continue; }
-
-        # Pad drivers vec to idx with 0 entries
-        while (vec_len(drivers) <= idx) { vec_push(drivers, 0); }
-        # Replace at idx by rebuilding (vec has no set-by-index)
-        var rebuilt = vec_new();
-        for (var i = 0; i < vec_len(drivers); i = i + 1) {
-            if (i == idx) { vec_push(rebuilt, driver); }
-            else { vec_push(rebuilt, vec_get(drivers, i)); }
-        }
-        drivers = rebuilt;
     }
     return drivers;
 }
@@ -403,25 +423,243 @@ fn _audio_trimmed(p, s, e): i64 {
 
 # Helper: test if Str starts with cstr.
 # ---------------------------------------------------------------------------
-# hw_id construction
+# hw_id construction (2.5.0: audit I052 / I053 / I054 / I055 / I056 / I232)
 #
-# Reads /sys/class/sound/card{N}/device/uevent + a few sibling files
-# to produce a stable identifier. See module header for the strategy.
+# Reads /sys/class/sound/card{N} (the class link, whose target is the card's
+# full device path) and its device's uevent and attributes. See the module
+# header for the forms.
 # ---------------------------------------------------------------------------
 
 fn _audio_compute_hw_id(card, device, direction): i64 {
-    # Build sys_path
-    var sysb = str_builder_new();
-    str_builder_add_cstr(sysb, "/sys/class/sound/card");
-    str_builder_add_int(sysb, card);
-    str_builder_add_cstr(sysb, "/device");
-    var device_dir = str_builder_build(sysb);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/sys/class/sound/card");
+    str_builder_add_int(sb, card);
+    return _audio_hw_id_at(str_builder_build(sb), card, device, direction);
+}
 
-    # Read uevent
-    var uevent = _read_sysfs_attr(device_dir, "uevent");
-    var dir_suffix = "p";
-    if (direction == 1) { dir_suffix = "c"; }
+# ":dev{M}:{p|c}"
+fn _audio_key_tail(sb, device, direction): i64 {
+    str_builder_add_cstr(sb, ":dev");
+    str_builder_add_int(sb, device);
+    if (direction == 1) {
+        str_builder_add_cstr(sb, ":c");
+    } else {
+        str_builder_add_cstr(sb, ":p");
+    }
+    return 0;
+}
 
+# The path component of link (a Str) just before "/sound/card": the card's
+# parent device (a PCI function, a USB interface, a platform device), or 0.
+fn _audio_dev_name(link): i64 {
+    if (link == 0) { return 0; }
+    var at = _audio_str_index_from(link, "/sound/card", 0);
+    if (at <= 0) { return 0; }
+    var d = str_data(link);
+    var j = at - 1;
+    var going = 1;
+    while (going == 1) {
+        if (j < 0) {
+            going = 0;
+        } elif (load8(d + j) == 47) {
+            going = 0;
+        } else {
+            j = j - 1;
+        }
+    }
+    if (j + 1 >= at) { return 0; }
+    return str_substr(link, j + 1, at);
+}
+
+# A platform device's name without an auto-assigned ".N.auto" instance,
+# which can change from boot to boot (I232).
+fn _audio_platform_name(name): i64 {
+    var n = str_len(name);
+    if (n <= 5) { return name; }
+    if (str_eq_cstr(str_substr(name, n - 5, n), ".auto") == 0) { return name; }
+    var d = str_data(name);
+    var k = n - 5;
+    var j = k - 1;
+    var going = 1;
+    while (going == 1) {
+        if (j < 0) {
+            going = 0;
+        } elif (load8(d + j) >= 48) {
+            if (load8(d + j) <= 57) { j = j - 1; } else { going = 0; }
+        } else {
+            going = 0;
+        }
+    }
+    if (j >= 0) {
+        if (j < k - 1) {
+            if (load8(d + j) == 46) { return str_substr(name, 0, j); }
+        }
+    }
+    return str_substr(name, 0, k);
+}
+
+# The USB port of a card whose device is the USB interface ifname, as udev's
+# path_id spells it: "<host controller>-usb-0:<port chain>", e.g.
+# "0000:00:14.0-usb-0:2.3" for link ".../0000:00:14.0/usb1/1-2/1-2.3/
+# 1-2.3:1.0/sound/card1" (I053). The bus number is left out: buses are
+# numbered in the order host controllers register. 0 when link has no
+# usb<N> component.
+fn _audio_usb_port(link, ifname): i64 {
+    if (link == 0) { return 0; }
+    if (ifname == 0) { return 0; }
+    var d = str_data(link);
+    var n = str_len(link);
+    for (var i = 0; i + 4 < n; i = i + 1) {
+        if (load8(d + i) == 47) {
+            if (memeq(d + i + 1, "usb", 3)) {
+                if (_yk_digits_then_slash(d, i + 4, n)) {
+                    var j = i - 1;
+                    var going = 1;
+                    while (going == 1) {
+                        if (j < 0) {
+                            going = 0;
+                        } elif (load8(d + j) == 47) {
+                            going = 0;
+                        } else {
+                            j = j - 1;
+                        }
+                    }
+                    if (j + 1 >= i) { return 0; }
+                    var dash = str_index_of(ifname, 45);
+                    var colon = str_index_of(ifname, 58);
+                    if (dash < 0) { return 0; }
+                    if (colon <= dash + 1) { return 0; }
+                    var sb = str_builder_new();
+                    str_builder_add_str(sb, str_substr(link, j + 1, i));
+                    str_builder_add_cstr(sb, "-usb-0:");
+                    str_builder_add_str(sb, str_substr(ifname, dash + 1, colon));
+                    return str_builder_build(sb);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn _audio_hex_digit(c): bool {
+    if (c >= 48) { if (c <= 57) { return true; } }
+    if (c >= 97) { if (c <= 102) { return true; } }
+    if (c >= 65) { if (c <= 70) { return true; } }
+    return false;
+}
+
+# A USB id as 4 lowercase hex digits: from sysfs attr when it reads as one
+# (idVendor / idProduct print "046d"), else from field `field` of PRODUCT
+# ("46d/825/12"), zero-padded. 0 when neither is a 1..4-digit hex id.
+fn _audio_usb_id(dev_dir, attr_cstr, product, field): i64 {
+    var v = _read_sysfs_attr(dev_dir, attr_cstr);
+    var src = 0;
+    if (v != 0) {
+        if (str_len(v) == 4) { src = v; }
+    }
+    if (src == 0) {
+        if (product == 0) { return 0; }
+        var parts = str_split(product, 47);
+        if (vec_len(parts) <= field) { return 0; }
+        src = vec_get(parts, field);
+    }
+    var n = str_len(src);
+    if (n == 0) { return 0; }
+    if (n > 4) { return 0; }
+    var d = str_data(src);
+    var sb = str_builder_new();
+    for (var p = n; p < 4; p = p + 1) { str_builder_add_byte(sb, 48); }
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (_audio_hex_digit(c) == false) { return 0; }
+        if (c >= 65) { if (c <= 70) { c = c + 32; } }
+        str_builder_add_byte(sb, c);
+    }
+    return str_builder_build(sb);
+}
+
+# A USB serial as a key part: every byte outside [A-Za-z0-9._-] as %XX
+# (one-to-one, so two serials never collide), cut at 128 bytes between
+# escapes (I054 / I055). The serial is a device-supplied string: ESC and
+# other control bytes reached the key and device_db.
+fn _audio_escape_serial(s): i64 {
+    var hex = "0123456789ABCDEF";
+    var d = str_data(s);
+    var n = str_len(s);
+    var sb = str_builder_new();
+    var out = 0;
+    var full = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (full == 0) {
+            var c = load8(d + i);
+            var plain = 0;
+            if (c >= 48) { if (c <= 57) { plain = 1; } }
+            if (c >= 65) { if (c <= 90) { plain = 1; } }
+            if (c >= 97) { if (c <= 122) { plain = 1; } }
+            if (c == 46) { plain = 1; }
+            if (c == 95) { plain = 1; }
+            if (c == 45) { plain = 1; }
+            var w = 3;
+            if (plain == 1) { w = 1; }
+            if (out + w > 128) {
+                full = 1;
+            } else {
+                if (plain == 1) {
+                    str_builder_add_byte(sb, c);
+                } else {
+                    str_builder_add_byte(sb, 37);
+                    str_builder_add_byte(sb, load8(hex + (c >> 4)));
+                    str_builder_add_byte(sb, load8(hex + (c & 15)));
+                }
+                out = out + w;
+            }
+        }
+    }
+    return str_builder_build(sb);
+}
+
+# The USB key: "usb:{vid}:{pid}:dev{M}:{p|c}:sn={serial}", or ":port={port}"
+# for a device with no serial, or neither when the port cannot be read.
+# The discriminator comes before the variable part, so device_db's 255-byte
+# cut can never merge playback and capture (I055). idVendor / idProduct,
+# not PRODUCT's vid/pid/bcdDevice, so a firmware update keeps the key
+# (I052).
+fn _audio_usb_key(dev_dir, product, link, ifname, device, direction): i64 {
+    var vid = _audio_usb_id(dev_dir, "../idVendor", product, 0);
+    var pid = _audio_usb_id(dev_dir, "../idProduct", product, 1);
+    if (vid == 0) { return 0; }
+    if (pid == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "usb:");
+    str_builder_add_str(sb, vid);
+    str_builder_add_cstr(sb, ":");
+    str_builder_add_str(sb, pid);
+    _audio_key_tail(sb, device, direction);
+    var serial = _read_sysfs_attr(dev_dir, "../serial");
+    if (serial != 0) {
+        str_builder_add_cstr(sb, ":sn=");
+        str_builder_add_str(sb, _audio_escape_serial(serial));
+    } else {
+        var port = _audio_usb_port(link, ifname);
+        if (port != 0) {
+            str_builder_add_cstr(sb, ":port=");
+            str_builder_add_str(sb, port);
+        }
+    }
+    return str_builder_build(sb);
+}
+
+# hw_id for the card whose class directory is card_dir (a Str:
+# /sys/class/sound/card{N}, or a mock tree's).
+fn _audio_hw_id_at(card_dir, card, device, direction): i64 {
+    var db = str_builder_new();
+    str_builder_add_str(db, card_dir);
+    str_builder_add_cstr(db, "/device");
+    var dev_dir = str_builder_build(db);
+    var link = _yk_resolve_block_link(card_dir);
+    var ifname = _audio_dev_name(link);
+
+    var uevent = _read_sysfs_attr(dev_dir, "uevent");
     if (uevent != 0) {
         # PCI: PCI_SLOT_NAME=BBBB:bb:dd.f
         var pci_slot = _parse_uevent_key(uevent, "PCI_SLOT_NAME");
@@ -429,44 +667,57 @@ fn _audio_compute_hw_id(card, device, direction): i64 {
             var sb = str_builder_new();
             str_builder_add_cstr(sb, "pci:");
             str_builder_add_str(sb, pci_slot);
-            str_builder_add_cstr(sb, ":dev");
-            str_builder_add_int(sb, device);
-            str_builder_add_cstr(sb, ":");
-            str_builder_add_cstr(sb, dir_suffix);
+            _audio_key_tail(sb, device, direction);
             return str_builder_build(sb);
         }
-
-        # USB: PRODUCT=VID/PID/BCD (typical encoding from kernel uevent)
+        # USB: the card's device is the USB interface (PRODUCT=vid/pid/bcd)
         var product = _parse_uevent_key(uevent, "PRODUCT");
         if (product != 0) {
-            # Optional serial
-            var serial = _read_sysfs_attr(device_dir, "../serial");
-            var sb = str_builder_new();
-            str_builder_add_cstr(sb, "usb:");
-            str_builder_add_str(sb, product);
-            if (serial != 0) {
-                str_builder_add_cstr(sb, ":");
-                str_builder_add_str(sb, serial);
-            }
-            str_builder_add_cstr(sb, ":dev");
-            str_builder_add_int(sb, device);
-            str_builder_add_cstr(sb, ":");
-            str_builder_add_cstr(sb, dir_suffix);
-            return str_builder_build(sb);
+            var uk = _audio_usb_key(dev_dir, product, link, ifname, device, direction);
+            if (uk != 0) { return uk; }
         }
     }
 
-    # Fallback: card-position-based — NOT stable across hotplug
-    # reordering, but better than 0. Consumers reading device_db
-    # against this hw_id should treat the entry as transient.
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "card");
-    str_builder_add_int(sb, card);
-    str_builder_add_cstr(sb, "_dev");
-    str_builder_add_int(sb, device);
-    str_builder_add_cstr(sb, "_");
-    str_builder_add_cstr(sb, dir_suffix);
-    return str_builder_build(sb);
+    if (ifname != 0) {
+        var pname = _audio_platform_name(ifname);
+        # I056: an ASoC / SOF card's device is a platform device whose parent
+        # is the PCI function: "pci:{BDF}/{device}".
+        var parent = _read_sysfs_attr(dev_dir, "../uevent");
+        if (parent != 0) {
+            var pslot = _parse_uevent_key(parent, "PCI_SLOT_NAME");
+            if (pslot != 0) {
+                var pb = str_builder_new();
+                str_builder_add_cstr(pb, "pci:");
+                str_builder_add_str(pb, pslot);
+                str_builder_add_cstr(pb, "/");
+                str_builder_add_str(pb, pname);
+                _audio_key_tail(pb, device, direction);
+                return str_builder_build(pb);
+            }
+        }
+        # I232: SoC audio is a device-tree device on the platform bus.
+        if (str_contains_cstr(link, "/devices/platform/")) {
+            var fb = str_builder_new();
+            str_builder_add_cstr(fb, "platform:");
+            str_builder_add_str(fb, pname);
+            _audio_key_tail(fb, device, direction);
+            return str_builder_build(fb);
+        }
+    }
+
+    # Fallback: card-position-based. NOT stable across hotplug reordering;
+    # consumers reading device_db against it should treat it as transient.
+    var sb2 = str_builder_new();
+    str_builder_add_cstr(sb2, "card");
+    str_builder_add_int(sb2, card);
+    str_builder_add_cstr(sb2, "_dev");
+    str_builder_add_int(sb2, device);
+    if (direction == 1) {
+        str_builder_add_cstr(sb2, "_c");
+    } else {
+        str_builder_add_cstr(sb2, "_p");
+    }
+    return str_builder_build(sb2);
 }
 
 # ---------------------------------------------------------------------------
@@ -487,10 +738,21 @@ pub fn yukti_audio_devices() {
     # `snd_*` #64-69 band. Self-contained — does NOT call the Linux-only
     # /proc + sysfs helpers (_audio_load_drivers / _audio_compute_hw_id).
     var results = vec_new();
+    # 2.5.0 (audit I233): the endpoint was reported on every agnos host,
+    # including one whose kernel found no HDA controller, under a PCI
+    # address taken from a development machine. The kernel is asked first:
+    # snd_open answers -1 with no controller. It briefly claims one of four
+    # slots, so with all four held elsewhere the endpoint reads as absent
+    # (fail closed); a non-claiming query would need an agnos ABI addition.
+    # The id claims no PCI address, and dev_path / sys_path are 0: agnos
+    # has no /dev or /sys. device_db is gated off on agnos, so no stored
+    # key changes.
+    var slot = sys_snd_open();
+    if (slot < 0) { return results; }
+    sys_snd_close(slot);
     var info = _audio_info_new(0, 0, 0, YUKTI_AUDIO_PLAYBACK,
       str_from("AGNOS HDA Output"), str_from("agnos-hda"),
-      str_from("pci:agnos:04:00.6:dev0:p"),
-      str_from("/dev/snd/pcmC0D0p"), str_from("/sys/class/sound/card0"));
+      str_from("agnos:hda0:dev0:p"), 0, 0);
     vec_push(results, info);
     return results;
     #else

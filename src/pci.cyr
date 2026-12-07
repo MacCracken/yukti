@@ -96,6 +96,17 @@ enum PciDisplaySubclass {
 }
 
 # ---------------------------------------------------------------------------
+# Multimedia subclasses (class 0x04)
+# ---------------------------------------------------------------------------
+
+enum PciMultimediaSubclass {
+    PCI_SUB_MM_VIDEO = 0;
+    PCI_SUB_MM_AUDIO = 1;
+    PCI_SUB_MM_TELEPHONY = 2;
+    PCI_SUB_MM_HDA = 3;   # High Definition Audio
+}
+
+# ---------------------------------------------------------------------------
 # Network subclasses (class 0x02)
 # ---------------------------------------------------------------------------
 
@@ -146,14 +157,17 @@ pub fn pci_class_to_device_type(class_code, subclass) {
     if (class_code == PCI_CLASS_DISPLAY) {
         return DC_GPU;
     }
-    if (class_code == PCI_CLASS_SERIAL_BUS) {
-        # USB host controllers — device_class will be refined downstream
-        # when actual USB devices attach. For the host-controller itself,
-        # surface it as unknown so the enumerator doesn't mistake it for
-        # a storage device.
-        if (subclass == PCI_SUB_SERIAL_USB) { return DC_UNKNOWN; }
+    # 2.5.0 (audit I143): audio controllers (04/01) and HDA (04/03) are
+    # DC_AUDIO, which has existed since 2.2.0. Video and telephony stay
+    # unknown.
+    if (class_code == PCI_CLASS_MULTIMEDIA) {
+        if (subclass == PCI_SUB_MM_AUDIO) { return DC_AUDIO; }
+        if (subclass == PCI_SUB_MM_HDA) { return DC_AUDIO; }
         return DC_UNKNOWN;
     }
+    # Serial-bus controllers (a USB host controller among them) are
+    # DC_UNKNOWN: the devices attached behind one get their own class, and
+    # the controller must not read as a storage device.
     return DC_UNKNOWN;
 }
 
@@ -184,6 +198,11 @@ enum PciVendor {
     PCI_VENDOR_MICRON = 0x1344;
     PCI_VENDOR_WESTERN_DIGITAL = 0x1B96;
     PCI_VENDOR_SEAGATE = 0x1BB1;
+    # 2.5.0 (audit I085): the server and VM display vendors.
+    PCI_VENDOR_ASPEED = 0x1A03;       # ast: server BMCs
+    PCI_VENDOR_MATROX = 0x102B;       # mgag200
+    PCI_VENDOR_REDHAT_QEMU = 0x1B36;  # QXL and QEMU's own devices
+    PCI_VENDOR_MICROSOFT = 0x1414;    # hyperv_drm
 }
 
 pub fn pci_vendor_name(vendor_id) {
@@ -207,6 +226,10 @@ pub fn pci_vendor_name(vendor_id) {
     if (vendor_id == PCI_VENDOR_MICRON) { return "Micron"; }
     if (vendor_id == PCI_VENDOR_WESTERN_DIGITAL) { return "Western Digital"; }
     if (vendor_id == PCI_VENDOR_SEAGATE) { return "Seagate"; }
+    if (vendor_id == PCI_VENDOR_ASPEED) { return "ASPEED"; }
+    if (vendor_id == PCI_VENDOR_MATROX) { return "Matrox"; }
+    if (vendor_id == PCI_VENDOR_REDHAT_QEMU) { return "Red Hat (QEMU)"; }
+    if (vendor_id == PCI_VENDOR_MICROSOFT) { return "Microsoft"; }
     return "unknown";
 }
 
@@ -228,26 +251,26 @@ pub fn pci_device_name(vendor_id, device_id) {
 # Convenience: is this a storage controller class worth probing?
 # ---------------------------------------------------------------------------
 
-pub fn pci_is_storage(class_code) {
+pub fn pci_is_storage(class_code): bool {
     return class_code == PCI_CLASS_STORAGE;
 }
 
-pub fn pci_is_nvme(class_code, subclass) {
-    if (class_code != PCI_CLASS_STORAGE) { return 0; }
-    if (subclass != PCI_SUB_STORAGE_NVM) { return 0; }
-    return 1;
+pub fn pci_is_nvme(class_code, subclass): bool {
+    if (class_code != PCI_CLASS_STORAGE) { return false; }
+    if (subclass != PCI_SUB_STORAGE_NVM) { return false; }
+    return true;
 }
 
-pub fn pci_is_sata(class_code, subclass) {
-    if (class_code != PCI_CLASS_STORAGE) { return 0; }
-    if (subclass != PCI_SUB_STORAGE_SATA) { return 0; }
-    return 1;
+pub fn pci_is_sata(class_code, subclass): bool {
+    if (class_code != PCI_CLASS_STORAGE) { return false; }
+    if (subclass != PCI_SUB_STORAGE_SATA) { return false; }
+    return true;
 }
 
-pub fn pci_is_gpu(class_code) {
+pub fn pci_is_gpu(class_code): bool {
     return class_code == PCI_CLASS_DISPLAY;
 }
 
-pub fn pci_is_network(class_code) {
+pub fn pci_is_network(class_code): bool {
     return class_code == PCI_CLASS_NETWORK;
 }

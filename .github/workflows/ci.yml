@@ -275,6 +275,31 @@ jobs:
             echo "FAIL: declare each fn above \`: Result\` (or \`: Option\` / \`: Tagged\`)"; exit 1; fi
           echo "header: $(grep -c 'cyr_val2 ' "$RUNNER_TEMP/yukti.h") pair-returning prototypes, 0 refusals"
 
+      - name: Every public predicate declares bool
+        # 2.5.0. The 26 predicate-shaped public fns (has_cap, pci_is_*,
+        # device_info_is_mounted, udev_event_is_add, ...) returned an untyped
+        # 0 / 1 and now declare `: bool`; cyrius then refuses a return that is
+        # not a boolean expression. The values read the same to every caller
+        # (compared with 1, added, passed on). A new public fn named like a
+        # predicate (is_*, has_*, *_is_*, *_has_*) has to declare it too.
+        run: |
+          python3 - <<'PYEOF'
+          import glob, re, sys
+          pat = re.compile(r'^pub fn ((?:is|has)_\w*|\w+_(?:is|has)_\w*)\(([^)]*)\)(.*)$')
+          bad = []; n = 0
+          for f in sorted(glob.glob('src/*.cyr')):
+              for i, line in enumerate(open(f), 1):
+                  m = pat.match(line)
+                  if not m: continue
+                  n += 1
+                  if not m.group(3).lstrip().startswith(': bool'):
+                      bad.append(f"{f}:{i}: {m.group(1)}")
+          for b in bad: print("FAIL: predicate without `: bool`:", b)
+          if n < 26: print(f"FAIL: only {n} predicates found; the scan is not reading src/"); sys.exit(1)
+          print(f"predicates: {n}, undeclared: {len(bad)}")
+          sys.exit(1 if bad else 0)
+          PYEOF
+
       - name: Build (DCE)
         run: |
           mkdir -p build
@@ -400,7 +425,7 @@ jobs:
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1199
+          floor=1444
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }

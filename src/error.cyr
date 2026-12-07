@@ -33,28 +33,35 @@ enum YuktiErrorKind {
 #  16: context (Str pointer — secondary context, e.g. path, device)
 # ---------------------------------------------------------------------------
 
+enum YuktiErrorField {
+    YE_KIND = 0;
+    YE_DETAIL = 8;
+    YE_CONTEXT = 16;
+    YE_SIZE = 24;
+}
+
 # Create a new error with kind and detail string.
-pub fn yukti_err_new(kind, detail) {
-    var e = alloc(24);
-    store64(e, kind);
-    store64(e + 8, detail);
-    store64(e + 16, 0);
+pub fn yukti_err_new(kind, detail: Str) {
+    var e = alloc(YE_SIZE);
+    store64(e + YE_KIND, kind);
+    store64(e + YE_DETAIL, detail);
+    store64(e + YE_CONTEXT, 0);
     return e;
 }
 
 # Create a new error with kind, detail, and context.
-pub fn yukti_err_new_ctx(kind, detail, context) {
-    var e = alloc(24);
-    store64(e, kind);
-    store64(e + 8, detail);
-    store64(e + 16, context);
+pub fn yukti_err_new_ctx(kind, detail: Str, context: Str) {
+    var e = alloc(YE_SIZE);
+    store64(e + YE_KIND, kind);
+    store64(e + YE_DETAIL, detail);
+    store64(e + YE_CONTEXT, context);
     return e;
 }
 
 # Accessors
-pub fn yukti_err_kind(e) { return load64(e); }
-pub fn yukti_err_detail(e) { return load64(e + 8); }
-pub fn yukti_err_context(e) { return load64(e + 16); }
+pub fn yukti_err_kind(e) { return load64(e + YE_KIND); }
+pub fn yukti_err_detail(e) { return load64(e + YE_DETAIL); }
+pub fn yukti_err_context(e) { return load64(e + YE_CONTEXT); }
 
 # ---------------------------------------------------------------------------
 # Error kind to string name
@@ -108,39 +115,39 @@ pub fn yukti_err_to_str(e, sb) {
 # Convenience constructors for common errors
 # ---------------------------------------------------------------------------
 
-pub fn err_device_not_found(id): Result {
+pub fn err_device_not_found(id: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_DEVICE_NOT_FOUND, id));
 }
 
-pub fn err_device_busy(path): Result {
+pub fn err_device_busy(path: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_DEVICE_BUSY, path));
 }
 
-pub fn err_mount_failed(device, reason): Result {
+pub fn err_mount_failed(device: Str, reason: Str): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_MOUNT_FAILED, reason, device));
 }
 
-pub fn err_unmount_failed(mount_point, reason): Result {
+pub fn err_unmount_failed(mount_point: Str, reason: Str): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_UNMOUNT_FAILED, reason, mount_point));
 }
 
-pub fn err_eject_failed(device, reason): Result {
+pub fn err_eject_failed(device: Str, reason: Str): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_EJECT_FAILED, reason, device));
 }
 
-pub fn err_tray_failed(reason): Result {
+pub fn err_tray_failed(reason: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_TRAY_FAILED, reason));
 }
 
-pub fn err_permission_denied(operation, path): Result {
+pub fn err_permission_denied(operation: Str, path: Str): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_PERMISSION_DENIED, operation, path));
 }
 
-pub fn err_udev(msg): Result {
+pub fn err_udev(msg: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV, msg));
 }
 
-pub fn err_already_mounted(device, mount_point): Result {
+pub fn err_already_mounted(device: Str, mount_point: Str): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_ALREADY_MOUNTED, device, mount_point));
 }
 
@@ -148,31 +155,31 @@ pub fn err_already_mounted(device, mount_point): Result {
 # UDEV_PARSE. A malformed uevent is dropped with a sakshi warning rather than
 # reported, and no call has a timeout to expire. The kinds stay in the
 # public enum for consumers that match on them.
-pub fn err_timeout(operation): Result {
+pub fn err_timeout(operation: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_TIMEOUT, operation));
 }
 
-pub fn err_udev_socket(msg): Result {
+pub fn err_udev_socket(msg: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV_SOCKET, msg));
 }
 
-pub fn err_udev_parse(msg): Result {
+pub fn err_udev_parse(msg: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV_PARSE, msg));
 }
 
-pub fn err_no_media(device): Result {
+pub fn err_no_media(device: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_NO_MEDIA, device));
 }
 
-pub fn err_unsupported_fs(fs_type): Result {
+pub fn err_unsupported_fs(fs_type: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_UNSUPPORTED_FS, fs_type));
 }
 
-pub fn err_io(msg): Result {
+pub fn err_io(msg: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_IO, msg));
 }
 
-pub fn err_parse(msg): Result {
+pub fn err_parse(msg: Str): Result {
     return Err(yukti_err_new(YUKTI_ERR_PARSE, msg));
 }
 
@@ -184,20 +191,34 @@ pub fn err_parse(msg): Result {
 # permission branch stored the cstr itself as the error's detail, which every
 # reader takes for a Str — yukti_err_to_str read its first 8 bytes as a data
 # pointer and crashed on a non-root mount's EPERM. It wraps it now (2.3.16).
-pub fn map_errno_to_err(errno, operation, path): Result {
-    # EPERM=1, EACCES=13
-    if (errno == 1) { return err_permission_denied(str_from(operation), path); }
-    if (errno == 13) { return err_permission_denied(str_from(operation), path); }
-    # EBUSY=16
-    if (errno == 16) { return err_device_busy(path); }
-    # ENOMEDIUM=123
-    if (errno == 123) { return err_no_media(path); }
+# The errno cases every operation maps the same way (2.5.0, audit I111):
+# EPERM / EACCES -> PERMISSION_DENIED, EBUSY -> DEVICE_BUSY, ENOMEDIUM ->
+# NO_MEDIA. Ok(0) for any other errno: the caller then applies its own
+# default kind, with _yk_errno_detail's "op: errno N". Through 2.4.1 each
+# site mapped by hand, so one EACCES gave four different kinds and an eject
+# or statfs failure dropped the errno.
+fn _yk_errno_common(errno, op: cstring, subject: Str): Result {
+    if (errno == 1) { return err_permission_denied(str_from(op), subject); }    # EPERM
+    if (errno == 13) { return err_permission_denied(str_from(op), subject); }   # EACCES
+    if (errno == 16) { return err_device_busy(subject); }                       # EBUSY
+    if (errno == 123) { return err_no_media(subject); }                         # ENOMEDIUM
+    return Ok(0);
+}
+
+# "op: errno N"
+fn _yk_errno_detail(op: cstring, errno): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, op);
+    str_builder_add_cstr(sb, ": errno ");
+    str_builder_add_int(sb, errno);
+    return str_builder_build(sb);
+}
+
+pub fn map_errno_to_err(errno, operation: cstring, path: Str): Result {
+    var c_tag, c = _yk_errno_common(errno, operation, path);
+    if (is_ok(c_tag) == 0) { return Err(c); }
     # Default (2.4.1, audit I083): every caller is a mount(2) failure, and the
     # contract (the Rust original's) is MOUNT_FAILED with the device. IO
     # dropped the path, so a consumer could not tell which mount failed.
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, operation);
-    str_builder_add_cstr(sb, ": errno ");
-    str_builder_add_int(sb, errno);
-    return err_mount_failed(path, str_builder_build(sb));
+    return err_mount_failed(path, _yk_errno_detail(operation, errno));
 }

@@ -65,7 +65,7 @@ fn _str_eq_ci(a, b): i64 {
 }
 
 # Parse filesystem type from string (case-insensitive, zero-alloc for known types)
-pub fn filesystem_from_str(s) {
+pub fn filesystem_from_str(s: cstring) {
     if (_str_eq_ci(s, "ext4")) { return FS_EXT4; }
     if (_str_eq_ci(s, "btrfs")) { return FS_BTRFS; }
     if (_str_eq_ci(s, "xfs")) { return FS_XFS; }
@@ -93,25 +93,25 @@ pub fn filesystem_from_str(s) {
     return FS_UNKNOWN;
 }
 
-pub fn filesystem_is_writable(fs) {
-    if (fs == FS_EXT4) { return 1; }
-    if (fs == FS_BTRFS) { return 1; }
-    if (fs == FS_XFS) { return 1; }
-    if (fs == FS_VFAT) { return 1; }
-    if (fs == FS_NTFS) { return 1; }
-    if (fs == FS_EXFAT) { return 1; }
-    if (fs == FS_HFSPLUS) { return 1; }
-    if (fs == FS_F2FS) { return 1; }
-    if (fs == FS_TMPFS) { return 1; }
-    if (fs == FS_CIFS) { return 1; }
-    if (fs == FS_NFS) { return 1; }
-    return 0;
+pub fn filesystem_is_writable(fs): bool {
+    if (fs == FS_EXT4) { return true; }
+    if (fs == FS_BTRFS) { return true; }
+    if (fs == FS_XFS) { return true; }
+    if (fs == FS_VFAT) { return true; }
+    if (fs == FS_NTFS) { return true; }
+    if (fs == FS_EXFAT) { return true; }
+    if (fs == FS_HFSPLUS) { return true; }
+    if (fs == FS_F2FS) { return true; }
+    if (fs == FS_TMPFS) { return true; }
+    if (fs == FS_CIFS) { return true; }
+    if (fs == FS_NFS) { return true; }
+    return false;
 }
 
-pub fn filesystem_is_optical(fs) {
-    if (fs == FS_ISO9660) { return 1; }
-    if (fs == FS_UDF) { return 1; }
-    return 0;
+pub fn filesystem_is_optical(fs): bool {
+    if (fs == FS_ISO9660) { return true; }
+    if (fs == FS_UDF) { return true; }
+    return false;
 }
 
 # ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ pub fn filesystem_is_optical(fs) {
 #  24: usage_percent_x100 (integer, e.g. 4523 = 45.23%)
 # ---------------------------------------------------------------------------
 
-pub fn filesystem_usage(mount_point_cstr): Result {
+pub fn filesystem_usage(mount_point_cstr: cstring): Result {
     # 2.3.12: buffer size and field offsets come from the stdlib (cyrius 6.6.6),
     # not literals. The old `var buf[120]` + `load64(&buf + 8/16/24/32)` was the
     # x86_64-Linux layout only. Linux puts an 8-byte f_type first; Darwin's
@@ -134,10 +134,10 @@ pub fn filesystem_usage(mount_point_cstr): Result {
     var buf[STATFS_BUFSZ];
     var r = _yk_statfs(mount_point_cstr, &buf);
     if (r < 0) {
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "statfs failed: errno ");
-        str_builder_add_int(sb, 0 - r);
-        return err_io(str_builder_build(sb));
+        # 2.5.0 (audit I111): EACCES / EPERM is PERMISSION_DENIED, not IO.
+        var c_tag, c = _yk_errno_common(0 - r, "statfs", str_from(mount_point_cstr));
+        if (is_ok(c_tag) == 0) { return Err(c); }
+        return err_io(_yk_errno_detail("statfs failed", 0 - r));
     }
 
     return _statfs_usage_from(&buf);
@@ -217,13 +217,28 @@ fn _statfs_usage_from(buf): Result {
         if (t > 0) { usage_pct_x100 = (u * 10000) / t; }
     }
 
-    var usage = alloc(32);
-    store64(usage, total_bytes);
-    store64(usage + 8, used_bytes);
-    store64(usage + 16, available_bytes);
-    store64(usage + 24, usage_pct_x100);
+    var usage = alloc(FSU_SIZE);
+    store64(usage + FSU_TOTAL_BYTES, total_bytes);
+    store64(usage + FSU_USED_BYTES, used_bytes);
+    store64(usage + FSU_AVAILABLE_BYTES, available_bytes);
+    store64(usage + FSU_USAGE_PCT_X100, usage_pct_x100);
     return Ok(usage);
 }
+
+# FilesystemUsage (filesystem_usage's result): 32 bytes. 2.5.0 (audit I150):
+# it had no accessors, so callers read raw offsets.
+enum FsUsageField {
+    FSU_TOTAL_BYTES = 0;
+    FSU_USED_BYTES = 8;
+    FSU_AVAILABLE_BYTES = 16;
+    FSU_USAGE_PCT_X100 = 24;   # used / total x 10000 (5025 = 50.25%)
+    FSU_SIZE = 32;
+}
+
+pub fn fsu_total_bytes(u) { return load64(u + FSU_TOTAL_BYTES); }
+pub fn fsu_used_bytes(u) { return load64(u + FSU_USED_BYTES); }
+pub fn fsu_available_bytes(u) { return load64(u + FSU_AVAILABLE_BYTES); }
+pub fn fsu_usage_pct_x100(u) { return load64(u + FSU_USAGE_PCT_X100); }
 
 # ---------------------------------------------------------------------------
 # MountOptions struct
@@ -231,21 +246,72 @@ fn _statfs_usage_from(buf): Result {
 #   0: mount_point (Str, 0 = auto)
 #   8: read_only (0/1)
 #  16: options (Str — comma-separated, e.g. "nosuid,nodev")
-#  24: fs_type (Str, 0 = auto-detect)
+#  24: fs_type (Str — a filesystem type NAME such as "vfat"; 0 = auto-detect)
 # ---------------------------------------------------------------------------
 
+enum MountOptionsField {
+    MO_MOUNT_POINT = 0;
+    MO_READ_ONLY = 8;
+    MO_OPTIONS = 16;
+    MO_FS_TYPE = 24;
+    MO_SIZE = 32;
+}
+
 pub fn mount_options_new() {
-    var opts = alloc(32);
-    store64(opts, 0);
-    store64(opts + 8, 0);
-    store64(opts + 16, str_from("nosuid,nodev"));
-    store64(opts + 24, 0);
+    var opts = alloc(MO_SIZE);
+    store64(opts + MO_MOUNT_POINT, 0);
+    store64(opts + MO_READ_ONLY, 0);
+    store64(opts + MO_OPTIONS, str_from("nosuid,nodev"));
+    store64(opts + MO_FS_TYPE, 0);
     return opts;
 }
 
-pub fn mount_options_set_point(opts, mp) { store64(opts, mp); return opts; }
-pub fn mount_options_set_ro(opts, ro) { store64(opts + 8, ro); return opts; }
-pub fn mount_options_set_fs(opts, fs) { store64(opts + 24, fs); return opts; }
+# 2.5.0 (audit I151): the Str setters declare `: Str`, so a string literal
+# converts at the call. Before, set_fs(opts, "vfat") stored the cstr and
+# storage_mount read its bytes as a Str header. set_fs takes a type NAME;
+# for the Filesystem enum (what MountResult and filesystem_from_str give)
+# use mount_options_set_fs_type.
+pub fn mount_options_set_point(opts, mp: Str) { store64(opts + MO_MOUNT_POINT, mp); return opts; }
+pub fn mount_options_set_ro(opts, ro) { store64(opts + MO_READ_ONLY, ro); return opts; }
+pub fn mount_options_set_fs(opts, fs: Str) { store64(opts + MO_FS_TYPE, fs); return opts; }
+
+# 2.5.0 (audit I160): the options string had no setter. storage_mount
+# honours it since 2.4.1: the VFS words (ro, noexec, sync, noatime, ...)
+# become MS_* flags and the rest (uid=, umask=, ...) is the filesystem's
+# mount data. It replaces the default "nosuid,nodev": keep those in the
+# string to keep them.
+pub fn mount_options_set_options(opts, o: Str) { store64(opts + MO_OPTIONS, o); return opts; }
+
+# The Filesystem enum as the type mount(2) is asked for. FS_UNKNOWN, or a
+# value the enum does not have, is auto-detect (0): storing the enum itself
+# made FS_EXT4 (0) auto-detect and any other value a bad pointer.
+pub fn mount_options_set_fs_type(opts, fs) {
+    var name = 0;
+    if (fs >= 0) {
+        if (fs < FS_UNKNOWN) {
+            if (fs == FS_HFSPLUS) {
+                name = str_from("hfsplus");   # filesystem_to_str says "hfs+"
+            } else {
+                name = str_from(filesystem_to_str(fs));
+            }
+        }
+    }
+    store64(opts + MO_FS_TYPE, name);
+    return opts;
+}
+
+pub fn mount_options_point(opts) { return load64(opts + MO_MOUNT_POINT); }
+pub fn mount_options_read_only(opts) { return load64(opts + MO_READ_ONLY); }
+pub fn mount_options_options(opts) { return load64(opts + MO_OPTIONS); }
+pub fn mount_options_fs(opts) { return load64(opts + MO_FS_TYPE); }
+
+# True for a stored field that cannot be a Str pointer: 1 .. 4095 (and
+# negatives) are never mapped. A Filesystem value stored raw lands here.
+fn _mo_not_a_str(v): bool {
+    if (v == 0) { return false; }
+    if (v < 4096) { return true; }
+    return false;
+}
 
 # ---------------------------------------------------------------------------
 # MountResult struct
@@ -257,21 +323,30 @@ pub fn mount_options_set_fs(opts, fs) { store64(opts + 24, fs); return opts; }
 #  32: read_only (0/1)
 # ---------------------------------------------------------------------------
 
-pub fn mount_result_new(device_id, dev_path, mount_point, fs_type, read_only) {
-    var r = alloc(40);
-    store64(r, device_id);
-    store64(r + 8, dev_path);
-    store64(r + 16, mount_point);
-    store64(r + 24, fs_type);
-    store64(r + 32, read_only);
+enum MountResultField {
+    MR_DEVICE_ID = 0;
+    MR_DEV_PATH = 8;
+    MR_MOUNT_POINT = 16;
+    MR_FS_TYPE = 24;
+    MR_READ_ONLY = 32;
+    MR_SIZE = 40;
+}
+
+pub fn mount_result_new(device_id, dev_path: Str, mount_point: Str, fs_type, read_only) {
+    var r = alloc(MR_SIZE);
+    store64(r + MR_DEVICE_ID, device_id);
+    store64(r + MR_DEV_PATH, dev_path);
+    store64(r + MR_MOUNT_POINT, mount_point);
+    store64(r + MR_FS_TYPE, fs_type);
+    store64(r + MR_READ_ONLY, read_only);
     return r;
 }
 
-pub fn mr_device_id(r) { return load64(r); }
-pub fn mr_dev_path(r) { return load64(r + 8); }
-pub fn mr_mount_point(r) { return load64(r + 16); }
-pub fn mr_fs_type(r) { return load64(r + 24); }
-pub fn mr_read_only(r) { return load64(r + 32); }
+pub fn mr_device_id(r) { return load64(r + MR_DEVICE_ID); }
+pub fn mr_dev_path(r) { return load64(r + MR_DEV_PATH); }
+pub fn mr_mount_point(r) { return load64(r + MR_MOUNT_POINT); }
+pub fn mr_fs_type(r) { return load64(r + MR_FS_TYPE); }
+pub fn mr_read_only(r) { return load64(r + MR_READ_ONLY); }
 
 # ---------------------------------------------------------------------------
 # Forbidden system mount points
@@ -416,7 +491,7 @@ pub fn unescape_mount_path(s, s_len) {
 # find_mount_in — parse mount table to find device mount point
 # ---------------------------------------------------------------------------
 
-pub fn find_mount_in(dev_path_cstr, mount_table) {
+pub fn find_mount_in(dev_path_cstr: cstring, mount_table: Str) {
     # 2.4.1 (audit I153): the table was str_split into lines, each line
     # trimmed and split into fields, and both fields unescaped, all on the
     # bump heap: ~550 B retained per line per lookup, hit or miss. Lines are
@@ -849,7 +924,7 @@ enum ProcReadConst {
     PROC_READ_CAP = 1048576;   # 1 MB
 }
 
-pub fn read_procfs_text(path_cstr, cap) {
+pub fn read_procfs_text(path_cstr: cstring, cap) {
     var fd = xopen(path_cstr, _YK_O_RDONLY);
     if (fd < 0) { return 0; }
     var sb = str_builder_new();
@@ -883,7 +958,7 @@ pub fn read_procfs_text(path_cstr, cap) {
     return str_builder_build(sb);
 }
 
-pub fn find_mount_point(dev_path_cstr) {
+pub fn find_mount_point(dev_path_cstr: cstring) {
     # 2.4.1: a block device is matched by device number in
     # /proc/self/mountinfo (see _mountinfo_line). Anything else, and any
     # host without /sys/class/block (agnos, macOS), keeps the /proc/mounts
@@ -906,6 +981,9 @@ pub fn default_mount_point(info) {
     var label = di_label(info);
     var name = label;
     if (name == 0) {
+        name = device_id_str(di_id(info));
+    } elif (str_len(name) == 0) {
+        # 2.5.0 (audit I158): an empty label gave "/run/media/" itself.
         name = device_id_str(di_id(info));
     }
 
@@ -935,7 +1013,7 @@ pub fn default_mount_point(info) {
 # is_mounted — check if device is mounted via /proc/mounts
 # ---------------------------------------------------------------------------
 
-pub fn is_mounted(dev_path_cstr) {
+pub fn is_mounted(dev_path_cstr: cstring): bool {
     var mp = find_mount_point(dev_path_cstr);
     return mp != 0;
 }
@@ -944,7 +1022,11 @@ pub fn is_mounted(dev_path_cstr) {
 # validate_mount_point — check safety
 # ---------------------------------------------------------------------------
 
-pub fn validate_mount_point(path_cstr): Result {
+pub fn validate_mount_point(path_cstr: cstring): Result {
+    # 2.5.0 (audit I227): a validator returns Err for 0, never crashes.
+    if (path_cstr == 0) {
+        return err_mount_failed(str_from(""), str_from("no mount point"));
+    }
     # Must be absolute
     if (load8(path_cstr) != 47) {
         var sb = str_builder_new();
@@ -962,6 +1044,12 @@ pub fn validate_mount_point(path_cstr): Result {
         str_builder_add_cstr(sb, "mount point contains traversal ('..' or '//'): ");
         str_builder_add_cstr(sb, path_cstr);
         return err_mount_failed(str_from(""), str_builder_build(sb));
+    }
+
+    # 2.5.0 (audit I158): the base itself would cover every mount under it
+    # (default_mount_point's directories, and the desktop's).
+    if (streq(path_cstr, "/run/media")) {
+        return err_mount_failed(str_from(""), str_from("cannot mount on /run/media itself"));
     }
 
     # Must not be forbidden
@@ -1242,6 +1330,18 @@ fn _mount_pin_parent(mount_cstr): Result {
 
 # Step 2: create the leaf through the parent fd and pin it. Ok(pin) with
 # _YK_PIN_TARGET set, or Err(reason Str); the pin stays the caller's to release.
+# Is the directory open at fd the root of a mount? statx's
+# STATX_ATTR_MOUNT_ROOT (Linux 5.8+), which a same-filesystem bind mount
+# sets too. false when statx or the attribute is unavailable.
+#   struct statx: u64 stx_attributes @8, u64 stx_attributes_mask @56
+fn _yk_fd_is_mount_root(fd): bool {
+    var sx[256];
+    memset(&sx, 0, 256);
+    if (sys_statx(fd, "", 4096, 0, &sx) < 0) { return false; }   # AT_EMPTY_PATH
+    if ((load64(&sx + 56) & 8192) == 0) { return false; }       # STATX_ATTR_MOUNT_ROOT
+    return (load64(&sx + 8) & 8192) != 0;
+}
+
 fn _mount_pin_leaf(pin): Result {
     var pfd = load64(pin + _YK_PIN_PFD);
     var leaf = load64(pin + _YK_PIN_LEAF);
@@ -1249,6 +1349,14 @@ fn _mount_pin_leaf(pin): Result {
     var lfd = _yk_openat_dir_nofollow(pfd, leaf);
     if (lfd < 0) {
         return Err(str_from("mount target is a symlink or not a directory (TOCTOU guard)"));
+    }
+    # 2.5.0 (audit I158): a target that is already a mount point is refused.
+    # Two devices whose labels sanitise to one name (NO NAME, NO_NAME) got
+    # one default_mount_point, and the second mount silently covered the
+    # first. Read from the pinned fd, so it is the directory mount(2) gets.
+    if (_yk_fd_is_mount_root(lfd)) {
+        sys_close(lfd);
+        return Err(str_from("mount target is already a mount point"));
     }
     store64(pin + _YK_PIN_LFD, lfd);
     var sb = str_builder_new();
@@ -1276,7 +1384,21 @@ fn _mount_pin_release(pin, remove) {
 # mount — mount a device via mount(2) (_yk_mount)
 # ---------------------------------------------------------------------------
 
-pub fn storage_mount(dev_path_cstr, options): Result {
+pub fn storage_mount(dev_path_cstr: cstring, options): Result {
+    # 2.5.0: 0 options is the defaults (it was a SIGSEGV), and a field that
+    # cannot be a Str is refused before anything reads it (audit I151).
+    if (options == 0) { options = mount_options_new(); }
+    if (_mo_not_a_str(load64(options + MO_FS_TYPE))) {
+        return err_mount_failed(str_from(dev_path_cstr),
+          str_from("fs_type is not a Str: use mount_options_set_fs_type for a Filesystem value"));
+    }
+    if (_mo_not_a_str(load64(options + MO_MOUNT_POINT))) {
+        return err_mount_failed(str_from(dev_path_cstr), str_from("mount_point is not a Str"));
+    }
+    if (_mo_not_a_str(load64(options + MO_OPTIONS))) {
+        return err_mount_failed(str_from(dev_path_cstr), str_from("options is not a Str"));
+    }
+
     # Check if already mounted
     var existing = find_mount_point(dev_path_cstr);
     if (existing != 0) {
@@ -1284,7 +1406,7 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     }
 
     # Determine mount point
-    var mp_str = load64(options);
+    var mp_str = load64(options + MO_MOUNT_POINT);
     var mount_cstr = 0;
     if (mp_str != 0) {
         mount_cstr = str_cstr(mp_str);
@@ -1336,12 +1458,12 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     }
     var target = load64(pin + _YK_PIN_TARGET);
 
-    var read_only = load64(options + 8);
-    var opts_str = load64(options + 16);
+    var read_only = load64(options + MO_READ_ONLY);
+    var opts_str = load64(options + MO_OPTIONS);
     var flags = _parse_mount_flags(opts_str, read_only);
     var user_data = _mount_user_data(opts_str);
 
-    var fs_type_str = load64(options + 24);
+    var fs_type_str = load64(options + MO_FS_TYPE);
 
     # 2.4.1 (audit I168): a medium that refuses a read-write open (every
     # pressed CD / DVD, an ISO-hybrid stick, a write-protected card) failed
@@ -1423,7 +1545,7 @@ fn _unmount_rmdir_allowed(mount_point_cstr): bool {
     return _path_has_traversal(mount_point_cstr) == 0;
 }
 
-pub fn storage_unmount(mount_point_cstr): Result {
+pub fn storage_unmount(mount_point_cstr: cstring): Result {
     sakshi_span_enter("unmount", 7);
 
     # flags = 0. Routed through _yk_umount2: sys_umount2 does not exist on
@@ -1447,17 +1569,9 @@ pub fn storage_unmount(mount_point_cstr): Result {
         var errno = 0 - r;
         _mount_pin_release(up, 0);
         sakshi_span_exit();
-        if (errno == 1) {
-            return err_permission_denied(str_from("unmount"), str_from(mount_point_cstr));
-        }
-        if (errno == 13) {
-            return err_permission_denied(str_from("unmount"), str_from(mount_point_cstr));
-        }
-        if (errno == 16) { return err_device_busy(str_from(mount_point_cstr)); }
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "umount failed: errno ");
-        str_builder_add_int(sb, errno);
-        return err_unmount_failed(str_from(mount_point_cstr), str_builder_build(sb));
+        var c_tag, c = _yk_errno_common(errno, "unmount", str_from(mount_point_cstr));
+        if (is_ok(c_tag) == 0) { return Err(c); }
+        return err_unmount_failed(str_from(mount_point_cstr), _yk_errno_detail("umount failed", errno));
     }
 
     sakshi_span_exit();
@@ -1635,7 +1749,16 @@ fn _eject_unmount_all(mounts): Result {
     return Ok(0);
 }
 
-pub fn storage_eject(dev_path_cstr): Result {
+# An eject step's errno (2.5.0, audit I111): the common kinds, else
+# EJECT_FAILED with "step: errno N". 2.4.1 dropped the errno, so a caller
+# without permission or with the tray locked saw only "failed".
+fn _eject_errno_err(errno, step: cstring, dev_s: Str): Result {
+    var c_tag, c = _yk_errno_common(errno, "eject", dev_s);
+    if (is_ok(c_tag) == 0) { return Err(c); }
+    return err_eject_failed(dev_s, _yk_errno_detail(step, errno));
+}
+
+pub fn storage_eject(dev_path_cstr: cstring): Result {
     sakshi_span_enter("eject", 5);
     var dev_s = str_from(dev_path_cstr);
 
@@ -1668,13 +1791,13 @@ pub fn storage_eject(dev_path_cstr): Result {
         var fd = xopen(_yk_dev_cstr(name), _YK_O_RDONLY | _YK_O_NONBLOCK);
         if (fd < 0) {
             sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("failed to open device"));
+            return _eject_errno_err(0 - fd, "open device", dev_s);
         }
         var r = sys_ioctl(fd, CDROMEJECT_IOCTL, 0);
         sys_close(fd);
         if (r < 0) {
             sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("CDROMEJECT ioctl failed"));
+            return _eject_errno_err(0 - r, "CDROMEJECT", dev_s);
         }
         sakshi_span_exit();
         return Ok(0);
@@ -1713,13 +1836,17 @@ pub fn storage_eject(dev_path_cstr): Result {
     var fd = xopen(delete_cstr, O_WRONLY);
     if (fd < 0) {
         sakshi_span_exit();
-        return err_eject_failed(dev_s, str_from("failed to open sysfs delete"));
+        return _eject_errno_err(0 - fd, "open sysfs delete", dev_s);
     }
     # 2.3.2: this write previously discarded its return, so a rejected
     # sysfs delete still returned Ok(0) — the same fabricated-success shape
     # `_yk_mount` exists to prevent. The caller believed the device was gone.
     var w = sys_write(fd, "1", 1);
     sys_close(fd);
+    if (w < 0) {
+        sakshi_span_exit();
+        return _eject_errno_err(0 - w, "write sysfs delete", dev_s);
+    }
     if (w != 1) {
         sakshi_span_exit();
         return err_eject_failed(dev_s, str_from("sysfs delete write rejected"));

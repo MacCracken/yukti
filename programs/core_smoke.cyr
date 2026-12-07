@@ -108,6 +108,8 @@ fn main() {
       "ethernet -> network", 19);
     _assert(pci_class_to_device_type(PCI_CLASS_DISPLAY, PCI_SUB_DISPLAY_VGA) == DC_GPU,
       "VGA -> gpu", 10);
+    _assert(pci_class_to_device_type(PCI_CLASS_MULTIMEDIA, PCI_SUB_MM_HDA) == DC_AUDIO,
+      "HDA -> audio", 12);
 
     # --- Vendor IDs ---
     _assert(PCI_VENDOR_INTEL == 0x8086,  "Intel VID", 9);

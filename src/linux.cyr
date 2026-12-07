@@ -1,17 +1,36 @@
 # yukti/linux.cyr — Linux device manager
 #
-# Ties together udev, storage, and optical modules.
-# Concrete implementation providing device enumeration, lookup,
-# mount/eject operations, and hotplug monitoring.
+# Ties together udev, storage, and optical modules: device enumeration,
+# lookup, mount / unmount / eject, and hotplug monitoring.
+#
+# Ownership (2.5.0, audit I092). The manager keeps its OWN copy of every
+# DeviceInfo it caches, as the Rust original's Arc<DeviceInfo> cache did:
+#   - linux_dm_enumerate's vec and its DeviceInfos are the caller's: keep
+#     them or device_info_free them.
+#   - what linux_dm_get and linux_dm_refresh return is the manager's. It
+#     stays valid until the next linux_dm_enumerate / linux_dm_refresh, or
+#     until a hotplug event for that device reaches linux_dm_handle_event.
+#     Never free it.
+#   - linux_dm_mount / unmount / eject update the manager's copy, not a
+#     DeviceInfo from an enumerate result.
+# Through 2.4.1 the cache held the very pointers enumerate returned, so a
+# caller that freed them (the 2.3.7 contract) left linux_dm_get returning a
+# block the next device_info_new handed to another device.
+#
+# Hotplug (2.5.0, audit I096): linux_dm_start_monitor opens the monitor and
+# linux_dm_run_monitor runs it, feeding each event to linux_dm_handle_event:
+# it updates the cache, then calls the listeners. Run it on the thread that
+# owns the manager; the cache has no lock. linux_dm_mount / unmount tell the
+# listeners too (EK_MOUNTED with the mount point, EK_UNMOUNTED).
 
 # ---------------------------------------------------------------------------
 # LinuxDeviceManager struct
-# Layout: 40 bytes
+# Layout: 32 bytes
 #   0: sysfs_root (Str)
-#   8: devices (hashmap — DeviceId string → DeviceInfo ptr)
+#   8: devices (hashmap — DeviceId string → the manager's DeviceInfo copy)
 #  16: listeners (vec of listener entries)
 #  24: monitor (UdevMonitor ptr, 0 if not running)
-#  32: monitor_thread (thread id, 0 if not running)
+# 2.5.0: the monitor_thread field (32) is gone; nothing ever set or read it.
 # ---------------------------------------------------------------------------
 
 enum LinuxDMField {
@@ -19,22 +38,45 @@ enum LinuxDMField {
     LDM_DEVICES = 8;
     LDM_LISTENERS = 16;
     LDM_MONITOR = 24;
-    LDM_MONITOR_THREAD = 32;
-    LDM_SIZE = 40;
+    LDM_SIZE = 32;
 }
 
 pub fn linux_dm_new() {
     return linux_dm_with_root(str_from("/sys"));
 }
 
-pub fn linux_dm_with_root(root) {
+pub fn linux_dm_with_root(root: Str) {
     var mgr = alloc(LDM_SIZE);
     store64(mgr + LDM_SYSFS_ROOT, root);
     store64(mgr + LDM_DEVICES, map_new());
     store64(mgr + LDM_LISTENERS, vec_new());
     store64(mgr + LDM_MONITOR, 0);
-    store64(mgr + LDM_MONITOR_THREAD, 0);
     return mgr;
+}
+
+# The manager's copy of info: a fresh struct with the same field values. The
+# Strs, the DeviceId and the property map are shared, which is safe because
+# device_info_free releases the struct alone.
+fn _ldm_copy(info): i64 {
+    var copy = device_info_new(di_id(info), di_dev_path(info), di_class(info));
+    memcpy(copy, info, DI_SIZE);
+    return copy;
+}
+
+# Release every cached copy and empty the cache.
+fn _ldm_release_cache(cache): i64 {
+    var vals = map_values(cache);
+    var n = vec_len(vals);
+    for (var i = 0; i < n; i = i + 1) {
+        device_info_free(vec_get(vals, i));
+    }
+    map_clear(cache);
+    return n;
+}
+
+# The cache key of a DeviceId: its string's bytes, stable while the id lives.
+fn _ldm_key(id): i64 {
+    return str_cstr(device_id_str(id));
 }
 
 pub fn ldm_sysfs_root(mgr) { return load64(mgr + LDM_SYSFS_ROOT); }
@@ -73,20 +115,19 @@ pub fn linux_dm_enumerate(mgr): Result {
     var devices = r;
     var cache = load64(mgr + LDM_DEVICES);
 
-    # Clear and repopulate the cache. 2.4.1 (audit I093): the stdlib has
-    # map_clear (the old comment said otherwise), so the map is reused instead
-    # of a new one being left on the heap per enumeration.
+    # Release the previous generation and repopulate with copies (2.5.0,
+    # audit I092). 2.4.1 (audit I093): the map is reused (map_clear). The old
+    # cache stays intact when enumerate_devices fails (the return above).
     if (cache == 0) {
         cache = map_new();
         store64(mgr + LDM_DEVICES, cache);
     } else {
-        map_clear(cache);
+        _ldm_release_cache(cache);
     }
     var n = vec_len(devices);
     for (var i = 0; i < n; i = i + 1) {
-        var info = vec_get(devices, i);
-        var id_str = device_id_str(di_id(info));
-        map_set(cache, str_cstr(id_str), info);
+        var copy = _ldm_copy(vec_get(devices, i));
+        map_set(cache, _ldm_key(di_id(copy)), copy);
     }
 
     sakshi_span_exit();
@@ -97,10 +138,11 @@ pub fn linux_dm_enumerate(mgr): Result {
 # Device lookup (Device trait: get)
 # ---------------------------------------------------------------------------
 
+# The manager's DeviceInfo for device_id, or Ok(0). Manager-owned: see the
+# ownership note at the top of this file.
 pub fn linux_dm_get(mgr, device_id): Result {
     var cache = load64(mgr + LDM_DEVICES);
-    var id_str = device_id_str(device_id);
-    var info = map_get(cache, str_cstr(id_str));
+    var info = map_get(cache, _ldm_key(device_id));
     return Ok(info);
 }
 
@@ -108,20 +150,73 @@ pub fn linux_dm_get(mgr, device_id): Result {
 # Device refresh (Device trait: refresh)
 # ---------------------------------------------------------------------------
 
+# Re-enumerate and return the manager's DeviceInfo for device_id (2.5.0,
+# audit I092: it returned an element of a vec it then dropped, and that vec's
+# other DeviceInfos were never released). This call's own enumerate result
+# goes back to the recycle list; the returned DeviceInfo is manager-owned.
 pub fn linux_dm_refresh(mgr, device_id): Result {
     var r_tag, r = linux_dm_enumerate(mgr);
     if (is_ok(r_tag) == 0) { return Err(r); }
 
-    var devices = r;
-    var n = vec_len(devices);
+    var n = vec_len(r);
     for (var i = 0; i < n; i = i + 1) {
-        var info = vec_get(devices, i);
-        if (device_id_eq(di_id(info), device_id)) {
-            return Ok(info);
-        }
+        device_info_free(vec_get(r, i));
     }
 
-    return err_device_not_found(device_id_str(device_id));
+    var info = map_get(load64(mgr + LDM_DEVICES), _ldm_key(device_id));
+    if (info == 0) {
+        return err_device_not_found(device_id_str(device_id));
+    }
+    return Ok(info);
+}
+
+# ---------------------------------------------------------------------------
+# Hotplug events into the manager (2.5.0, audit I096)
+# ---------------------------------------------------------------------------
+
+# Bring the cache up to date with a DeviceEvent, then dispatch it to the
+# listeners. An attach or media change caches a copy of the event's
+# DeviceInfo (replacing the old one); a detach drops the device. The event
+# and its DeviceInfo stay the caller's (the monitor's 2.3.7 contract: a
+# listener may keep them).
+pub fn linux_dm_handle_event(mgr, event) {
+    if (event == 0) { return 0; }
+    var cache = load64(mgr + LDM_DEVICES);
+    var kind = de_kind(event);
+    var id = de_device_id(event);
+    if (cache != 0) {
+        if (id != 0) {
+            var key = _ldm_key(id);
+            if (kind == EK_DETACHED) {
+                var gone = map_get(cache, key);
+                if (gone != 0) {
+                    map_delete(cache, key);
+                    device_info_free(gone);
+                }
+            } else {
+                var info = de_device_info(event);
+                if (info != 0) {
+                    var old = map_get(cache, key);
+                    var copy = _ldm_copy(info);
+                    map_set(cache, _ldm_key(di_id(copy)), copy);
+                    if (old != 0) { device_info_free(old); }
+                }
+            }
+        }
+    }
+    linux_dm_dispatch_event(mgr, event);
+    return 0;
+}
+
+# Run the monitor linux_dm_start_monitor opened, feeding every event to
+# linux_dm_handle_event, until linux_dm_stop_monitor (or udev_monitor_stop)
+# stops it. Blocks; call it on the thread that owns the manager.
+pub fn linux_dm_run_monitor(mgr): Result {
+    var mon = load64(mgr + LDM_MONITOR);
+    if (mon == 0) {
+        return err_udev(str_from("monitor not started: call linux_dm_start_monitor first"));
+    }
+    return _udev_monitor_loop(mon, &linux_dm_handle_event, mgr);
 }
 
 # ---------------------------------------------------------------------------
@@ -146,8 +241,21 @@ pub fn linux_dm_mount(mgr, device_id, options): Result {
     # Update cached state
     di_set_state(info, DS_MOUNTED);
     di_set_mount_point(info, mr_mount_point(mr));
+    _ldm_notify(mgr, info, EK_MOUNTED, mr_mount_point(mr));
 
     return Ok(mr);
+}
+
+# Tell the listeners about a mount or unmount the manager did (2.5.0, audit
+# I096: EK_MOUNTED / EK_UNMOUNTED existed and nothing sent them). extra is
+# the mount point. The event carries no DeviceInfo, and it is the
+# listeners' to keep (the 2.3.7 contract); with no listener none is made.
+fn _ldm_notify(mgr, info, kind, extra): i64 {
+    if (vec_len(load64(mgr + LDM_LISTENERS)) == 0) { return 0; }
+    var ev = device_event_new(di_id(info), di_class(info), kind, di_dev_path(info));
+    de_set_extra(ev, extra);
+    linux_dm_dispatch_event(mgr, ev);
+    return 1;
 }
 
 # ---------------------------------------------------------------------------
@@ -173,6 +281,7 @@ pub fn linux_dm_unmount(mgr, device_id): Result {
     # Update cached state
     di_set_state(info, DS_READY);
     di_set_mount_point(info, 0);
+    _ldm_notify(mgr, info, EK_UNMOUNTED, mp);
 
     return Ok(0);
 }
@@ -215,6 +324,8 @@ pub fn linux_dm_eject(mgr, device_id): Result {
 # Start udev hotplug monitor
 # ---------------------------------------------------------------------------
 
+# Open the manager's hotplug monitor (udevd's events, UDEV_MONITOR_UDEV) and
+# return it. It runs nothing: linux_dm_run_monitor runs it.
 pub fn linux_dm_start_monitor(mgr): Result {
     var existing = load64(mgr + LDM_MONITOR);
     if (existing != 0) {

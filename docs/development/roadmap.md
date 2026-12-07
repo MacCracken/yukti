@@ -152,8 +152,9 @@ ownership questions it deliberately did NOT settle:
 - [ ] **`storage_eject` duplicates `optical.cyr`'s eject path** with its own
       ioctl constant (`src/storage.cyr:695`); the nvme and mmcblk branches
       at `:708` are byte-identical.
-- [ ] **`LDM_MONITOR_THREAD` is written once and never read.**
-      `src/linux.cyr:22`.
+- [x] **`LDM_MONITOR_THREAD` is written once and never read.**
+      `src/linux.cyr:22`. Removed in 2.5.0 (audit I096): the manager's
+      monitor runs on the caller's thread through `linux_dm_run_monitor`.
 - [ ] **`continue`-as-`break` sweep.** 2.3.5 measured `enumerate_devices`'
       partition loop running 1 of 5 iterations because `continue` aborted
       it, and fixed that loop by restructuring to nested `if`. **The
@@ -179,7 +180,9 @@ ownership questions it deliberately did NOT settle:
 
 ### Upstream
 
-- [ ] **The agnos socket bridges could call through.** cyrius 6.7.9's
+- [x] **The agnos socket bridges could call through.** Done in 2.5.0 (audit
+      I176): the five bridges are gone; `network_probe_host` still stops at
+      `fd_set_nonblocking` (-38) on agnos. cyrius 6.7.9's
       agnos peer defines `sys_ioctl` / `sys_fstatat` (-38), so 2.3.17
       dropped `_yk_ioctl`; `_yk_lstat` stays (its agnos arm is the real
       lstat #102). The agnos peer has had real TCP `sys_socket` /
@@ -212,9 +215,12 @@ arena. A fourth pass worked around the three upstream bugs: sakshi's TSC exit,
 Still open (`docs/audit/2026-12-06-audit.md`):
 
 - [ ] **The 58 LOW / INFO findings** in the audit's appendix (33 marked 2.5.0, 24 later, 1 upstream): stale
-      comments and docs, gate gaps, and defence-in-depth items.
+      comments and docs, gate gaps, and defence-in-depth items. 2.5.0 took
+      the 2.5.0 ones except I126 (needs the 2.6.0 allocator API), I167
+      (`defer`, a refactor) and the cross-bundle half of I144; the 24
+      "later" ones remain (see the audit's "Update: 2.5.0").
 
-## Next minor — 2.5.0: security hardening + prepared statements
+## 2.5.0: security hardening + prepared statements (code-complete, untagged)
 
 (Planned as 2.4.0 until 2.4.0 became the cyrius 6.7.18 / native aarch64
 minor.)
@@ -231,11 +237,16 @@ opportunity).
       `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). Move to
       the fd-based API once the stdlib wraps it, then drop the pin's
       `/proc` dependency.
-- [ ] **Landlock filesystem-access rules on mount points** —
+- [x] ~~**Landlock filesystem-access rules on mount points**~~ Dropped in
+      2.5.0: a library cannot apply Landlock (irreversible for the host
+      process), and the kernel denies a landlocked thread mount(2) at all.
+      Was:
       restricts the mount syscall's filesystem write surface
       using `lib/security.cyr` (Cyrius 5.7.35). Layered on top
       of the existing path validation.
-- [ ] **`device_db` SQL layer → patra prepared statements** —
+- [x] **`device_db` SQL layer → patra prepared statements** — Done in 2.5.0
+      (audit I069): every value bound, prepared once per handle, with the
+      lookup indexes (I074).
       replaces the string-escape defense from 2.0.0 audit
       HIGH-1. **Unblocked** — this said "depends on patra growing
       a `patra_bind_*` API; track upstream", and tracking upstream
@@ -249,13 +260,13 @@ opportunity).
       surface. No upstream dependency remains; this is schedulable
       work whenever 2.5.0 opens.
 
-- [ ] **Public predicates → `: bool`.** 2.3.16 made the private
+- [x] **Public predicates → `: bool`.** Done in 2.5.0 (26 fns, gated in CI). 2.3.16 made the private
       mount-safety predicates `: bool`; the public ones
       (`filesystem_is_writable`, `disc_type_has_audio`, `pci_is_storage`,
       `device_info_is_mounted`, … — the predicate-shaped `pub fn`s) change
       their declared return type, which is a surface change, so they wait
       for this minor. The values read the same (0 / 1).
-- [ ] **Bind the udev group (2) — audit I198.** The kernel-facts
+- [x] **Bind the udev group (2) — audit I198.** The kernel-facts
       classifier (2.4.1) gives bus and class from the kernel group.
       udevd's properties (filesystem label and type, model strings) need
       group 2. That means `SO_PASSCRED` plus an `SCM_CREDENTIALS` uid-0
@@ -263,24 +274,30 @@ opportunity).
       `libudev\0`, magic `0xfeedcafe` big-endian at +8, properties offset
       and length at +16 / +20). The threat-model row moves with it. Keep
       group 1 as an explicit opt-in.
-- [ ] **Enumeration reads the udev database — audit I185.** Merge
+- [x] **Enumeration reads the udev database — audit I185.** Merge
       `/run/udev/data/b<MAJ>:<MIN>` (E: lines) into the synthetic event
       before `device_info_from_udev`, after the kernel-facts class. A SAT
-      USB enclosure's record says `ID_BUS=ata`.
-- [ ] **Preference keys for serial-less devices — audit I075.** The
+      USB enclosure's record says `ID_BUS=ata`. Done: sysfs keys first,
+      kernel keys never from a record, a record for another `diskseq`
+      refused, `/run/udev/data` only for the real `/sys`.
+- [x] **Preference keys for serial-less devices — audit I075.** Done:
+      `device_db_key(info)`; a 0 or empty key is refused. The
       serial-keyed API cannot reach `_device_key`'s vendor:model rows, and
       every serial-less device shares one preference.
-- [ ] **`LinuxDeviceManager` ownership — audit I092.** The manager caches
+- [x] **`LinuxDeviceManager` ownership — audit I092.** The manager caches
       the DeviceInfo pointers `linux_dm_enumerate` returns, so a caller
       that frees them (the 2.3.7 contract) leaves `linux_dm_get` dangling.
-- [ ] **Listener contract: copy what you keep.** The monitor's scratch arena
-      (2.4.1) drops undelivered uevents for free. A delivered one is copied to
-      the heap (1,480 B) because 2.3.7 lets a listener keep it. With "the
-      listener copies what it keeps" as the contract, the loop could deliver
-      from the arena and reset after the callback.
-- [ ] **`mount_options_set_options` setter — audit I160.** 2.4.1 honours
+- [x] ~~**Listener contract: copy what you keep.**~~ Decided against in
+      2.5.0. The monitor's scratch arena (2.4.1) drops undelivered uevents for
+      free, and a delivered one is copied to the heap (~1.5 KB) because 2.3.7
+      lets a listener keep it. jalwa's handler does keep the delivered
+      DeviceInfo (`jlw_hw_dev_insert`), so "the listener copies what it
+      keeps" would make that path a use-after-free. Delivered events are the
+      rare ones.
+- [x] **`mount_options_set_options` setter — audit I160.** 2.4.1 honours
       the options string at offset 16 (VFS words to `MS_*`, the rest as
-      mount data), but the only way to set it is a raw store.
+      mount data), but the only way to set it is a raw store. Done, with
+      `: Str` setters, `mount_options_set_fs_type` and `MO_*` offsets (I151).
 
 ## Future minor — 2.6.0: device-shape extensions
 

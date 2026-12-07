@@ -57,10 +57,35 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 - Kernel calls through stdlib wrappers (`sys_*`, `x*`) or a `_yk_*` bridge
   in `src/syscalls.cyr` — never raw `syscall()`; no libc, no external deps
 - `sakshi_*` for logging; no raw `println` in library code
+- Type string parameters: `: Str` for a Str (a literal then converts at
+  the call), `: cstring` for a cstr (a Str-typed value then warns). Neither
+  checks an untyped variable. A predicate declares `: bool` (CI checks it)
+
+### 0, empty and out-of-range values (2.5.0, audit I227)
+
+- A **handle** a getter, setter or method works on (a DeviceInfo, a
+  monitor, a manager) is the caller's to get right: a 0 handle into a pure
+  accessor is a caller bug, not checked.
+- A **constructor** refuses a field every reader dereferences (a
+  DeviceInfo's id and dev_path, a share's host and path, a uevent's action,
+  sys_path and subsystem) by returning 0. It does not store the 0 for a
+  later call to crash on.
+- A **0 yukti itself returns for "nothing"** (parse_uevent's 0,
+  linux_dm_get's Ok(0), find_mount_point's 0, a detach's DeviceInfo) is
+  accepted by the call a caller naturally passes it to next, which then
+  does nothing and returns 0 or an Err.
+- A **path, name, root or options** parameter gives 0 a meaning at the top
+  of the fn, before any span or syscall: its documented default
+  (`storage_mount(dev, 0)` mounts with `mount_options_new()`) or an Err.
+- **Validators** (`validate_rule`, `validate_mount_point`) return Err for a
+  0 field; they never crash.
+- **Integers** are range-checked wherever a wrapped, negative or
+  sibling-enum value names another valid object (ports, LBAs, an errno's
+  sign, a Filesystem value where a name was expected).
 
 ## Testing
 
-- 845 assertions is the current floor — do not regress
+- 1444 assertions is the current floor — do not regress (CI enforces it)
 - Hardware-dependent logic must be reachable from mock data (see
   `find_mount_in()` taking a string, not `/proc/mounts`)
 - Parsers get a fuzz target (`fuzz/*.fcyr`) before merge

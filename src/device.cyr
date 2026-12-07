@@ -18,7 +18,7 @@ pub fn device_id_new(s) {
     return id;
 }
 
-pub fn device_id_new_cstr(cstr) {
+pub fn device_id_new_cstr(cstr: cstring) {
     return device_id_new(_yk_own_cstr(cstr));
 }
 
@@ -47,7 +47,12 @@ pub fn device_id_eq(a, b) {
 # which the constructor overwrites, so nothing leaks across a reuse.
 var _di_recycled = 0;
 
-pub fn device_info_new(id, dev_path, class) {
+pub fn device_info_new(id, dev_path: Str, class) {
+    # 2.5.0 (audit I235): 0 for a 0 id or dev_path. Every composite reader
+    # (device_info_to_json, default_mount_point, display_name) dereferences
+    # both, so a 0 crashed later, in an unrelated call.
+    if (id == 0) { return 0; }
+    if (dev_path == 0) { return 0; }
     # Recycled through a yukti-owned free list since 2.3.7.
     #
     # This used to read: "benchmark showed fl_alloc regresses this hot path by
@@ -112,9 +117,12 @@ pub fn device_info_new(id, dev_path, class) {
     store64(info + DI_SIZE_BYTES, 0);
     store64(info + DI_CAPS, 0);
     store64(info + DI_DETECTED_AT, 0);
-    store64(info + DI_UID, 0);
-    store64(info + DI_GID, 0);
-    store64(info + DI_MODE, 0);
+    # 2.5.0 (audit I062): -1 is "not known", as for the USB ids. 0 / 0 / 0
+    # read as a root-owned node with mode 0000, and every hotplug-attached
+    # DeviceInfo reported it: that path never stats the node.
+    store64(info + DI_UID, 0 - 1);
+    store64(info + DI_GID, 0 - 1);
+    store64(info + DI_MODE, 0 - 1);
     store64(info + DI_USB_VID, 0 - 1);
     store64(info + DI_USB_PID, 0 - 1);
     store64(info + DI_PART_TABLE, 0);
@@ -241,7 +249,7 @@ pub fn device_health_new() {
 #   st_uid(4), st_gid(4), ...
 # ---------------------------------------------------------------------------
 
-pub fn query_permissions(dev_path_cstr) {
+pub fn query_permissions(dev_path_cstr: cstring) {
     #ifdef CYRIUS_TARGET_AGNOS
     # agnos's struct stat has NO ownership fields at all — it is
     # {mode@0, nlink@8, size@16, ino@24, blocks@32, mtime@40} in 48 bytes,
@@ -269,23 +277,31 @@ pub fn query_permissions(dev_path_cstr) {
     var uid = load32(&buf + STAT_UID);
     var gid = load32(&buf + STAT_GID);
 
-    var perms = alloc(24);
-    store64(perms, uid);
-    store64(perms + 8, gid);
-    store64(perms + 16, mode);
+    var perms = alloc(PERM_SIZE);
+    store64(perms + PERM_UID, uid);
+    store64(perms + PERM_GID, gid);
+    store64(perms + PERM_MODE, mode);
     return perms;
     #endif
 }
 
-pub fn perms_uid(p) { return load64(p); }
-pub fn perms_gid(p) { return load64(p + 8); }
-pub fn perms_mode(p) { return load64(p + 16); }
+# DevicePermissions (query_permissions' result): 24 bytes.
+enum DevicePermsField {
+    PERM_UID = 0;
+    PERM_GID = 8;
+    PERM_MODE = 16;
+    PERM_SIZE = 24;
+}
+
+pub fn perms_uid(p) { return load64(p + PERM_UID); }
+pub fn perms_gid(p) { return load64(p + PERM_GID); }
+pub fn perms_mode(p) { return load64(p + PERM_MODE); }
 
 # ---------------------------------------------------------------------------
 # query_device_health — read sysfs attributes for a block device.
 # ---------------------------------------------------------------------------
 
-pub fn query_device_health(dev_name) {
+pub fn query_device_health(dev_name: Str) {
     var health = device_health_new();
 
     var sb = str_builder_new();

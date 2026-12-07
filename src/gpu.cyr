@@ -17,6 +17,9 @@
 # Known GPU vendor IDs
 # ---------------------------------------------------------------------------
 
+# The same ids as pci.cyr's PciVendor (ATI, INTEL, NVIDIA, REDHAT); the
+# suite checks they match. GPU_VENDOR_AMD is 0x1002, AMD's GPU id, where
+# PCI_VENDOR_AMD is 0x1022, its CPU / chipset id.
 enum GpuVendor {
     GPU_VENDOR_AMD    = 0x1002;
     GPU_VENDOR_INTEL  = 0x8086;
@@ -24,27 +27,43 @@ enum GpuVendor {
     GPU_VENDOR_VIRTIO = 0x1AF4;
 }
 
-# gpu_vendor_name(vendor_id) → human-readable vendor name
+# gpu_vendor_name(vendor_id) → human-readable vendor name. 2.5.0 (audit
+# I085): any other id is named by pci_vendor_name, which knows VMware,
+# ASPEED, Matrox, QXL and Hyper-V; this table alone read "Unknown" for them.
 pub fn gpu_vendor_name(vid) {
     if (vid == GPU_VENDOR_AMD)    { return "AMD"; }
     if (vid == GPU_VENDOR_INTEL)  { return "Intel"; }
     if (vid == GPU_VENDOR_NVIDIA) { return "NVIDIA"; }
     if (vid == GPU_VENDOR_VIRTIO) { return "VirtIO"; }
-    return "Unknown";
+    var name = pci_vendor_name(vid);
+    if (streq(name, "unknown")) { return "Unknown"; }
+    return name;
 }
 
 # ---------------------------------------------------------------------------
 # GpuInfo accessors
 # ---------------------------------------------------------------------------
 
-pub fn gpu_info_card_name(g)   { return load64(g); }
-pub fn gpu_info_dev_path(g)    { return load64(g + 8); }
-pub fn gpu_info_sys_path(g)    { return load64(g + 16); }
-pub fn gpu_info_vendor_id(g)   { return load64(g + 24); }
-pub fn gpu_info_device_id(g)   { return load64(g + 32); }
-pub fn gpu_info_driver(g)      { return load64(g + 40); }
-pub fn gpu_info_pci_slot(g)    { return load64(g + 48); }
-pub fn gpu_info_render_node(g) { return load64(g + 56); }
+enum GpuInfoField {
+    GI_CARD_NAME = 0;
+    GI_DEV_PATH = 8;
+    GI_SYS_PATH = 16;
+    GI_VENDOR_ID = 24;
+    GI_DEVICE_ID = 32;
+    GI_DRIVER = 40;
+    GI_PCI_SLOT = 48;
+    GI_RENDER_NODE = 56;
+    GI_SIZE = 64;
+}
+
+pub fn gpu_info_card_name(g)   { return load64(g + GI_CARD_NAME); }
+pub fn gpu_info_dev_path(g)    { return load64(g + GI_DEV_PATH); }
+pub fn gpu_info_sys_path(g)    { return load64(g + GI_SYS_PATH); }
+pub fn gpu_info_vendor_id(g)   { return load64(g + GI_VENDOR_ID); }
+pub fn gpu_info_device_id(g)   { return load64(g + GI_DEVICE_ID); }
+pub fn gpu_info_driver(g)      { return load64(g + GI_DRIVER); }
+pub fn gpu_info_pci_slot(g)    { return load64(g + GI_PCI_SLOT); }
+pub fn gpu_info_render_node(g) { return load64(g + GI_RENDER_NODE); }
 
 # ---------------------------------------------------------------------------
 # Parse hex value from sysfs file content (e.g. "0x1002\n" → 0x1002)
@@ -167,7 +186,7 @@ pub fn enumerate_gpus() {
     return enumerate_gpus_sysfs(str_from("/sys"));
 }
 
-pub fn enumerate_gpus_sysfs(sysfs_root) {
+pub fn enumerate_gpus_sysfs(sysfs_root: Str) {
     var results = vec_new();
 
     var sb = str_builder_new();
@@ -242,15 +261,15 @@ pub fn enumerate_gpus_sysfs(sysfs_root) {
         var render_node = _gpu_render_node(sys_path);
 
         # Build GpuInfo
-        var g = alloc(64);
-        store64(g, name);
-        store64(g + 8, dev_path);
-        store64(g + 16, sys_path);
-        store64(g + 24, vendor_id);
-        store64(g + 32, device_id);
-        store64(g + 40, driver);
-        store64(g + 48, pci_slot);
-        store64(g + 56, render_node);
+        var g = alloc(GI_SIZE);
+        store64(g + GI_CARD_NAME, name);
+        store64(g + GI_DEV_PATH, dev_path);
+        store64(g + GI_SYS_PATH, sys_path);
+        store64(g + GI_VENDOR_ID, vendor_id);
+        store64(g + GI_DEVICE_ID, device_id);
+        store64(g + GI_DRIVER, driver);
+        store64(g + GI_PCI_SLOT, pci_slot);
+        store64(g + GI_RENDER_NODE, render_node);
 
         vec_push(results, g);
     }

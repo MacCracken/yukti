@@ -14,12 +14,11 @@ include "lib/vec.cyr"
 include "lib/hashmap.cyr"
 include "lib/io.cyr"
 include "lib/fs.cyr"
-include "lib/tagged.cyr"
+include "lib/result.cyr"
 include "lib/process.cyr"
 include "lib/fnptr.cyr"
 include "lib/sakshi.cyr"
 include "lib/chrono.cyr"
-include "lib/args.cyr"
 include "lib/freelist.cyr"
 #ifndef CYRIUS_TARGET_AGNOS
 include "lib/patra.cyr"          # device_db only; [deps].stdlib prepends it on agnos too

@@ -20,10 +20,15 @@ yukti (Cyrius)
 │                     /proc/mounts parsing with octal unescape
 ├── optical.cyr     — DiscType (15), TrayState, DiscToc, tray control via ioctl,
 │                     TOC reading, disc type detection
-├── udev.cyr        — UdevEvent, UdevMonitor (netlink socket), device classification,
-│                     sysfs enumeration, uevent parsing, partition discovery
-├── linux.cyr       — LinuxDeviceManager (hashmap cache, listener dispatch,
-│                     monitor lifecycle, mount/unmount/eject delegation)
+├── udev.cyr        — UdevEvent, UdevMonitor (netlink: udevd's group 2 by
+│                     default, the kernel's group 1 on request; sender checked
+│                     by SCM_CREDENTIALS), device classification, sysfs
+│                     enumeration merged with udevd's database, uevent and
+│                     libudev-header parsing, partition discovery
+├── linux.cyr       — LinuxDeviceManager (a cache of its own DeviceInfo copies,
+│                     listener dispatch, linux_dm_run_monitor / handle_event,
+│                     mount/unmount/eject delegation with EK_MOUNTED /
+│                     EK_UNMOUNTED events)
 ├── udev_rules.cyr  — Rule rendering/validation, udevadm integration
 ├── partition.cyr   — MBR + GPT table reading, EFI System Partition detection,
 │                     boot flag queries
@@ -56,24 +61,36 @@ yukti (Cyrius)
 
 ### Device Enumeration
 ```
-/sys/block/* → read_sysfs_attr() → build synthetic UdevEvent
+/sys/block/* → read_sysfs_attr() → synthetic UdevEvent properties
+  → merge /run/udev/data/b<MAJ>:<MIN> E: lines (real /sys only; sysfs keys
+    first, no kernel keys, a record for another diskseq refused; 2.5.0)
   → classify_and_extract() → (DeviceClass, Capabilities)
-  → device_info_from_udev() → DeviceInfo
-  → populate LinuxDeviceManager hashmap cache
+  → device_info_from_udev() → DeviceInfo (caller-owned)
+  → LinuxDeviceManager caches its own copy of each (2.5.0)
 ```
 
 ### Hotplug Monitoring
 ```
-AF_NETLINK socket → ppoll() → recv() → parse_uevent()
+AF_NETLINK socket (group 2 = udevd, or 1 = kernel; SO_PASSCRED)
+  → ppoll() → recvmsg() → _udev_msg_trusted() (whole, multicast to the
+    bound group, uid-0 SCM_CREDENTIALS; kernel: nl_pid 0)
+  → _udev_msg_payload() (udev group: libudev header) → parse into the
+    scratch arena → dropped for free unless a listener will get it
   → UdevEvent → udev_event_to_device_event() → DeviceEvent
-  → dispatch to listener function pointers
+  → udev_monitor_run: listener fn(event)
+    linux_dm_run_monitor: linux_dm_handle_event(mgr, event) → cache
+    update → the manager's listeners
 ```
 
 ### Mount Operation
 ```
-validate_mount_point() → mkdir(83) → mount(165, source, target, fstype, flags)
+validate_mount_point() → pin the target (parent opened O_NOFOLLOW per
+  component, leaf made and opened under it) → mount(165, source,
+  /proc/self/fd/<fd>, fstype, flags, data)
   → auto-detect: try ext4, vfat, ntfs, iso9660, udf, exfat, btrfs, xfs, f2fs, erofs
-  → update LinuxDeviceManager cache (state=Mounted, mount_point=path)
+  → EACCES / EROFS: retry read-only
+  → update the manager's DeviceInfo (state=Mounted, mount_point=path)
+    and send EK_MOUNTED to its listeners
 ```
 
 ## Struct Layouts
@@ -123,11 +140,11 @@ aarch64, cycc renumbers each call through ESYSXLAT.
 | mount | `_yk_mount` | `sys_mount` | 165 | -ENOSYS (agnos `sys_mount` is a 0-arg stub) |
 | unmount | `_yk_umount2` | `sys_umount2` | 166 | -ENOSYS |
 | ioctl (optical, eject, BLKSSZGET) | `sys_ioctl` | `sys_ioctl` | 16 | -38 from the stdlib peer |
-| socket (netlink, TCP probe) | `_yk_socket` | `sys_socket` | 41 | -ENOSYS |
-| connect (TCP probe) | `_yk_connect` | `sys_connect` | 42 | -ENOSYS |
-| bind (netlink) | `_yk_bind` | `sys_bind` | 49 | -ENOSYS |
-| setsockopt (netlink) | `_yk_setsockopt` | `sys_setsockopt` | 54 | -ENOSYS |
-| recvfrom (netlink) | `_yk_recvfrom` | `sys_recvfrom` | 45 | -ENOSYS |
+| socket (netlink, TCP probe) | `sys_socket` | `sys_socket` | 41 | -38 from the stdlib peer for netlink (TCP is real; the probe stops at `fd_set_nonblocking`, -38) |
+| connect (TCP probe) | `sys_connect` | `sys_connect` | 42 | not reached |
+| bind (netlink) | `sys_bind` | `sys_bind` | 49 | not reached |
+| setsockopt (netlink: SO_PASSCRED, SO_RCVBUF) | `sys_setsockopt` | `sys_setsockopt` | 54 | -38 from the stdlib peer |
+| recvmsg (netlink, with SCM_CREDENTIALS; 2.5.0) | `_yk_recvmsg` | `sys_recvmsg` | 47 | -ENOSYS (and on every non-Linux target) |
 | ppoll (netlink) | `sys_ppoll` | `sys_ppoll` | 271 | -38 from the stdlib peer |
 | statfs (usage) | `_yk_statfs` | `sys_statfs` | 137 | statfs #103 |
 | lstat (existence checks) | `_yk_lstat` | `sys_fstatat(AT_FDCWD, …, AT_SYMLINK_NOFOLLOW)` | 262 | lstat #102 |

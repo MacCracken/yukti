@@ -108,7 +108,7 @@ pub fn pe_size_sectors(pe) { return load64(pe + PE_SIZE_SECTORS); } # Size in 51
 pub fn pe_size_bytes(pe) { return load64(pe + PE_SIZE_BYTES); }    # Size in bytes
 pub fn pe_bootable(pe) { return load64(pe + PE_BOOTABLE); }   # 1 if bootable
 pub fn pe_name(pe) { return load64(pe + PE_NAME); }           # Str: GPT name or MBR type desc
-pub fn pe_is_efi(pe) { return load64(pe + PE_IS_EFI); }       # 1 if EFI System Partition
+pub fn pe_is_efi(pe): bool { return load64(pe + PE_IS_EFI) != 0; }       # 1 if EFI System Partition
 
 # ---------------------------------------------------------------------------
 # PartitionTable struct — result of reading a partition table
@@ -118,18 +118,35 @@ pub fn pe_is_efi(pe) { return load64(pe + PE_IS_EFI); }       # 1 if EFI System 
 #  16: disk_guid (Str, GPT only, 0 for MBR)
 # ---------------------------------------------------------------------------
 
+# A GPT partition entry on disk (UEFI 2.x, 5.3.3): the 128-byte record the
+# entry array holds. Private names: the format's, not a yukti struct.
+enum GptEntryLayout {
+    _YK_GPTE_TYPE_GUID = 0;    # 16 bytes
+    _YK_GPTE_FIRST_LBA = 32;   # u64 LE
+    _YK_GPTE_LAST_LBA = 40;    # u64 LE, inclusive
+    _YK_GPTE_ATTRS = 48;       # u64
+    _YK_GPTE_NAME = 56;        # 72 bytes, UTF-16LE
+}
+
+enum PartitionTableField {
+    PTB_TYPE = 0;
+    PTB_ENTRIES = 8;
+    PTB_DISK_GUID = 16;
+    PTB_SIZE = 24;
+}
+
 pub fn partition_table_new(table_type, entries, disk_guid) {
-    var pt = alloc(24);
-    store64(pt, table_type);
-    store64(pt + 8, entries);
-    store64(pt + 16, disk_guid);
+    var pt = alloc(PTB_SIZE);
+    store64(pt + PTB_TYPE, table_type);
+    store64(pt + PTB_ENTRIES, entries);
+    store64(pt + PTB_DISK_GUID, disk_guid);
     return pt;
 }
 
 # Partition table accessors
-pub fn pt_type(pt) { return load64(pt); }          # PT_MBR, PT_GPT, or PT_NONE
-pub fn pt_entries(pt) { return load64(pt + 8); }   # Vec of PartitionEntry ptrs
-pub fn pt_disk_guid(pt) { return load64(pt + 16); } # Str: GPT disk GUID (0 for MBR)
+pub fn pt_type(pt) { return load64(pt + PTB_TYPE); }            # PT_MBR, PT_GPT, or PT_NONE
+pub fn pt_entries(pt) { return load64(pt + PTB_ENTRIES); }      # Vec of PartitionEntry ptrs
+pub fn pt_disk_guid(pt) { return load64(pt + PTB_DISK_GUID); }  # Str: GPT disk GUID (0 for MBR)
 
 pub fn pt_type_to_str(t) {
     if (t == PT_MBR) { return "mbr"; }
@@ -185,13 +202,12 @@ fn _read_at(fd, byte_offset, buf, count): i64 {
 # drive's ENOMEDIUM both read as IO. Linux numbering, as map_errno_to_err.
 fn _pt_errno_err(errno, dev_path_cstr): Result {
     var dp = str_clone(str_from(dev_path_cstr));
-    if (errno == 13) { return err_permission_denied(str_from("read partition table"), dp); }
-    if (errno == 1) { return err_permission_denied(str_from("read partition table"), dp); }
-    if (errno == 123) { return err_no_media(dp); }
+    var c_tag, c = _yk_errno_common(errno, "read partition table", dp);
+    if (is_ok(c_tag) == 0) { return Err(c); }
     if (errno == 2) { return err_device_not_found(dp); }
     if (errno == 6) { return err_device_not_found(dp); }
     if (errno == 19) { return err_device_not_found(dp); }
-    return err_io(dp);
+    return err_io(_yk_errno_detail(dev_path_cstr, errno));
 }
 
 # Read exactly `count` bytes at `byte_offset`, looping on short reads.
@@ -742,9 +758,9 @@ fn _parse_gpt_entries(arr, num_entries, ssz): i64 {
         var keep = 1;
         if (_is_zero_guid(ent)) { keep = 0; }
 
-        var start_lba = load64(ent + 32);
-        var end_lba = load64(ent + 40);
-        var attrs = load64(ent + 48);
+        var start_lba = load64(ent + _YK_GPTE_FIRST_LBA);
+        var end_lba = load64(ent + _YK_GPTE_LAST_LBA);
+        var attrs = load64(ent + _YK_GPTE_ATTRS);
 
         if (start_lba < 0) { keep = 0; }
         if (start_lba >= GPT_MAX_LBA) { keep = 0; }
@@ -767,15 +783,15 @@ fn _parse_gpt_entries(arr, num_entries, ssz): i64 {
             store64(pe + PE_BOOTABLE, (attrs >> 2) & 1);
 
             # Name
-            var name = _parse_gpt_name(ent + 56);
+            var name = _parse_gpt_name(ent + _YK_GPTE_NAME);
             if (str_len(name) == 0) {
                 name = _gpt_type_guid_to_str(ent);
             }
             store64(pe + PE_NAME, name);
 
             # Type GUID
-            store64(pe + PE_TYPE_GUID_HI, load64(ent));
-            store64(pe + PE_TYPE_GUID_LO, load64(ent + 8));
+            store64(pe + PE_TYPE_GUID_HI, load64(ent + _YK_GPTE_TYPE_GUID));
+            store64(pe + PE_TYPE_GUID_LO, load64(ent + _YK_GPTE_TYPE_GUID + 8));
 
             # EFI detection
             store64(pe + PE_IS_EFI, _is_efi_type_guid(ent));
@@ -792,7 +808,7 @@ fn _parse_gpt_entries(arr, num_entries, ssz): i64 {
 # Opens a block device and reads its partition table (MBR or GPT)
 # ---------------------------------------------------------------------------
 
-pub fn read_partition_table(dev_path_cstr): Result {
+pub fn read_partition_table(dev_path_cstr: cstring): Result {
     sakshi_span_enter("read_pt", 7);
 
     # 2.4.1 (audit I134): only a block device or a regular file (a disk
@@ -953,12 +969,12 @@ pub fn partition_count(pt) {
 }
 
 # Check if a disk has an EFI System Partition
-pub fn has_efi_partition(pt) {
+pub fn has_efi_partition(pt): bool {
     return find_efi_partition(pt) != 0;
 }
 
 # Read partition table from sysfs device name (e.g. "sda", "nvme0n1")
-pub fn read_partition_table_by_name(dev_name): Result {
+pub fn read_partition_table_by_name(dev_name: Str): Result {
     # 2.4.1 (audit I141): the name was joined onto "/dev/" unchecked, so
     # "../etc/passwd" or "a/b" escaped /dev. Kernel block names only.
     if (_blk_name_ok(dev_name) == false) {

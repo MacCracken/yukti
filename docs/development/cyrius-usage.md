@@ -90,8 +90,10 @@ also where includes resolve from). Do **not** re-vendor them by hand.
 
 - **Stdlib modules** (ship with Cyrius 6.7.18), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
-  `fs`, `tagged`, `process`, `fnptr`, `sakshi`, `chrono`, `args`,
-  `freelist`, `patra`, `atomic`, `sync`, `thread_local`
+  `fs`, `result`, `process`, `fnptr`, `sakshi`, `chrono`,
+  `freelist`, `patra`, `atomic`, `sync`, `thread_local` (2.5.0: `result`
+  replaced `tagged`, of which yukti used only the `result.cyr` it
+  includes, and `args`, never called, went; audit I090)
 - **First-party stdlib folds** among them:
   - `sakshi` 2.5.10 — structured logging
   - `patra` 1.16.6 — persistent device history (device_db only)
@@ -139,7 +141,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1199 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1444 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

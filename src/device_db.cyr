@@ -18,21 +18,23 @@
 #ifndef CYRIUS_TARGET_AGNOS
 
 # ---------------------------------------------------------------------------
-# SQL string-literal escape
+# Values bound to statements (2.5.0, audit I069)
+# ---------------------------------------------------------------------------
+# Every value reaches patra as a bound parameter (patra_bind_text /
+# patra_bind_int). Its bytes are stored and compared as they are and never
+# parsed as SQL, so no quote can end a literal and nothing needs escaping.
+# Through 2.4.1 each value was escaped into the statement text
+# (_sql_escape_str, ' doubled; audit 2026-04-19 HIGH-1).
 #
-# patra has had prepared statements since 1.12 (patra_prepare /
-# patra_bind_*); moving these writes to them is the roadmap's 2.5.0 item.
-# Until then every string interpolated into SQL must be escaped here. Malicious USB descriptor
-# fields (ID_SERIAL, vendor, model) can otherwise break out of the
-# surrounding quotes — see docs/audit/2026-04-19-audit.md finding
-# HIGH-1.
-#
-# Rules (kept strict — err toward dropping metacharacters):
-#   '  -> ''           (standard SQL single-quote escape)
-#   \0 -> dropped      (terminates cstr; never belongs in a row value)
-#   \n -> dropped      (no multi-line SQL values; defense-in-depth)
-#
-# It is also where over-long values are clamped — see YK_DB_STR_MAX.
+# Two patra behaviours keep the old normalisation, and _db_norm applies it:
+#   - a STR value over 255 bytes is refused (PATRA_ERR_ROWSZ since patra
+#     1.13.6; CHANGELOG 2.3.3), so a value is cut to its first 255 bytes.
+#     Stored values and lookup keys are cut alike, so they still match;
+#   - a stored STR is compared up to its first NUL, so a value with a NUL in
+#     it would be stored and never match again. NUL is dropped, and LF with
+#     it (2.4.1 dropped both).
+# That is exactly what _sql_escape_str did before doubling quotes, so every
+# key 2.4.1 stored still matches.
 # ---------------------------------------------------------------------------
 
 # patra stores a STR column in COL_STR_SZ (256) bytes: 255 payload + NUL.
@@ -40,52 +42,32 @@ enum YuktiDbLimits {
     YK_DB_STR_MAX = 255;
 }
 
-fn _sql_escape_str(s): i64 {
+fn _db_norm(s): Str {
     if (s == 0) { return str_from(""); }
     var n = str_len(s);
-
-    # Clamp to what a patra STR column can actually hold.
-    #
-    # patra <= 1.12.12 truncated an over-long value to 255 bytes silently on
-    # write. Since 1.13.6 it REJECTS it instead (PATRA_ERR_ROWSZ), and because
-    # yukti discarded every patra_exec return the whole INSERT failed with no
-    # diagnostic — a device with a >255-byte identifier was simply never
-    # recorded, and device_db_is_known / _audio_known answered "never seen"
-    # forever. Reproduced at exactly the 255/256 boundary; see CHANGELOG 2.3.3.
-    #
-    # Clamping HERE is what makes it correct rather than merely non-failing:
-    # this is the single funnel both stored values and WHERE literals pass
-    # through, so both get clamped identically and still match each other.
-    # Clamping the raw value (not the escaped result) is deliberate — escaping
-    # doubles quotes, so cutting the escaped string could split a '' pair and
-    # emit malformed SQL. patra's own limit applies to the parsed value, which
-    # is what this bounds.
-    #
-    # >255-byte identifiers are reachable: _read_sysfs_attr reads into a
-    # var attr_buf[256] (256 bytes is one over the cap), audio.cyr's USB hw_id
-    # concatenates two such reads, parse_uevent bounds values not at all, and
-    # device_db_set_preference takes a caller-supplied mount path.
     if (n > YK_DB_STR_MAX) {
-        # Two devices differing only past byte 255 now collide instead of
-        # both being dropped. That is the trade the 256-byte column forces;
-        # it is logged rather than hidden.
+        # Two values differing only past byte 255 now collide instead of
+        # both being refused: the trade the 256-byte column forces. Logged.
         sakshi_warn("device_db: value clamped to 255 bytes", 37);
         n = YK_DB_STR_MAX;
     }
-
     var src = str_data(s);
-    var sb = str_builder_new();
+    var clean = 1;
     for (var i = 0; i < n; i = i + 1) {
         var c = load8(src + i);
-        if (c == 0) { continue; }
-        if (c == 10) { continue; }
-        str_builder_add_byte(sb, c);
-        if (c == 39) { str_builder_add_byte(sb, c); }   # '' escape
+        if (c == 0) { clean = 0; }
+        if (c == 10) { clean = 0; }
+    }
+    if (clean == 1) { return str_new(src, n); }
+    var sb = str_builder_new();
+    for (var j = 0; j < n; j = j + 1) {
+        var d = load8(src + j);
+        if (d != 0) {
+            if (d != 10) { str_builder_add_byte(sb, d); }
+        }
     }
     return str_builder_build(sb);
 }
-
-pub fn _sql_escape_str_pub(s) { return _sql_escape_str(s); }
 
 # ---------------------------------------------------------------------------
 # Database lifecycle
@@ -136,7 +118,145 @@ fn _db_exec(sql_cstr, what, what_len): i64 {
     return rc;
 }
 
-pub fn device_db_open(path): Result {
+# ---------------------------------------------------------------------------
+# Prepared statements (2.5.0, audit I069)
+# ---------------------------------------------------------------------------
+# Each statement is prepared once per open database and kept until
+# device_db_close or a reopen. A prepared statement's bind slots are its own,
+# so with a thread running (the stdlib's `_threads_active`, as the
+# DeviceInfo recycle list and the monitor arena check) each call prepares a
+# fresh one and finalizes it after.
+enum DbStmt {
+    _YK_Q_DEV_MOUNTS = 0;   # SELECT mount_count FROM devices WHERE serial = ?
+    _YK_Q_DEV_TOUCH = 1;    # UPDATE devices SET last_seen WHERE serial = ?
+    _YK_Q_DEV_INSERT = 2;   # INSERT INTO devices (7 values)
+    _YK_Q_MH_INSERT = 3;    # INSERT INTO mount_history (6 values)
+    _YK_Q_DEV_MOUNTED = 4;  # UPDATE devices SET mount_count, last_seen
+    _YK_Q_PREF_UPDATE = 5;  # UPDATE preferences SET ... WHERE serial = ?
+    _YK_Q_PREF_INSERT = 6;  # INSERT INTO preferences (5 values)
+    _YK_Q_PREF_GET = 7;     # SELECT ... FROM preferences WHERE serial = ?
+    _YK_Q_DEV_KNOWN = 8;    # SELECT serial FROM devices WHERE serial = ?
+    _YK_Q_AUD_FIRST = 9;    # SELECT first_seen FROM audio_devices WHERE hw_id = ?
+    _YK_Q_AUD_UPDATE = 10;  # UPDATE audio_devices SET ... WHERE hw_id = ?
+    _YK_Q_AUD_INSERT = 11;  # INSERT INTO audio_devices (8 values)
+    _YK_Q_AUD_KNOWN = 12;   # SELECT hw_id FROM audio_devices WHERE hw_id = ?
+    _YK_Q_AUD_LAST = 13;    # SELECT last_seen FROM audio_devices WHERE hw_id = ?
+    _YK_Q_COUNT = 14;
+}
+
+var _db_stmts = 0;
+
+fn _db_sql(q): i64 {
+    if (q == _YK_Q_DEV_MOUNTS) { return "SELECT mount_count FROM devices WHERE serial = ?"; }
+    if (q == _YK_Q_DEV_TOUCH) { return "UPDATE devices SET last_seen = ? WHERE serial = ?"; }
+    if (q == _YK_Q_DEV_INSERT) { return "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)"; }
+    if (q == _YK_Q_MH_INSERT) { return "INSERT INTO mount_history VALUES (?, ?, ?, ?, ?, ?)"; }
+    if (q == _YK_Q_DEV_MOUNTED) {
+        return "UPDATE devices SET mount_count = ?, last_seen = ? WHERE serial = ?";
+    }
+    if (q == _YK_Q_PREF_UPDATE) {
+        return "UPDATE preferences SET mount_point = ?, read_only = ?, fs_type = ?, auto_mount = ? WHERE serial = ?";
+    }
+    if (q == _YK_Q_PREF_INSERT) { return "INSERT INTO preferences VALUES (?, ?, ?, ?, ?)"; }
+    if (q == _YK_Q_PREF_GET) {
+        return "SELECT mount_point, read_only, fs_type, auto_mount FROM preferences WHERE serial = ?";
+    }
+    if (q == _YK_Q_DEV_KNOWN) { return "SELECT serial FROM devices WHERE serial = ?"; }
+    if (q == _YK_Q_AUD_FIRST) { return "SELECT first_seen FROM audio_devices WHERE hw_id = ?"; }
+    if (q == _YK_Q_AUD_UPDATE) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "UPDATE audio_devices SET last_seen = ?, friendly_name = ?, ");
+        str_builder_add_cstr(sb, "driver = ?, card = ?, device = ? WHERE hw_id = ?");
+        return str_cstr(str_builder_build(sb));
+    }
+    if (q == _YK_Q_AUD_INSERT) { return "INSERT INTO audio_devices VALUES (?, ?, ?, ?, ?, ?, ?, ?)"; }
+    if (q == _YK_Q_AUD_KNOWN) { return "SELECT hw_id FROM audio_devices WHERE hw_id = ?"; }
+    if (q == _YK_Q_AUD_LAST) { return "SELECT last_seen FROM audio_devices WHERE hw_id = ?"; }
+    return 0;
+}
+
+# The prepared statement for q, or 0 (warned) when patra refuses it.
+fn _db_stmt(q): i64 {
+    if (_threads_active != 0) {
+        var fresh = patra_prepare(_yukti_db, _db_sql(q));
+        if (fresh == 0) { sakshi_warn("device_db: prepare failed", 25); }
+        return fresh;
+    }
+    if (_db_stmts == 0) {
+        _db_stmts = alloc(_YK_Q_COUNT * 8);
+        memset(_db_stmts, 0, _YK_Q_COUNT * 8);
+    }
+    var st = load64(_db_stmts + q * 8);
+    if (st == 0) {
+        st = patra_prepare(_yukti_db, _db_sql(q));
+        if (st == 0) {
+            sakshi_warn("device_db: prepare failed", 25);
+            return 0;
+        }
+        store64(_db_stmts + q * 8, st);
+    }
+    return st;
+}
+
+# Done with st: a statement prepared for one call is finalized.
+fn _db_done(st, q): i64 {
+    if (st == 0) { return 0; }
+    if (_db_stmts != 0) {
+        if (load64(_db_stmts + q * 8) == st) { return 0; }
+    }
+    patra_finalize(st);
+    return 0;
+}
+
+# Finalize every kept statement: at close, and before a reopen.
+fn _db_finalize_all(): i64 {
+    if (_db_stmts == 0) { return 0; }
+    for (var q = 0; q < _YK_Q_COUNT; q = q + 1) {
+        var st = load64(_db_stmts + q * 8);
+        if (st != 0) {
+            patra_finalize(st);
+            store64(_db_stmts + q * 8, 0);
+        }
+    }
+    return 0;
+}
+
+# Bind s (a Str, or 0 for "") to placeholder idx, normalised by _db_norm.
+fn _db_bind_str(st, idx, s): i64 {
+    var v = _db_norm(s);
+    return patra_bind_text(st, idx, str_data(v), str_len(v));
+}
+
+# Run a prepared write, warn on failure, release a one-call statement.
+fn _db_run(st, q, what, what_len): i64 {
+    if (st == 0) { return PATRA_ERR_SYNTAX; }
+    var rc = patra_exec_prepared(_yukti_db, st);
+    if (rc != PATRA_OK) { sakshi_warn(what, what_len); }
+    _db_done(st, q);
+    return rc;
+}
+
+# Run a prepared single-key lookup (placeholder 0 = key); the result set,
+# or 0.
+fn _db_lookup(q, key): i64 {
+    var st = _db_stmt(q);
+    if (st == 0) { return 0; }
+    _db_bind_str(st, 0, key);
+    var rs = patra_query_prepared(_yukti_db, st);
+    _db_done(st, q);
+    return rs;
+}
+
+# A usable key: not 0 and not empty (2.5.0, audit I075). An empty key
+# matched every row stored under "" and gave one device's preference to
+# every other device whose serial was 0.
+fn _db_key_ok(k): bool {
+    if (k == 0) { return false; }
+    if (str_len(k) == 0) { return false; }
+    return true;
+}
+
+pub fn device_db_open(path: cstring): Result {
     sakshi_span_enter("db_open", 7);
     # 2.4.1 (audit I071): patra_init() ran on EVERY open. It zeroes the
     # calling thread's TLS, disarms a page cache the host armed, replaces
@@ -168,6 +288,7 @@ pub fn device_db_open(path): Result {
     # open leaves _yukti_db at 0, not a half-opened handle. The old database
     # is closed either way, so a caller that wants it back reopens it.
     if (_yukti_db != 0) {
+        _db_finalize_all();
         patra_close(_yukti_db);
         _yukti_db = 0;
     }
@@ -241,12 +362,24 @@ pub fn device_db_open(path): Result {
     str_builder_add_cstr(sb3, a4);
     patra_exec(_yukti_db, str_cstr(str_builder_build(sb3)));
 
+    # 2.5.0 (audit I074): an index on each lookup key. Every lookup scanned
+    # its whole table (is_known: 55x slower at 1,001 devices). Re-issuing
+    # CREATE INDEX rebuilds the tree, so the indexes are built only when the
+    # yukti_schema marker table is new: a new database, or one from before
+    # 2.5.0. A failed build leaves lookups correct, only slower.
+    if (patra_exec(_yukti_db, "CREATE TABLE yukti_schema (v INT)") == PATRA_OK) {
+        _db_exec("CREATE INDEX ON devices (serial)", "device_db: devices index failed", 31);
+        _db_exec("CREATE INDEX ON preferences (serial)", "device_db: preferences index failed", 35);
+        _db_exec("CREATE INDEX ON audio_devices (hw_id)", "device_db: audio_devices index failed", 37);
+    }
+
     sakshi_span_exit();
     return Ok(_yukti_db);
 }
 
 pub fn device_db_close() {
     if (_yukti_db != 0) {
+        _db_finalize_all();
         patra_close(_yukti_db);
         _yukti_db = 0;
     }
@@ -280,6 +413,17 @@ fn _device_key(info): i64 {
     return str_builder_build(sb);
 }
 
+# The key device_db stores a device under (2.5.0, audit I075): its serial,
+# or "vendor:model" when it has none. The preference, mount-count and
+# is-known calls take this key. Passing di_serial(info) reached no
+# serial-less device's row, and for a 0 serial matched the "" row every
+# such call shared. A partition carries its disk's serial (udev's record
+# says so), so a disk and its partitions share one key.
+pub fn device_db_key(info) {
+    if (info == 0) { return 0; }
+    return _device_key(info);
+}
+
 # ---------------------------------------------------------------------------
 # Record device seen — upsert into devices table
 # ---------------------------------------------------------------------------
@@ -289,61 +433,33 @@ pub fn device_db_record_seen(info) {
     if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
 
     var key = _device_key(info);
-    var key_cstr = str_cstr(key);
-    var vendor = di_vendor(info);
-    var model = di_model(info);
-    var class = di_class(info);
-
-    # Get current timestamp
     var now = clock_epoch_secs();   # epoch secs (chrono; cross-platform — see src/syscalls.cyr)
 
-    # Check if device exists
-    var key_esc = _sql_escape_str(key);
-    var sql_sb = str_builder_new();
-    str_builder_add_cstr(sql_sb, "SELECT mount_count FROM devices WHERE serial = '");
-    str_builder_add_str(sql_sb, key_esc);
-    str_builder_add_cstr(sql_sb, "'");
-    var sql = str_builder_build(sql_sb);
-
-    var rs = patra_query(_yukti_db, str_cstr(sql));
+    var rs = _db_lookup(_YK_Q_DEV_MOUNTS, key);
     if (rs != 0) {
-        if (patra_result_count(rs) > 0) {
-            # Update existing — bump last_seen and mount_count
-            var count = patra_result_get_int(rs, 0, 0);
-            patra_result_free(rs);
-
-            var upd_sb = str_builder_new();
-            str_builder_add_cstr(upd_sb, "UPDATE devices SET last_seen = ");
-            str_builder_add_int(upd_sb, now);
-            str_builder_add_cstr(upd_sb, " WHERE serial = '");
-            str_builder_add_str(upd_sb, key_esc);
-            str_builder_add_cstr(upd_sb, "'");
-            # 2.4.1 (audit I078): the mutators return patra's code (0 = ok).
-            return _db_exec(str_cstr(str_builder_build(upd_sb)),
-              "device_db: devices last_seen update failed", 42);
-        }
+        var seen = patra_result_count(rs) > 0;
         patra_result_free(rs);
+        if (seen) {
+            # Known: bump last_seen. 2.4.1 (audit I078): the mutators
+            # return patra's code (0 = ok).
+            var up = _db_stmt(_YK_Q_DEV_TOUCH);
+            if (up == 0) { return PATRA_ERR_SYNTAX; }
+            patra_bind_int(up, 0, now);
+            _db_bind_str(up, 1, key);
+            return _db_run(up, _YK_Q_DEV_TOUCH, "device_db: devices last_seen update failed", 42);
+        }
     }
 
-    # Insert new device
-    var vendor_esc = _sql_escape_str(vendor);
-    var model_esc = _sql_escape_str(model);
-    var ins_sb = str_builder_new();
-    str_builder_add_cstr(ins_sb, "INSERT INTO devices VALUES ('");
-    str_builder_add_str(ins_sb, key_esc);
-    str_builder_add_cstr(ins_sb, "', '");
-    str_builder_add_str(ins_sb, vendor_esc);
-    str_builder_add_cstr(ins_sb, "', '");
-    str_builder_add_str(ins_sb, model_esc);
-    str_builder_add_cstr(ins_sb, "', ");
-    str_builder_add_int(ins_sb, class);
-    str_builder_add_cstr(ins_sb, ", ");
-    str_builder_add_int(ins_sb, now);
-    str_builder_add_cstr(ins_sb, ", ");
-    str_builder_add_int(ins_sb, now);
-    str_builder_add_cstr(ins_sb, ", 0)");
-    return _db_exec(str_cstr(str_builder_build(ins_sb)),
-      "device_db: devices insert failed", 32);
+    var ins = _db_stmt(_YK_Q_DEV_INSERT);
+    if (ins == 0) { return PATRA_ERR_SYNTAX; }
+    _db_bind_str(ins, 0, key);
+    _db_bind_str(ins, 1, di_vendor(info));
+    _db_bind_str(ins, 2, di_model(info));
+    patra_bind_int(ins, 3, di_class(info));
+    patra_bind_int(ins, 4, now);
+    patra_bind_int(ins, 5, now);
+    patra_bind_int(ins, 6, 0);
+    return _db_run(ins, _YK_Q_DEV_INSERT, "device_db: devices insert failed", 32);
 }
 
 # ---------------------------------------------------------------------------
@@ -356,12 +472,11 @@ enum MountAction {
     ACTION_EJECT = 3;
 }
 
-pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
+pub fn device_db_record_mount(info, mount_point: Str, fs_type_str: Str, action) {
     if (_yukti_db == 0) { return 0; }
     if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
     # 2.4.1 (audit I079): only the three actions are stored; any other value
-    # (a negative one failed the whole statement in patra's tokenizer) is
-    # refused.
+    # is refused.
     var action_ok = 0;
     if (action == ACTION_MOUNT) { action_ok = 1; }
     if (action == ACTION_UNMOUNT) { action_ok = 1; }
@@ -369,60 +484,32 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     if (action_ok == 0) { return PATRA_ERR_SYNTAX; }
 
     var key = _device_key(info);
-    var dev_path = di_dev_path(info);
-
     var now = clock_epoch_secs();   # epoch secs (chrono; cross-platform — see src/syscalls.cyr)
 
-    var key_esc = _sql_escape_str(key);
-    var dev_path_esc = _sql_escape_str(dev_path);
-    var mount_point_esc = _sql_escape_str(mount_point);
-    var fs_type_esc = _sql_escape_str(fs_type_str);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "INSERT INTO mount_history VALUES ('");
-    str_builder_add_str(sb, key_esc);
-    str_builder_add_cstr(sb, "', '");
-    str_builder_add_str(sb, dev_path_esc);
-    str_builder_add_cstr(sb, "', '");
-    str_builder_add_str(sb, mount_point_esc);
-    str_builder_add_cstr(sb, "', '");
-    str_builder_add_str(sb, fs_type_esc);
-    str_builder_add_cstr(sb, "', ");
-    str_builder_add_int(sb, now);
-    str_builder_add_cstr(sb, ", ");
-    str_builder_add_int(sb, action);
-    str_builder_add_cstr(sb, ")");
-    var mh_rc = _db_exec(str_cstr(str_builder_build(sb)),
-      "device_db: mount_history insert failed", 38);
+    var mh = _db_stmt(_YK_Q_MH_INSERT);
+    if (mh == 0) { return PATRA_ERR_SYNTAX; }
+    _db_bind_str(mh, 0, key);
+    _db_bind_str(mh, 1, di_dev_path(info));
+    _db_bind_str(mh, 2, mount_point);
+    _db_bind_str(mh, 3, fs_type_str);
+    patra_bind_int(mh, 4, now);
+    patra_bind_int(mh, 5, action);
+    var mh_rc = _db_run(mh, _YK_Q_MH_INSERT, "device_db: mount_history insert failed", 38);
     if (mh_rc != PATRA_OK) { return mh_rc; }
 
-    # Update mount_count in devices table.
-    #
-    # 2.3.5: this used to emit `SET mount_count = mount_count + 1, last_seen
-    # = <now>`. patra's `_parse_update` accepts only an INT literal, a `?`
-    # param or a STR literal after `=` — a COLUMN reference falls through to
-    # its else branch and returns PATRA_ERR_SYNTAX, failing the WHOLE
-    # statement. So mount_count never incremented AND last_seen never
-    # updated, because they shared one statement. 2.3.3's `_db_exec` made it
-    # audible (the suite prints "devices mount_count update failed"); before
-    # that it was completely silent.
-    #
-    # Read-then-write with literals. Not atomic, but yukti is single-threaded
-    # per handle and patra serialises writes under an exclusive lock, so the
-    # window is not reachable from within one process. `patra_bind_int` would
-    # be the tidier form and is available — but adopting prepared statements
-    # across device_db is its own change, tracked separately.
+    # mount_count + 1 and last_seen, read then written: patra's UPDATE takes
+    # a value or a `?` after `=`, not a column (2.3.5: `mount_count + 1` failed
+    # the whole statement, so neither field ever changed). yukti is
+    # single-threaded per handle and patra serialises writes, so the window
+    # is not reachable from within one process.
     if (action == ACTION_MOUNT) {
         var prev = device_db_mount_count(key);
-        var upd_sb = str_builder_new();
-        str_builder_add_cstr(upd_sb, "UPDATE devices SET mount_count = ");
-        str_builder_add_int(upd_sb, prev + 1);
-        str_builder_add_cstr(upd_sb, ", last_seen = ");
-        str_builder_add_int(upd_sb, now);
-        str_builder_add_cstr(upd_sb, " WHERE serial = '");
-        str_builder_add_str(upd_sb, key_esc);
-        str_builder_add_cstr(upd_sb, "'");
-        return _db_exec(str_cstr(str_builder_build(upd_sb)),
-          "device_db: devices mount_count update failed", 44);
+        var up = _db_stmt(_YK_Q_DEV_MOUNTED);
+        if (up == 0) { return PATRA_ERR_SYNTAX; }
+        patra_bind_int(up, 0, prev + 1);
+        patra_bind_int(up, 1, now);
+        _db_bind_str(up, 2, key);
+        return _db_run(up, _YK_Q_DEV_MOUNTED, "device_db: devices mount_count update failed", 44);
     }
 
     return 0;
@@ -432,135 +519,102 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
 # Preferences — per-device mount configuration
 # ---------------------------------------------------------------------------
 
-pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mount) {
+# serial is the device's key (device_db_key). 2.5.0 (audit I075): 0 or an
+# empty key is refused with PATRA_ERR_PARAM (0 returned 0, as if stored).
+pub fn device_db_set_preference(serial: Str, mount_point: Str, read_only, fs_type: Str, auto_mount) {
     if (_yukti_db == 0) { return 0; }
-    if (serial == 0) { return 0; }   # 2.4.1 (audit I076)
-    # 2.4.1 (audit I081): a mount point longer than the 255-byte column was
-    # clamped like an identifier and stored as a DIFFERENT, truncated path,
-    # while the call reported success. A path is refused, not clamped.
+    if (_db_key_ok(serial) == false) { return PATRA_ERR_PARAM; }
+    # 2.4.1 (audit I081): a mount point longer than the 255-byte column is
+    # refused, not stored as a different, truncated path.
     if (mount_point != 0) {
         if (str_len(mount_point) > 255) { return PATRA_ERR_ROWSZ; }
     }
-    # 2.4.1 (audit I079): the flags are 0 / 1. patra's tokenizer has no
-    # negative literal, so a -1 "true" failed the whole statement.
+    # 2.4.1 (audit I079): the flags are 0 / 1.
     if (read_only != 0) { read_only = 1; }
     if (auto_mount != 0) { auto_mount = 1; }
 
-    # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
-    # destroyed the stored preference while the call still returned 0. Now
-    # UPDATE in place; only when no row matched, INSERT. A failure leaves
-    # the old row and returns patra's code. (Not a transaction: patra_begin
-    # does not nest, so it would commit a caller's own open transaction.)
-    var serial_esc = _sql_escape_str(serial);
-    var mount_point_esc = _sql_escape_str(mount_point);
-    var fs_type_esc = _sql_escape_str(fs_type);
-    var up_sb = str_builder_new();
-    str_builder_add_cstr(up_sb, "UPDATE preferences SET mount_point = '");
-    str_builder_add_str(up_sb, mount_point_esc);
-    str_builder_add_cstr(up_sb, "', read_only = ");
-    str_builder_add_int(up_sb, read_only);
-    str_builder_add_cstr(up_sb, ", fs_type = '");
-    str_builder_add_str(up_sb, fs_type_esc);
-    str_builder_add_cstr(up_sb, "', auto_mount = ");
-    str_builder_add_int(up_sb, auto_mount);
-    str_builder_add_cstr(up_sb, " WHERE serial = '");
-    str_builder_add_str(up_sb, serial_esc);
-    str_builder_add_cstr(up_sb, "'");
-    var up_rc = _db_exec(str_cstr(str_builder_build(up_sb)),
-      "device_db: preferences update failed", 36);
-    if (up_rc != PATRA_OK) { return up_rc; }
-    if (patra_rows_affected(_yukti_db) > 0) { return 0; }
+    # 2.4.1 (audit I080): UPDATE in place; only when no row matched, INSERT.
+    # A failure leaves the old row and returns patra's code. (Not a
+    # transaction: patra_begin does not nest, so it would commit a caller's
+    # own open transaction.) patra_exec_returning reads the affected count
+    # under the same lock as the write.
+    var up = _db_stmt(_YK_Q_PREF_UPDATE);
+    if (up == 0) { return PATRA_ERR_SYNTAX; }
+    _db_bind_str(up, 0, mount_point);
+    patra_bind_int(up, 1, read_only);
+    _db_bind_str(up, 2, fs_type);
+    patra_bind_int(up, 3, auto_mount);
+    _db_bind_str(up, 4, serial);
+    var affected[8];
+    store64(&affected, 0);
+    var up_rc = patra_exec_returning(_yukti_db, up, &affected);
+    _db_done(up, _YK_Q_PREF_UPDATE);
+    if (up_rc != PATRA_OK) {
+        sakshi_warn("device_db: preferences update failed", 36);
+        return up_rc;
+    }
+    if (load64(&affected) > 0) { return 0; }
 
-    # No row yet: insert one
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "INSERT INTO preferences VALUES ('");
-    str_builder_add_str(sb, serial_esc);
-    str_builder_add_cstr(sb, "', '");
-    str_builder_add_str(sb, mount_point_esc);
-    str_builder_add_cstr(sb, "', ");
-    str_builder_add_int(sb, read_only);
-    str_builder_add_cstr(sb, ", '");
-    str_builder_add_str(sb, fs_type_esc);
-    str_builder_add_cstr(sb, "', ");
-    str_builder_add_int(sb, auto_mount);
-    str_builder_add_cstr(sb, ")");
-    var in_rc = _db_exec(str_cstr(str_builder_build(sb)),
-      "device_db: preferences insert failed", 36);
-    if (in_rc != PATRA_OK) { return in_rc; }
-
-    return 0;
+    var ins = _db_stmt(_YK_Q_PREF_INSERT);
+    if (ins == 0) { return PATRA_ERR_SYNTAX; }
+    _db_bind_str(ins, 0, serial);
+    _db_bind_str(ins, 1, mount_point);
+    patra_bind_int(ins, 2, read_only);
+    _db_bind_str(ins, 3, fs_type);
+    patra_bind_int(ins, 4, auto_mount);
+    return _db_run(ins, _YK_Q_PREF_INSERT, "device_db: preferences insert failed", 36);
 }
 
-# Get preference for a device. Returns alloc'd struct or 0.
+enum PreferenceField {
+    PREF_MOUNT_POINT = 0;
+    PREF_READ_ONLY = 8;
+    PREF_FS_TYPE = 16;
+    PREF_AUTO_MOUNT = 24;
+    PREF_SIZE = 32;
+}
+
+# Get preference for a device (by device_db_key). Returns alloc'd struct or
+# 0, and 0 for a 0 or empty key (audit I075).
 # Layout: 32 bytes [mount_point Str, read_only i64, fs_type Str, auto_mount i64]
-pub fn device_db_get_preference(serial) {
+pub fn device_db_get_preference(serial: Str) {
     if (_yukti_db == 0) { return 0; }
+    if (_db_key_ok(serial) == false) { return 0; }
 
-    var serial_esc = _sql_escape_str(serial);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "SELECT mount_point, read_only, ");
-    str_builder_add_cstr(sb, "fs_type, auto_mount ");
-    str_builder_add_cstr(sb, "FROM preferences WHERE serial = '");
-    str_builder_add_str(sb, serial_esc);
-    str_builder_add_cstr(sb, "'");
-
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(sb)));
+    var rs = _db_lookup(_YK_Q_PREF_GET, serial);
     if (rs == 0) { return 0; }
     if (patra_result_count(rs) == 0) {
         patra_result_free(rs);
         return 0;
     }
 
-    # 2.3.8: this used `str_from(patra_result_get_str(...))`, which was wrong
-    # twice over.
-    #
-    #   1. USE-AFTER-FREE. `str_from` does NOT copy — str_from_a stores the
-    #      caller's pointer and a length (`store64(s, cstr)`), nothing more. And
-    #      `patra_result_get_str` returns a raw pointer INTO the result row,
-    #      whose buffer lives inside the `rs` allocation that
-    #      `patra_result_free(rs)` releases three lines later. So every
-    #      preference this function returned pointed at freed memory, and the
-    #      value the caller read back depended on whether anything had reused
-    #      the block yet.
-    #
-    #   2. UNBOUNDED strlen. `str_from` runs `strlen` over a fixed 256-byte
-    #      column with no guaranteed NUL. A field holding exactly
-    #      COL_STR_SZ non-NUL bytes runs the scan off the end of the field,
-    #      through the following columns and past the row.
-    #
-    # Both fixed by using patra's own bounded accessor —
-    # `patra_result_get_str_len` stops at COL_STR_SZ — and then `str_clone`,
-    # which memcpy's into a fresh NUL-terminated buffer the caller owns.
-    var pref = alloc(32);
-    store64(pref, _db_own_str(rs, 0, 0));
-    store64(pref + 8, patra_result_get_int(rs, 0, 1));
-    store64(pref + 16, _db_own_str(rs, 0, 2));
-    store64(pref + 24, patra_result_get_int(rs, 0, 3));
+    # 2.3.8: owned copies (_db_own_str). str_from would keep a pointer into
+    # the result row, which patra_result_free releases below, and its strlen
+    # had no bound over the 256-byte column.
+    var pref = alloc(PREF_SIZE);
+    store64(pref + PREF_MOUNT_POINT, _db_own_str(rs, 0, 0));
+    store64(pref + PREF_READ_ONLY, patra_result_get_int(rs, 0, 1));
+    store64(pref + PREF_FS_TYPE, _db_own_str(rs, 0, 2));
+    store64(pref + PREF_AUTO_MOUNT, patra_result_get_int(rs, 0, 3));
     patra_result_free(rs);
     return pref;
 }
 
 # Preference accessors
-pub fn pref_mount_point(p) { return load64(p); }     # Str: preferred mount point (0 = auto)
-pub fn pref_read_only(p) { return load64(p + 8); }   # 0/1
-pub fn pref_fs_type(p) { return load64(p + 16); }    # Str: filesystem type (0 = auto)
-pub fn pref_auto_mount(p) { return load64(p + 24); } # 0/1: auto-mount on plug
+pub fn pref_mount_point(p) { return load64(p + PREF_MOUNT_POINT); }   # Str: preferred mount point (0 = auto)
+pub fn pref_read_only(p) { return load64(p + PREF_READ_ONLY); }       # 0/1
+pub fn pref_fs_type(p) { return load64(p + PREF_FS_TYPE); }           # Str: filesystem type (0 = auto)
+pub fn pref_auto_mount(p) { return load64(p + PREF_AUTO_MOUNT); }     # 0/1: auto-mount on plug
 
 # ---------------------------------------------------------------------------
 # Queries — device history
 # ---------------------------------------------------------------------------
 
-# Get mount count for a device
-pub fn device_db_mount_count(serial) {
+# Get mount count for a device (by device_db_key); 0 for a 0 or empty key.
+pub fn device_db_mount_count(serial: Str) {
     if (_yukti_db == 0) { return 0; }
+    if (_db_key_ok(serial) == false) { return 0; }
 
-    var serial_esc = _sql_escape_str(serial);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "SELECT mount_count FROM devices WHERE serial = '");
-    str_builder_add_str(sb, serial_esc);
-    str_builder_add_cstr(sb, "'");
-
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(sb)));
+    var rs = _db_lookup(_YK_Q_DEV_MOUNTS, serial);
     if (rs == 0) { return 0; }
     if (patra_result_count(rs) == 0) {
         patra_result_free(rs);
@@ -581,21 +635,17 @@ pub fn device_db_device_count() {
     return count;
 }
 
-# Check if a device has been seen before
-pub fn device_db_is_known(serial) {
-    if (_yukti_db == 0) { return 0; }
+# Check if a device (by device_db_key) has been seen before; 0 for a 0 or
+# empty key.
+pub fn device_db_is_known(serial: Str): bool {
+    if (_yukti_db == 0) { return false; }
+    if (_db_key_ok(serial) == false) { return false; }
 
-    var serial_esc = _sql_escape_str(serial);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "SELECT serial FROM devices WHERE serial = '");
-    str_builder_add_str(sb, serial_esc);
-    str_builder_add_cstr(sb, "'");
-
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(sb)));
-    if (rs == 0) { return 0; }
-    var known = patra_result_count(rs) > 0;
+    var rs = _db_lookup(_YK_Q_DEV_KNOWN, serial);
+    if (rs == 0) { return false; }
+    var rows = patra_result_count(rs);
     patra_result_free(rs);
-    return known;
+    return rows > 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -605,16 +655,13 @@ pub fn device_db_is_known(serial) {
 # hw_id. UPSERT semantics — first call inserts with first_seen =
 # last_seen = now; subsequent calls bump last_seen and refresh the
 # friendly_name + driver fields (the most recently observed
-# display string wins, e.g. if the kernel renames a card on
-# firmware update).
+# display string wins).
 #
-# hw_id stability matters here. yukti_audio_hw_id() anchors on PCI
-# BDF for built-in HDA / discrete sound / GPU HDMI and on
-# vendor:product:serial for USB. Re-plugging the same USB DAC
-# carries history forward; adding a PCIe sound card and reordering
-# ALSA card numbers does NOT corrupt history (the "card2_dev0_p"
-# fallback path is documented as transient — consumers should not
-# rely on it for long-term identity).
+# hw_id stability matters here. yukti_audio_hw_id() anchors on the PCI BDF
+# for built-in HDA / discrete sound / GPU HDMI, on vendor:product plus the
+# serial or the USB port for USB (2.5.0), and on the platform device for
+# SoC audio. See src/audio.cyr's header. The "card2_dev0_p" fallback is
+# transient: consumers should not rely on it for long-term identity.
 # ---------------------------------------------------------------------------
 
 pub fn device_db_record_audio_seen(audio_info) {
@@ -622,75 +669,42 @@ pub fn device_db_record_audio_seen(audio_info) {
     if (audio_info == 0) { return 0; }
 
     var hw_id = yukti_audio_hw_id(audio_info);
-    if (hw_id == 0) { return 0; }
-    var hw_esc = _sql_escape_str(hw_id);
-
+    if (_db_key_ok(hw_id) == false) { return 0; }
     var name = yukti_audio_name(audio_info);
-    if (name == 0) { name = str_from(""); }
     var driver = yukti_audio_driver(audio_info);
-    if (driver == 0) { driver = str_from(""); }
-    var name_esc = _sql_escape_str(name);
-    var driver_esc = _sql_escape_str(driver);
-
-    var direction = yukti_audio_direction(audio_info);
     var card = yukti_audio_card(audio_info);
     var device = yukti_audio_device(audio_info);
-
     var now = clock_epoch_secs();   # epoch secs (chrono; cross-platform — see src/syscalls.cyr)
 
-    # Lookup
-    var qsb = str_builder_new();
-    str_builder_add_cstr(qsb, "SELECT first_seen FROM audio_devices WHERE hw_id = '");
-    str_builder_add_str(qsb, hw_esc);
-    str_builder_add_cstr(qsb, "'");
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(qsb)));
+    var rs = _db_lookup(_YK_Q_AUD_FIRST, hw_id);
     if (rs != 0) {
-        if (patra_result_count(rs) > 0) {
-            patra_result_free(rs);
-            # Update — bump last_seen + refresh display fields
-            var usb = str_builder_new();
-            str_builder_add_cstr(usb, "UPDATE audio_devices SET last_seen = ");
-            str_builder_add_int(usb, now);
-            str_builder_add_cstr(usb, ", friendly_name = '");
-            str_builder_add_str(usb, name_esc);
-            str_builder_add_cstr(usb, "', driver = '");
-            str_builder_add_str(usb, driver_esc);
-            str_builder_add_cstr(usb, "', card = ");
-            str_builder_add_int(usb, card);
-            str_builder_add_cstr(usb, ", device = ");
-            str_builder_add_int(usb, device);
-            str_builder_add_cstr(usb, " WHERE hw_id = '");
-            str_builder_add_str(usb, hw_esc);
-            str_builder_add_cstr(usb, "'");
-            _db_exec(str_cstr(str_builder_build(usb)),
-              "device_db: audio_devices update failed", 38);
-            return 0;
-        }
+        var seen = patra_result_count(rs) > 0;
         patra_result_free(rs);
+        if (seen) {
+            # Update — bump last_seen + refresh display fields
+            var up = _db_stmt(_YK_Q_AUD_UPDATE);
+            if (up == 0) { return PATRA_ERR_SYNTAX; }
+            patra_bind_int(up, 0, now);
+            _db_bind_str(up, 1, name);
+            _db_bind_str(up, 2, driver);
+            patra_bind_int(up, 3, card);
+            patra_bind_int(up, 4, device);
+            _db_bind_str(up, 5, hw_id);
+            return _db_run(up, _YK_Q_AUD_UPDATE, "device_db: audio_devices update failed", 38);
+        }
     }
 
-    # Insert
-    var isb = str_builder_new();
-    str_builder_add_cstr(isb, "INSERT INTO audio_devices VALUES ('");
-    str_builder_add_str(isb, hw_esc);
-    str_builder_add_cstr(isb, "', '");
-    str_builder_add_str(isb, name_esc);
-    str_builder_add_cstr(isb, "', '");
-    str_builder_add_str(isb, driver_esc);
-    str_builder_add_cstr(isb, "', ");
-    str_builder_add_int(isb, direction);
-    str_builder_add_cstr(isb, ", ");
-    str_builder_add_int(isb, card);
-    str_builder_add_cstr(isb, ", ");
-    str_builder_add_int(isb, device);
-    str_builder_add_cstr(isb, ", ");
-    str_builder_add_int(isb, now);
-    str_builder_add_cstr(isb, ", ");
-    str_builder_add_int(isb, now);
-    str_builder_add_cstr(isb, ")");
-    _db_exec(str_cstr(str_builder_build(isb)),
-      "device_db: audio_devices insert failed", 38);
-    return 0;
+    var ins = _db_stmt(_YK_Q_AUD_INSERT);
+    if (ins == 0) { return PATRA_ERR_SYNTAX; }
+    _db_bind_str(ins, 0, hw_id);
+    _db_bind_str(ins, 1, name);
+    _db_bind_str(ins, 2, driver);
+    patra_bind_int(ins, 3, yukti_audio_direction(audio_info));
+    patra_bind_int(ins, 4, card);
+    patra_bind_int(ins, 5, device);
+    patra_bind_int(ins, 6, now);
+    patra_bind_int(ins, 7, now);
+    return _db_run(ins, _YK_Q_AUD_INSERT, "device_db: audio_devices insert failed", 38);
 }
 
 # Total number of audio devices ever seen.
@@ -705,15 +719,10 @@ pub fn device_db_audio_count() {
 
 # Check whether an audio device with the given hw_id has been seen
 # before. Returns 1 / 0.
-pub fn device_db_audio_known(hw_id) {
+pub fn device_db_audio_known(hw_id: Str) {
     if (_yukti_db == 0) { return 0; }
-    if (hw_id == 0) { return 0; }
-    var hw_esc = _sql_escape_str(hw_id);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "SELECT hw_id FROM audio_devices WHERE hw_id = '");
-    str_builder_add_str(sb, hw_esc);
-    str_builder_add_cstr(sb, "'");
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(sb)));
+    if (_db_key_ok(hw_id) == false) { return 0; }
+    var rs = _db_lookup(_YK_Q_AUD_KNOWN, hw_id);
     if (rs == 0) { return 0; }
     var known = patra_result_count(rs) > 0;
     patra_result_free(rs);
@@ -723,15 +732,10 @@ pub fn device_db_audio_known(hw_id) {
 # Return last_seen timestamp for an audio device's hw_id, or 0 if
 # never seen. Useful for "show me devices I haven't plugged in for
 # a while" diagnostics.
-pub fn device_db_audio_last_seen(hw_id) {
+pub fn device_db_audio_last_seen(hw_id: Str) {
     if (_yukti_db == 0) { return 0; }
-    if (hw_id == 0) { return 0; }
-    var hw_esc = _sql_escape_str(hw_id);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "SELECT last_seen FROM audio_devices WHERE hw_id = '");
-    str_builder_add_str(sb, hw_esc);
-    str_builder_add_cstr(sb, "'");
-    var rs = patra_query(_yukti_db, str_cstr(str_builder_build(sb)));
+    if (_db_key_ok(hw_id) == false) { return 0; }
+    var rs = _db_lookup(_YK_Q_AUD_LAST, hw_id);
     if (rs == 0) { return 0; }
     if (patra_result_count(rs) == 0) {
         patra_result_free(rs);

@@ -1,4 +1,4 @@
-# Threat Model — Yukti (Cyrius era, 2.4.1)
+# Threat Model — Yukti (Cyrius era, 2.5.0)
 
 Yukti is a device-abstraction library. It reads kernel surfaces
 (sysfs, `/proc/mounts`, netlink uevents, CDROM ioctls, raw block
@@ -50,8 +50,18 @@ Yukti explicitly does **not** trust:
   them dereferences a missing / zero value without a null check.
 - Netlink uevent messages — parsed null-separated with `ACTION`
   and `DEVPATH` required; parser discards malformed messages with
-  a `sakshi_warn`. The monitor verifies `nl_pid == 0` (kernel
-  origin) on every packet.
+  a `sakshi_warn`. Since 2.5.0 (audit I198) the monitor reads udevd's
+  group (2) by default, the kernel's (1) on request, and takes a message
+  only when it arrived whole, to the group it bound (not as unicast to its
+  port), with `SCM_CREDENTIALS` saying uid 0; plus `nl_pid == 0` for the
+  kernel group, and for the udev group the libudev header (prefix, magic,
+  a properties offset and length inside the message).
+- udevd's database records (`/run/udev/data/b<MAJ>:<MIN>`, read by
+  enumeration since 2.5.0) — written by udevd as root, but a record can be a
+  previous device's: one whose `disk/by-diskseq/` link names another
+  sequence is refused. A record never supplies a key the kernel's uevent
+  carries and never overrides a sysfs value, and only the real `/sys` reads
+  it.
 - Raw disk sectors for MBR / GPT — the GPT header and entry array are
   checked as the kernel's efi.c checks them (all 8 signature bytes,
   HeaderSize, both CRC32s, MyLBA, usable range; the backup header as the
@@ -64,8 +74,14 @@ Yukti explicitly does **not** trust:
 - Filesystem-type strings — case-insensitive compare against a
   fixed set of 17 known types; no allocation for known variants.
 - USB descriptor fields (`ID_SERIAL`, `ID_VENDOR`, `ID_MODEL`,
-  `ID_FS_LABEL`) — these flow into mount paths and the device DB
-  and must never be interpolated into SQL unescaped.
+  `ID_FS_LABEL`) — these flow into mount paths and the device DB. Since
+  2.5.0 the device DB binds every value (prepared statements), so no
+  value is ever parsed as SQL; a USB audio serial is `%XX`-escaped before
+  it becomes part of a key.
+- `/proc/asound/cards` — a USB device names itself and the kernel prints
+  the name unfiltered. A card header is taken only in the kernel's exact
+  layout, with a printable driver, and an index seen twice reports no
+  driver (2.5.0).
 
 ## Attack Surface
 
@@ -73,22 +89,22 @@ Yukti explicitly does **not** trust:
 |-------------------|-----------------------------------------------|-------------------------------------------------------------------------------------------------------|
 | `storage` (mount) | Mounting over system directories              | `_is_forbidden_mount` prefix-matches `/` `/bin` `/sbin` `/lib` `/lib64` `/usr` `/etc` `/boot` `/sys` `/proc` `/dev` `/root` `/var` `/home` `/srv` `/opt` |
 | `storage` (mount) | Path traversal via `..` / `//`                | `_path_has_traversal` rejects both in `validate_mount_point`                                          |
-| `storage` / `network` (mount) | Symlink TOCTOU (CVE-2026-27456 class) | `_mount_target_check`: `newfstatat(AT_SYMLINK_NOFOLLOW)` after `mkdir` — refuses a symlinked or non-directory target; `storage_mount` and (since 2.3.16) `network_mount` |
+| `storage` / `network` (mount) | Symlink TOCTOU (CVE-2026-27456 class) | The target is pinned (2.4.1, audit I163): the parent is opened component by component with `O_NOFOLLOW`, the leaf made and opened relative to it, and mount(2) / umount2(2) get `/proc/self/fd/<fd>`. A symlinked component or a non-directory target is refused; `storage_mount`, `network_mount`, `storage_unmount` |
 | `storage` (mount) | FS-type auto-detect probing                   | Bounded list of 10 known types; stops on first success                                                |
 | `storage` (unmount) | Unmounting arbitrary paths                  | Caller-supplied path; consumers are expected to restrict what they unmount. The post-unmount `rmdir` runs only for a path under `/run/media/` with no `..` / `//` (`_unmount_rmdir_allowed`, 2.3.16) |
 | `storage` (eject) | Sysfs write to crafted device name           | `base_name` validated as `[a-zA-Z0-9_-]{1,32}` before composing `/sys/block/<name>/device/delete`     |
-| `storage` (/proc/mounts) | Crafted mount entries                 | Chunked read up to 1 MB; octal unescape handles `\NNN` only; unknown escapes pass through             |
+| `storage` (/proc/mounts) | Crafted mount entries                 | Streamed in 64 KiB chunks, no total cap (2.4.1); a block device matched by major:minor in mountinfo; octal unescape handles `\NNN` only; unknown escapes pass through |
 | `storage` (labels)| Pathological USB label bloats mount path      | Sanitized label capped at 64 chars in `default_mount_point`                                           |
 | `optical` (ioctl) | Privilege escalation via crafted disc         | All ioctls use `O_RDONLY \| O_NONBLOCK`; EPERM/EACCES mapped to `PermissionDenied`                    |
 | `optical` (TOC)   | Malformed TOC, overflow on track lengths      | Track count bounded by `CDROMREADTOCHDR`; length + leadout_lba clamped to 128 M sectors               |
-| `udev` (netlink)  | Spoofed uevents (CVE-2009-1185 class)         | Socket bound to kernel group 1; `recvfrom` reads src_addr and drops messages with `nl_pid != 0`      |
+| `udev` (netlink)  | Spoofed uevents (CVE-2009-1185 class)         | `SO_PASSCRED` + `recvmsg`: a message is taken only whole, multicast to the bound group, with uid-0 `SCM_CREDENTIALS`; kernel group also `nl_pid == 0`, udev group also the libudev header (2.5.0). Without `CAP_NET_ADMIN` the kernel refuses any explicit destination on this family, unicast included |
 | `udev` (parse_uevent) | Malformed uevent buffer                  | Null-byte split; `ACTION`/`DEVPATH` required; fuzzed (`fuzz/fuzz_parse_uevent.fcyr`)                 |
 | `udev` (sysfs)    | Path traversal via device name                | Attributes read under a fixed `/sys` root; `_is_sysfs_path` gate on `trigger_device` / `query_device`|
 | `udev_rules`      | Command injection via crafted syspath         | `exec_vec` with absolute `/usr/bin/udevadm` + one argv element per token; sysfs-prefix gate          |
-| `device`          | USB fields reflected into paths / DB          | Sanitized before mount path composition; `_sql_escape_str` before every patra SQL interpolation      |
+| `device`          | USB fields reflected into paths / DB          | Sanitized before mount path composition; bound, never interpolated, in every patra statement (2.5.0) |
 | `partition`       | GPT stack overflow via crafted `entry_size`   | `read_partition_table` rejects `entry_size != 128`; `num_entries` clamped at 128; fuzzed (`fuzz/fuzz_partition_table.fcyr`) |
 | `partition`       | MBR out-of-bounds reads                       | Fixed 4 primary entries × 16-byte stride over sector 0                                                |
-| `device_db`       | SQL injection via USB metadata                | Every user-influenced field routed through `_sql_escape_str` before patra concat                     |
+| `device_db`       | SQL injection via USB metadata                | Prepared statements: every value bound with `patra_bind_text` / `patra_bind_int`, never parsed as SQL (2.5.0; escaped with `_sql_escape_str` before) |
 | `linux`           | Stale device info                             | `refresh()` re-enumerates from sysfs; `enumerate()` clears cache                                      |
 | `event`           | Unbounded listener dispatch                   | Consumer controls listener count; class-based filtering                                               |
 | `network`         | SMB credential injection into the mount data  | The cifs data is one `,`-separated list parsed as root: `,` `=` NUL refused in the username, `,` NUL in the password (not `,,`-escaped — SELinux splits on single commas first); refused before `mkdir` / `mount(2)` (2.3.16). Never logged by sakshi at `info` level |
@@ -109,7 +125,7 @@ surfaces that matter:
    to go out of scope (26 sites), `sys_write`/`sys_exit` on stdout and
    stderr in `main.cyr`, `xmkdir`/`xrmdir` on mount points where
    `EEXIST`/`ENOENT` is the expected case, and the best-effort
-   `SO_RCVBUF` hint (`_yk_setsockopt`) in `udev_monitor_with_filter`. The
+   `SO_RCVBUF` hint (`sys_setsockopt`) in `udev_monitor_with_source`. The
    file-descriptor writes that decide something (`write_rule`'s rule body,
    `storage_eject`'s sysfs `delete`) have been checked since 2.3.2; a short
    write there is an error.
@@ -139,7 +155,7 @@ surfaces that matter:
 | Eject (optical, CDROMEJECT)  | Root or device group membership           |
 | Eject (USB sysfs)            | Root (sysfs write requires uid=0)         |
 | Tray control / TOC           | Root or device group membership           |
-| Udev monitor (netlink group 1) | Normally none on modern kernels; `CAP_NET_ADMIN` required on some older kernels |
+| Udev monitor (netlink group 2, or 1) | None: the uevent family allows unprivileged receive. Sending to it, unicast included, needs `CAP_NET_ADMIN` |
 
 ## Supply Chain
 
@@ -187,25 +203,18 @@ surfaces that matter:
 
 ## Known Gaps
 
-- **No mount point canonicalisation.** We reject `..`, `//`, `.`
-  components and a trailing `/` (the last two since 2.4.1: `/./etc`
-  passed the denylist, and a trailing slash made the final-component
-  `lstat` follow a symlink). We do not resolve symlinks in the parent
-  path before `validate_mount_point`, so an ancestor symlink bypasses
-  the denylist and the guard without any race (2026-12-06 audit I163;
-  the `/proc/self/fd` pin is on the roadmap). A caller who constructs
-  the mount target from attacker-controlled components must
-  pre-canonicalise or live with the TOCTOU guard at `newfstatat` time.
-- **No `open_tree`/`move_mount` path.** Linux 5.2+ offers
-  `open_tree(2)` + `move_mount(2)` for atomic fd-based mount
-  target pinning. We use the older `mount(2)` + `newfstatat`
-  pair; a determined attacker with write access to the mount
-  parent can still race the stat and the mount, though the
-  window is small.
-- **Patra is not prepared-statement-capable.** We escape strings
-  defensively (`_sql_escape_str`) but the surface-area argument
-  is weaker than parameterised queries. If patra grows a
-  `patra_bind_*` API, we should switch.
+- **Mount targets must already be canonical.** We reject `..`, `//`, `.`
+  components and a trailing `/` (the last two since 2.4.1), and since
+  2.4.1 (audit I163) the target is pinned: `storage_mount`,
+  `network_mount` and `storage_unmount` refuse a path with a symlinked
+  component, and mount(2) reaches the target through `/proc/self/fd`. We
+  do not resolve a symlink for the caller: a caller building the target
+  from untrusted components gets a refusal, not a rewritten path.
+- **The pin needs `/proc`.** Linux 5.2+'s `open_tree(2)` +
+  `move_mount(2)` would pin the target without it, but cyrius 6.7.18 wraps
+  none of the fd-based mount API (filed upstream as
+  `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). With no
+  `/proc` mounted, every mount is refused.
 - **No `lib/` dep audit gate.** First-party deps are tag-pinned
   in `cyrius.cyml` and SHA-locked in `cyrius.lock`, but we do
   not re-audit sakshi or patra on the yukti cadence. Each

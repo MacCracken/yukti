@@ -30,8 +30,13 @@
 #   - agnos has the real syscall: call through to it (mkdir, statfs,
 #     lstat).
 #   - agnos lacks the call, or only has a stub that returns 0: fail
-#     closed with -ENOSYS (mount, umount2, the socket family).
-#     Fabricating success is the one outcome never acceptable.
+#     closed with -ENOSYS (mount, umount2). Fabricating success is the
+#     one outcome never acceptable.
+#
+# The socket family had bridges from 2.3.12 to 2.4.1. The agnos peer has
+# declined netlink, setsockopt and recvfrom itself since cyrius 6.6.17, so
+# 2.5.0 (audit I176) calls the stdlib wrappers directly, as 2.3.17 did for
+# ioctl and ppoll. recvmsg keeps a bridge: Windows has no sys_recvmsg.
 #
 # Before 2.3.12 the fail-closed half was a band of fake `SYS_*`
 # numbers (9001-9010) handed to raw `syscall()`. That band is retired.
@@ -218,59 +223,15 @@ fn _yk_lstat(path, buf): i64 {
     #endif
 }
 
-# ---------------------------------------------------------------------------
-# socket-family bridges (yukti 2.3.12)
-# ---------------------------------------------------------------------------
-# Each one fails closed on agnos. The callers are the netlink-monitor and
-# network-probe paths, and agnos never reaches them at runtime: vani, the
-# sole agnos consumer, drives only `yukti_audio_*`. Each Linux arm is the
-# stdlib wrapper with the same arguments, so it issues the same syscall the
-# raw `syscall(SYS_*, …)` call did. The agnos peer has defined these
-# wrappers itself since cyrius 6.6.17 (socket / bind / connect for TCP over
-# its tagged-fd adapter, setsockopt / recvfrom declining with -38); the
-# bridges keep yukti's agnos answer -ENOSYS for every one.
-fn _yk_socket(domain, type, protocol): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
+# recvmsg (2.5.0, audit I198): the udev monitor reads the sender's
+# SCM_CREDENTIALS. The stdlib wraps it in syscalls_linux_common.cyr and the
+# agnos peer only, so the other targets decline here, as _yk_open_dir does.
+fn _yk_recvmsg(fd, msghdr, flags): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_recvmsg(fd, msghdr, flags);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
     return 0 - YK_ENOSYS;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_socket(domain, type, protocol);
-    #endif
-}
-
-fn _yk_bind(fd, addr, addrlen): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - YK_ENOSYS;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_bind(fd, addr, addrlen);
-    #endif
-}
-
-fn _yk_connect(fd, addr, addrlen): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - YK_ENOSYS;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_connect(fd, addr, addrlen);
-    #endif
-}
-
-fn _yk_setsockopt(fd, level, optname, val, vallen): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - YK_ENOSYS;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_setsockopt(fd, level, optname, val, vallen);
-    #endif
-}
-
-fn _yk_recvfrom(fd, buf, len, flags, srcaddr, srcaddrlen): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - YK_ENOSYS;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_recvfrom(fd, buf, len, flags, srcaddr, srcaddrlen);
     #endif
 }
 

@@ -24,7 +24,13 @@ enum UdevEventField {
     UE_SIZE = 48;
 }
 
-pub fn udev_event_new(action, sys_path, dev_path, subsystem, dev_type, props) {
+pub fn udev_event_new(action: Str, sys_path: Str, dev_path: Str, subsystem: Str, dev_type: Str, props) {
+    # 2.5.0 (audit I235): 0 for a 0 action, sys_path or subsystem, which
+    # classification and conversion read unconditionally. dev_path, dev_type
+    # and props may be 0.
+    if (action == 0) { return 0; }
+    if (sys_path == 0) { return 0; }
+    if (subsystem == 0) { return 0; }
     # Freelist-backed — udev monitor churns these per hotplug event.
     var e = fl_alloc(UE_SIZE);
     store64(e + UE_ACTION, action);
@@ -49,19 +55,19 @@ pub fn ue_subsystem(e) { return load64(e + UE_SUBSYSTEM); }
 pub fn ue_dev_type(e) { return load64(e + UE_DEV_TYPE); }
 pub fn ue_properties(e) { return load64(e + UE_PROPERTIES); }
 
-pub fn udev_event_is_add(e) {
-    return str_eq_cstr(ue_action(e), "add");
+pub fn udev_event_is_add(e): bool {
+    return str_eq_cstr(ue_action(e), "add") != 0;
 }
 
-pub fn udev_event_is_remove(e) {
-    return str_eq_cstr(ue_action(e), "remove");
+pub fn udev_event_is_remove(e): bool {
+    return str_eq_cstr(ue_action(e), "remove") != 0;
 }
 
-pub fn udev_event_is_change(e) {
-    return str_eq_cstr(ue_action(e), "change");
+pub fn udev_event_is_change(e): bool {
+    return str_eq_cstr(ue_action(e), "change") != 0;
 }
 
-pub fn udev_event_property(e, key_cstr) {
+pub fn udev_event_property(e, key_cstr: cstring) {
     var props = ue_properties(e);
     if (props == 0) { return 0; }
     return map_get(props, key_cstr);
@@ -282,23 +288,32 @@ pub fn extract_capabilities(event, class) {
     return caps;
 }
 
-# Classify and extract capabilities in one call
+# Classify and extract capabilities in one call: a 16-byte result, read
+# with ce_class / ce_caps (2.5.0, audit I150: it had no accessors).
+enum ClassifyResultField {
+    CE_CLASS = 0;
+    CE_CAPS = 8;
+    CE_SIZE = 16;
+}
+
 pub fn classify_and_extract(event) {
     var class = classify_device(event);
     var caps = extract_capabilities(event, class);
-    # Return packed: class in low bits, caps shifted
-    # Actually, we return two values via a small struct
-    var result = alloc(16);
-    store64(result, class);
-    store64(result + 8, caps);
+    var result = alloc(CE_SIZE);
+    store64(result + CE_CLASS, class);
+    store64(result + CE_CAPS, caps);
     return result;
 }
+
+pub fn ce_class(r) { return load64(r + CE_CLASS); }
+pub fn ce_caps(r) { return load64(r + CE_CAPS); }
 
 # ---------------------------------------------------------------------------
 # device_info_from_udev — build DeviceInfo from a UdevEvent
 # ---------------------------------------------------------------------------
 
 pub fn device_info_from_udev(event): Result {
+    if (event == 0) { return err_udev(str_from("no event")); }
     var dev_path = ue_dev_path(event);
     if (dev_path == 0) {
         return err_udev(str_from("no dev_path in event"));
@@ -415,10 +430,138 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
 }
 
 # ---------------------------------------------------------------------------
+# _udev_db_merge — udevd's record for an enumerated device (2.5.0)
+# ---------------------------------------------------------------------------
+#
+# 2.5.0 (audit I185). Enumeration builds its events from sysfs, which has
+# no filesystem label, type or UUID, no ATA or USB serial and no partition
+# table type. Those come from udevd (blkid, ata_id, usb_id), which keeps
+# them in one record per device, <db_dir>/b<MAJ>:<MIN>, as "E:KEY=VALUE"
+# lines. This copies them into the synthetic event's properties.
+#
+# - A key sysfs already set keeps its value. Kernel facts stay first: a SAT
+#   USB enclosure's record says ID_BUS=ata, and its class still comes from
+#   the usb<N> path, which classify_device checks before ID_BUS.
+# - A key the kernel's own uevent carries (MAJOR, DEVNAME, ...) is never
+#   taken from a record: _yk_block_kernel_class reads MAJOR.
+# - A record left by a previous device is refused. Since Linux 5.15 each
+#   disk has a diskseq that is never reused, and udevd links it as
+#   disk/by-diskseq/<seq> (a partition: <seq>-part<N>). A record whose
+#   link names another sequence belongs to the device that held this
+#   major:minor before, whose remove udevd has not processed yet. A record
+#   with no such link (systemd < 250) cannot be checked and is used.
+# - A record of 16 KiB or more is refused whole: it cannot be checked.
+#
+# Returns the number of properties added, or -1 when the record was
+# refused. No record (no udevd, agnos, a mock root) adds 0.
+
+# True for a key the kernel's uevent carries itself.
+fn _udev_db_kernel_key(p, n): bool {
+    if (_yk_bytes_eq_cstr(p, n, "ACTION")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "DEVPATH")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "SUBSYSTEM")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "DEVTYPE")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "DEVNAME")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "MAJOR")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "MINOR")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "SEQNUM")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "DISKSEQ")) { return true; }
+    if (_yk_bytes_eq_cstr(p, n, "PARTN")) { return true; }
+    return false;
+}
+
+# True when the record rec[0, n) is for the disk whose diskseq is seq (a
+# Str), or has no disk/by-diskseq/ link to tell. seq 0: nothing to check.
+fn _udev_db_seq_ok(rec, n, seq): bool {
+    if (seq == 0) { return true; }
+    var sd = str_data(seq);
+    var sn = str_len(seq);
+    var seen = 0;
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } elif (load8(rec + i) == 10) { eol = 1; }
+        if (eol == 1) {
+            var p = rec + start;
+            var len = i - start;
+            # "S:disk/by-diskseq/" is 18 bytes.
+            if (len > 18) {
+                if (memeq(p, "S:disk/by-diskseq/", 18)) {
+                    seen = 1;
+                    var v = p + 18;
+                    var vn = len - 18;
+                    if (vn >= sn) {
+                        if (memeq(v, sd, sn)) {
+                            if (vn == sn) { return true; }
+                            # '-' of a partition's "<seq>-part<N>"
+                            if (load8(v + sn) == 45) { return true; }
+                        }
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+    if (seen == 1) { return false; }
+    return true;
+}
+
+fn _udev_db_merge(props, db_path, seq): i64 {
+    var rec[16384];
+    var n = file_read_all(str_cstr(db_path), &rec, 16384);
+    if (n <= 0) { return 0; }
+    if (n >= 16384) {
+        sakshi_warn("udev db: record too large, skipped", 34);
+        return 0 - 1;
+    }
+    var base = &rec;
+    if (_udev_db_seq_ok(base, n, seq) == false) {
+        sakshi_warn("udev db: stale record skipped", 29);
+        return 0 - 1;
+    }
+    var added = 0;
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } elif (load8(base + i) == 10) { eol = 1; }
+        if (eol == 1) {
+            var p = base + start;
+            var len = i - start;
+            # "E:KEY=VALUE" with a key and a value
+            if (len > 4) {
+                if (memeq(p, "E:", 2)) {
+                    var kv = p + 2;
+                    var kvn = len - 2;
+                    var eq = _yk_index_byte(kv, kvn, 61);   # '='
+                    if (eq > 0) {
+                        if (eq + 1 < kvn) {
+                            if (_udev_db_kernel_key(kv, eq) == false) {
+                                store8(kv + eq, 0);   # the key ends here
+                                if (map_get(props, kv) == 0) {
+                                    # One copy, "KEY\0VALUE\0": the map keeps
+                                    # the key pointer and the value's header.
+                                    var copy = alloc(kvn + 1);
+                                    memcpy(copy, kv, kvn);
+                                    store8(copy + kvn, 0);
+                                    map_set(props, copy, str_new(copy + eq + 1, kvn - eq - 1));
+                                    added = added + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return added;
+}
+
+# ---------------------------------------------------------------------------
 # enumerate_block_devices — list /sys/block/ entries
 # ---------------------------------------------------------------------------
 
-pub fn enumerate_block_devices(sysfs_root) {
+pub fn enumerate_block_devices(sysfs_root: Str) {
     var sb = str_builder_new();
     str_builder_add_str(sb, sysfs_root);
     str_builder_add_cstr(sb, "/block");
@@ -449,7 +592,7 @@ fn _yk_resolve_block_link(sys_path): i64 {
 # build_device_info_from_sysfs — construct DeviceInfo from sysfs attributes
 # ---------------------------------------------------------------------------
 
-fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i64 {
+fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath, db_dir): i64 {
     var props = map_new();
 
     # 2.4.1: the resolved /devices/ path, so classify_device can see the
@@ -509,6 +652,21 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
         if (pid != 0) { map_set(props, "ID_MODEL_ID", pid); }
     }
 
+    # 2.5.0 (audit I185): udevd's record adds what sysfs does not carry
+    # (filesystem label and type, an ATA or USB serial). See _udev_db_merge.
+    var majmin = _read_sysfs_attr(sys_path, "dev");
+    if (db_dir != 0) {
+        if (_yk_majmin_ok(majmin)) {
+            var seq_attr = "diskseq";
+            if (is_disk == 0) { seq_attr = "../diskseq"; }
+            var db_sb = str_builder_new();
+            str_builder_add_cstr(db_sb, db_dir);
+            str_builder_add_cstr(db_sb, "/b");
+            str_builder_add_str(db_sb, majmin);
+            _udev_db_merge(props, str_builder_build(db_sb), _read_sysfs_attr(sys_path, seq_attr));
+        }
+    }
+
     # Build dev_path: /dev/<dev_name>
     var dp_sb = str_builder_new();
     str_builder_add_cstr(dp_sb, "/dev/");
@@ -547,7 +705,6 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
     # /proc/mounts once per disk and partition and keep it on the bump heap
     # (audit I188).
     var mp = 0;
-    var majmin = _read_sysfs_attr(sys_path, "dev");
     if (_yk_majmin_ok(majmin)) {
         mp = _mountinfo_scan("/proc/self/mountinfo", majmin, str_cstr(dev_path), 0);
     } else {
@@ -565,7 +722,17 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
 # enumerate_devices — enumerate all block devices under sysfs_root
 # ---------------------------------------------------------------------------
 
-pub fn enumerate_devices(sysfs_root): Result {
+pub fn enumerate_devices(sysfs_root: Str): Result {
+    # 2.5.0 (audit I185): udevd's database is read only for the real /sys.
+    # Under any other root (a mock tree, a copy) the host's record for the
+    # same major:minor would describe another device.
+    var db_dir = 0;
+    if (str_eq_cstr(sysfs_root, "/sys")) { db_dir = "/run/udev/data"; }
+    return _enumerate_devices_db(sysfs_root, db_dir);
+}
+
+# enumerate_devices, merging udevd's records from db_dir (a cstr; 0: none).
+fn _enumerate_devices_db(sysfs_root, db_dir): Result {
     var sb = str_builder_new();
     str_builder_add_str(sb, sysfs_root);
     str_builder_add_cstr(sb, "/block");
@@ -605,7 +772,7 @@ pub fn enumerate_devices(sysfs_root): Result {
         var sys_path = str_builder_build(path_sb);
 
         var devpath = _yk_resolve_block_link(sys_path);
-        var info = _build_device_info_from_sysfs(sys_path, dev_name, "disk", devpath);
+        var info = _build_device_info_from_sysfs(sys_path, dev_name, "disk", devpath, db_dir);
         if (info != 0) {
             di_set_detected_at(info, now);
             vec_push(devices, info);
@@ -657,7 +824,7 @@ pub fn enumerate_devices(sysfs_root): Result {
                             part_devpath = str_builder_build(pd_sb);
                         }
                         var part_info = _build_device_info_from_sysfs(
-                          part_path, part_name, "partition", part_devpath);
+                          part_path, part_name, "partition", part_devpath, db_dir);
                         if (part_info != 0) {
                             di_set_detected_at(part_info, now);
                             vec_push(devices, part_info);
@@ -821,6 +988,9 @@ fn _udev_is_media_change(uevent): bool {
 }
 
 pub fn udev_event_to_device_event(uevent) {
+    # 2.5.0 (audit I227 / I235): parse_uevent's 0 ("not a uevent") is the
+    # natural next argument; it crashed here.
+    if (uevent == 0) { return 0; }
     var action = ue_action(uevent);
     var kind = 0 - 1;
 
@@ -843,7 +1013,7 @@ pub fn udev_event_to_device_event(uevent) {
     if (dev_path == 0) { return 0; }
 
     var ce = classify_and_extract(uevent);
-    var class = load64(ce);
+    var class = ce_class(ce);
 
     # Build device ID
     var subsys = ue_subsystem(uevent);
@@ -863,7 +1033,7 @@ pub fn udev_event_to_device_event(uevent) {
 
     # Attach info for non-remove events
     if (udev_event_is_remove(uevent) == 0) {
-        var info_r_tag, info_r = _device_info_from_udev_cls(uevent, class, load64(ce + 8));
+        var info_r_tag, info_r = _device_info_from_udev_cls(uevent, class, ce_caps(ce));
         if (is_ok(info_r_tag)) {
             # 2.4.1 (audit I061): detected_at was never set, so every device
             # read as detected at the epoch. The event's own stamp: no extra
@@ -878,11 +1048,35 @@ pub fn udev_event_to_device_event(uevent) {
 
 # ---------------------------------------------------------------------------
 # UdevMonitor — netlink-based udev monitor
-# Layout: 24 bytes
+# Layout: 32 bytes
 #   0: socket_fd
 #   8: running (0/1)
 #  16: filter (vec of DeviceClass values, 0 = no filter)
+#  24: source (UDEV_MONITOR_UDEV or UDEV_MONITOR_KERNEL; 2.5.0)
 # ---------------------------------------------------------------------------
+
+enum UdevMonitorField {
+    UM_FD = 0;
+    UM_RUNNING = 8;
+    UM_FILTER = 16;
+    UM_SOURCE = 24;
+    UM_SIZE = 32;
+}
+
+# Where a monitor's events come from: the netlink multicast group it binds
+# (2.5.0, audit I198).
+#   UDEV_MONITOR_UDEV   — udevd's events, sent after its rules ran: the device
+#                         node exists with its permissions, and the event
+#                         carries udevd's properties (ID_BUS, ID_FS_TYPE,
+#                         ID_FS_LABEL, ID_SERIAL_SHORT, ...). What libudev's
+#                         monitors read. The default.
+#   UDEV_MONITOR_KERNEL — the kernel's own uevents, sent before udevd runs:
+#                         ACTION / DEVPATH / SUBSYSTEM / MAJOR / MINOR /
+#                         DEVNAME / DEVTYPE only. For a system with no udevd.
+enum UdevMonitorSource {
+    UDEV_MONITOR_KERNEL = 1;
+    UDEV_MONITOR_UDEV = 2;
+}
 
 # Private names (2.3.13): plain SOCK_DGRAM / SOL_SOCKET are the stdlib net
 # module's globals, and its Darwin SOL_SOCKET is 0xFFFF, not 1. A redeclaration
@@ -895,19 +1089,35 @@ enum NetlinkConst {
     _YK_SOL_SOCKET = 1;
     _YK_SO_RCVBUF = 8;
     _YK_RECV_BUF_SIZE = 262144;
+    _YK_SO_PASSCRED = 16;
+    _YK_SCM_CREDENTIALS = 2;
+    _YK_MSG_CTRUNC = 8;
+    _YK_MSG_TRUNC = 32;
+    _YK_NL_MSG_BUF = 8192;
 }
-# socket/bind/setsockopt/recvfrom go through the _yk_* bridges in
-# src/syscalls.cyr: stdlib wrappers on Linux, fail-closed on agnos (2.3.12;
-# raw syscall(SYS_*, …) before that, hardcoded x86_64 numbers pre-2.1.4).
-# ppoll is the stdlib's sys_ppoll. CHANGELOG [2.3.17]
+# socket / bind / setsockopt are the stdlib wrappers (2.5.0, audit I176; the
+# agnos peer declines netlink itself), recvmsg is src/syscalls.cyr's
+# _yk_recvmsg, and ppoll is sys_ppoll. CHANGELOG [2.3.17] [2.5.0]
 
 pub fn udev_monitor_new(): Result {
     return udev_monitor_with_filter(0);
 }
 
+# 2.5.0 (audit I198): udevd's events (UDEV_MONITOR_UDEV). Through 2.4.1 this
+# bound the kernel group, whose events carry none of udevd's properties.
 pub fn udev_monitor_with_filter(filter_vec): Result {
+    return udev_monitor_with_source(filter_vec, UDEV_MONITOR_UDEV);
+}
+
+# A monitor on `source`: UDEV_MONITOR_UDEV or UDEV_MONITOR_KERNEL.
+pub fn udev_monitor_with_source(filter_vec, source): Result {
+    if (source != UDEV_MONITOR_UDEV) {
+        if (source != UDEV_MONITOR_KERNEL) {
+            return err_udev_socket(str_from("unknown udev monitor source"));
+        }
+    }
     # Create netlink socket
-    var fd = _yk_socket(_YK_AF_NETLINK, _YK_SOCK_DGRAM | _YK_SOCK_CLOEXEC, _YK_NETLINK_KOBJECT_UEVENT);
+    var fd = sys_socket(_YK_AF_NETLINK, _YK_SOCK_DGRAM | _YK_SOCK_CLOEXEC, _YK_NETLINK_KOBJECT_UEVENT);
     if (fd < 0) {
         var sb = str_builder_new();
         str_builder_add_cstr(sb, "socket() failed: errno ");
@@ -915,32 +1125,119 @@ pub fn udev_monitor_with_filter(filter_vec): Result {
         return err_udev_socket(str_builder_build(sb));
     }
 
-    # Bind to multicast group 1
+    # Bind to the source's multicast group (its value is the group bit).
     # struct sockaddr_nl: { u16 family, u16 pad, u32 pid, u32 groups }
     var addr[12];
     store16(&addr, _YK_AF_NETLINK);
     store16(&addr + 2, 0);
     store32(&addr + 4, 0);
-    store32(&addr + 8, 1);
+    store32(&addr + 8, source);
 
-    var rc = _yk_bind(fd, &addr, 12);
+    var rc = sys_bind(fd, &addr, 12);
     if (rc < 0) {
         sys_close(fd);
         return err_udev_socket(str_from("bind() failed"));
     }
 
+    # SO_PASSCRED: the kernel attaches the sender's credentials to every
+    # message, and the poll accepts only uid 0 (see _udev_msg_trusted).
+    # Without them every message would be refused, so a failure here fails.
+    var one[4];
+    store32(&one, 1);
+    if (sys_setsockopt(fd, _YK_SOL_SOCKET, _YK_SO_PASSCRED, &one, 4) < 0) {
+        sys_close(fd);
+        return err_udev_socket(str_from("setsockopt(SO_PASSCRED) failed"));
+    }
+
     # Set receive buffer size
     var bufsize[4];
     store32(&bufsize, _YK_RECV_BUF_SIZE);
-    _yk_setsockopt(fd, _YK_SOL_SOCKET, _YK_SO_RCVBUF, &bufsize, 4);
+    sys_setsockopt(fd, _YK_SOL_SOCKET, _YK_SO_RCVBUF, &bufsize, 4);
 
-    var mon = alloc(24);
-    store64(mon, fd);
-    store64(mon + 8, 1);
-    store64(mon + 16, filter_vec);
+    var mon = alloc(UM_SIZE);
+    store64(mon + UM_FD, fd);
+    store64(mon + UM_RUNNING, 1);
+    store64(mon + UM_FILTER, filter_vec);
+    store64(mon + UM_SOURCE, source);
 
     sakshi_info("udev monitor created", 20);
     return Ok(mon);
+}
+
+pub fn udev_monitor_source(mon) { return load64(mon + UM_SOURCE); }
+
+# ---------------------------------------------------------------------------
+# Who sent a netlink message, and where its uevent is (2.5.0, audit I198)
+# ---------------------------------------------------------------------------
+#
+# The checks sd-device's monitor makes. Through 2.4.1 the only one was the
+# kernel group's nl_pid == 0.
+#   - The datagram and its control data arrived whole (no MSG_TRUNC /
+#     MSG_CTRUNC).
+#   - It came to the multicast group the monitor bound. Any process can send
+#     a unicast message to the monitor's port; only CAP_NET_ADMIN can send to
+#     a uevent group.
+#   - Its SCM_CREDENTIALS say uid 0. A process cannot claim another uid in
+#     them. A message with no credentials is refused.
+#   - Kernel group: nl_pid is 0, the kernel's port.
+#   - Udev group: the libudev header. "libudev\0" (8 bytes), the magic
+#     0xfeedcafe in network order at +8, then in host order the header size
+#     (+12), the properties' offset (+16) and length (+20). The properties
+#     are NUL-separated KEY=VALUE strings with no ACTION@DEVPATH line.
+
+# The uid in the SCM_CREDENTIALS control message in ctl[0, clen), or -1.
+# cmsghdr { u64 len; i32 level; i32 type } then ucred { pid, uid, gid }.
+fn _udev_cred_uid(ctl, clen): i64 {
+    var off = 0;
+    while (off + 16 <= clen) {
+        var len = load64(ctl + off);
+        if (len < 16) { return 0 - 1; }
+        if (len > clen - off) { return 0 - 1; }
+        if (load32(ctl + off + 8) == _YK_SOL_SOCKET) {
+            if (load32(ctl + off + 12) == _YK_SCM_CREDENTIALS) {
+                if (len >= 28) { return load32(ctl + off + 20); }
+                return 0 - 1;
+            }
+        }
+        off = off + ((len + 7) & (0 - 8));
+    }
+    return 0 - 1;
+}
+
+# Did the message come from a sender this monitor trusts? src is the
+# sockaddr_nl recvmsg filled in, flags its msg_flags.
+fn _udev_msg_trusted(source, src, flags, ctl, clen): bool {
+    if ((flags & _YK_MSG_TRUNC) != 0) { return false; }
+    if ((flags & _YK_MSG_CTRUNC) != 0) { return false; }
+    if (load32(src + 8) != source) { return false; }
+    if (source == UDEV_MONITOR_KERNEL) {
+        if (load32(src + 4) != 0) { return false; }
+    }
+    if (_udev_cred_uid(ctl, clen) != 0) { return false; }
+    return true;
+}
+
+# Where the uevent is in buf[0, n): its offset, with its length stored at
+# lenp. -1 when the message is not a uevent of this monitor's source.
+fn _udev_msg_payload(source, buf, n, lenp): i64 {
+    if (source == UDEV_MONITOR_KERNEL) {
+        store64(lenp, n);
+        return 0;
+    }
+    if (n < 24) { return 0 - 1; }
+    if (memeq(buf, "libudev", 8) == 0) { return 0 - 1; }   # with its NUL
+    if (load8(buf + 8) != 0xFE) { return 0 - 1; }
+    if (load8(buf + 9) != 0xED) { return 0 - 1; }
+    if (load8(buf + 10) != 0xCA) { return 0 - 1; }
+    if (load8(buf + 11) != 0xFE) { return 0 - 1; }
+    var off = load32(buf + 16);
+    var len = load32(buf + 20);
+    if (off < 24) { return 0 - 1; }
+    if (off > n) { return 0 - 1; }
+    if (len == 0) { return 0 - 1; }
+    if (len > n - off) { return 0 - 1; }
+    store64(lenp, len);
+    return off;
 }
 
 pub fn udev_monitor_poll(mon, timeout_ms): Result {
@@ -949,7 +1246,7 @@ pub fn udev_monitor_poll(mon, timeout_ms): Result {
 
 # udev_monitor_poll with the event parsed into allocator `a` (2.4.1).
 fn _udev_monitor_poll_a(mon, timeout_ms, a): Result {
-    var fd = load64(mon);
+    var fd = load64(mon + UM_FD);
 
     # struct pollfd: { int fd, short events, short revents }
     var pfd[8];
@@ -985,28 +1282,44 @@ fn _udev_monitor_poll_a(mon, timeout_ms, a): Result {
     }
     if (ret == 0) { return Ok(0); }
 
-    # Receive data. Provide src_addr + addrlen so we can verify the
-    # sender is the kernel (nl_pid == 0) — defense-in-depth against
-    # CVE-2009-1185-class uevent spoofing (audit finding MED-4).
+    # Receive with the sender's address and credentials (recvmsg; 2.5.0,
+    # audit I198), so _udev_msg_trusted can check who sent it: defence
+    # against CVE-2009-1185-class uevent spoofing (audit MED-4).
     #   struct sockaddr_nl { u16 family, u16 pad, u32 pid, u32 groups }
+    #   struct iovec { void *base; u64 len }
+    #   struct msghdr { name, u32 namelen (+4), iov, iovlen, control,
+    #                   controllen, i32 flags (+4) } = 56 bytes
     var buf[8192];
     var src_addr[12];
-    var src_len[4];   # socklen_t out-param (was [1]; both round to 8B so benign, but [4] states intent)
-    store32(&src_len, 12);
-    var n = _yk_recvfrom(fd, &buf, 8192, 0, &src_addr, &src_len);
+    var iov[16];
+    var ctl[64];
+    var msg[56];
+    memset(&src_addr, 0, 12);
+    memset(&msg, 0, 56);
+    store64(&iov, &buf);
+    store64(&iov + 8, _YK_NL_MSG_BUF);
+    store64(&msg, &src_addr);
+    store32(&msg + 8, 12);
+    store64(&msg + 16, &iov);
+    store64(&msg + 24, 1);
+    store64(&msg + 32, &ctl);
+    store64(&msg + 40, 64);
+    var n = _yk_recvmsg(fd, &msg, 0);
     if (_udev_recv_overrun(n)) {
         sakshi_warn("uevent overrun: events lost", 27);
         return err_udev_socket(str_from("uevent overrun (ENOBUFS): events were lost, re-enumerate"));
     }
     if (n <= 0) { return Ok(0); }
 
-    # Reject non-kernel senders — the kernel always sends with pid=0.
-    # Unprivileged user processes with CAP_NET_ADMIN could otherwise
-    # inject forged uevents into our monitor.
-    var src_pid = load32(&src_addr + 4);
-    if (src_pid != 0) { return Ok(0); }
+    var source = load64(mon + UM_SOURCE);
+    if (_udev_msg_trusted(source, &src_addr, load32(&msg + 48), &ctl, load64(&msg + 40)) == false) {
+        return Ok(0);
+    }
+    var plen[8];
+    var off = _udev_msg_payload(source, &buf, n, &plen);
+    if (off < 0) { return Ok(0); }
 
-    var uevent = _parse_uevent_a(a, &buf, n);
+    var uevent = _parse_uevent_a(a, &buf + off, load64(&plen));
     return Ok(uevent);
 }
 
@@ -1021,24 +1334,24 @@ fn _udev_recv_overrun(n): bool {
 }
 
 pub fn udev_monitor_stop(mon) {
-    store64(mon + 8, 0);
+    store64(mon + UM_RUNNING, 0);
     sakshi_info("udev monitor stopping", 21);
     return 0;
 }
 
 pub fn udev_monitor_close(mon) {
     udev_monitor_stop(mon);
-    var fd = load64(mon);
+    var fd = load64(mon + UM_FD);
     # 2.4.1 (audit I201): the closed number stayed in mon+0, so a second
     # close (udev_monitor_close, then linux_dm_stop_monitor) closed whatever
     # descriptor the process had reused that number for.
-    store64(mon, 0 - 1);
+    store64(mon + UM_FD, 0 - 1);
     if (fd >= 0) { sys_close(fd); }
     return 0;
 }
 
-pub fn udev_monitor_is_running(mon) {
-    return load64(mon + 8);
+pub fn udev_monitor_is_running(mon): bool {
+    return load64(mon + UM_RUNNING) != 0;
 }
 
 # Run event loop dispatching to a listener function pointer
@@ -1065,13 +1378,28 @@ pub fn udev_monitor_is_running(mon) {
 #
 # Returns 1 if the event was delivered to the listener, 0 otherwise.
 fn _udev_handle_event(mon, listener_fn, uevent) {
+    return _udev_handle_event_ctx(mon, listener_fn, 0, uevent);
+}
+
+# Call a listener: fn(event), or fn(ctx, event) when there is a context
+# (2.5.0: linux_dm_run_monitor passes its manager, so it needs no global).
+fn _udev_deliver(listener_fn, ctx, dev_event) {
+    if (ctx == 0) {
+        fncall1(listener_fn, dev_event);
+    } else {
+        fncall2(listener_fn, ctx, dev_event);
+    }
+    return 0;
+}
+
+fn _udev_handle_event_ctx(mon, listener_fn, ctx, uevent) {
     if (uevent == 0) { return 0; }
     var dev_event = udev_event_to_device_event(uevent);
     udev_event_free(uevent);
     if (dev_event == 0) { return 0; }
 
     var deliver = 1;
-    var filter = load64(mon + 16);
+    var filter = load64(mon + UM_FILTER);
     if (filter != 0) {
         var class = de_device_class(dev_event);
         var found = 0;
@@ -1083,7 +1411,7 @@ fn _udev_handle_event(mon, listener_fn, uevent) {
     }
 
     if (deliver == 1) {
-        fncall1(listener_fn, dev_event);
+        _udev_deliver(listener_fn, ctx, dev_event);
         return 1;
     }
     # Nobody saw this event, so we still own everything it carries. That
@@ -1142,7 +1470,7 @@ fn _udev_event_wanted(mon, ue): bool {
     }
     if (kind_ok == false) { return false; }
     if (ue_dev_path(ue) == 0) { return false; }
-    var filter = load64(mon + 16);
+    var filter = load64(mon + UM_FILTER);
     if (filter == 0) { return true; }
     var class = classify_device(ue);
     var flen = vec_len(filter);
@@ -1187,6 +1515,10 @@ fn _udev_event_promote(ue): i64 {
 # The per-event body for an event parsed into the scratch arena `a`.
 # Returns 1 if the listener received it.
 fn _udev_handle_scratch_event(mon, listener_fn, ue, a): i64 {
+    return _udev_handle_scratch_event_ctx(mon, listener_fn, 0, ue, a);
+}
+
+fn _udev_handle_scratch_event_ctx(mon, listener_fn, ctx, ue, a): i64 {
     if (ue == 0) {
         reset_via(a);
         return 0;
@@ -1199,10 +1531,15 @@ fn _udev_handle_scratch_event(mon, listener_fn, ue, a): i64 {
     var heap_ue = _udev_event_promote(ue);
     udev_event_free(ue);
     reset_via(a);
-    return _udev_handle_event(mon, listener_fn, heap_ue);
+    return _udev_handle_event_ctx(mon, listener_fn, ctx, heap_ue);
 }
 
 pub fn udev_monitor_run(mon, listener_fn): Result {
+    return _udev_monitor_loop(mon, listener_fn, 0);
+}
+
+# The run loop, delivering through _udev_deliver (ctx 0: fn(event)).
+fn _udev_monitor_loop(mon, listener_fn, ctx): Result {
     sakshi_span_enter("udev_monitor", 12);
     while (udev_monitor_is_running(mon)) {
         var a = 0;
@@ -1210,12 +1547,12 @@ pub fn udev_monitor_run(mon, listener_fn): Result {
         if (a == 0) {
             var r_tag, r = udev_monitor_poll(mon, 500);
             if (is_ok(r_tag)) {
-                _udev_handle_event(mon, listener_fn, r);
+                _udev_handle_event_ctx(mon, listener_fn, ctx, r);
             }
         } else {
             var s_tag, sv = _udev_monitor_poll_a(mon, 500, a);
             if (is_ok(s_tag)) {
-                _udev_handle_scratch_event(mon, listener_fn, sv, a);
+                _udev_handle_scratch_event_ctx(mon, listener_fn, ctx, sv, a);
             } else {
                 reset_via(a);
             }

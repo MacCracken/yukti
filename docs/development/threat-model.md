@@ -1,4 +1,4 @@
-# Threat Model — Yukti (Cyrius era, 2.3.1)
+# Threat Model — Yukti (Cyrius era, 2.4.1)
 
 Yukti is a device-abstraction library. It reads kernel surfaces
 (sysfs, `/proc/mounts`, netlink uevents, CDROM ioctls, raw block
@@ -28,8 +28,11 @@ Yukti trusts the caller to:
   Enumeration and classification require none.
 - Manage its own listener lifecycle (avoid unbounded listener lists
   fed into `event_collector_push`).
-- Call `sakshi_init` if structured logging is desired. Yukti emits
-  spans and warn/info events; the sink is the caller's concern.
+- Configure sakshi (e.g. `sakshi_set_level`) if structured logging is
+  wanted. Yukti emits spans and warn/info events; the sink is the caller's
+  concern. On an x86 host without an invariant TSC, yukti's clock guard
+  (src/syscalls.cyr, 2.4.1) keeps sakshi's first event from exiting the
+  process until sakshi fixes it upstream.
 - Hold the sole reference to the patra DB file during a session
   (patra acquires its own `flock`; concurrent yukti processes
   sharing a DB must coordinate).
@@ -106,17 +109,16 @@ surfaces that matter:
    to go out of scope (26 sites), `sys_write`/`sys_exit` on stdout and
    stderr in `main.cyr`, `xmkdir`/`xrmdir` on mount points where
    `EEXIST`/`ENOENT` is the expected case, and the best-effort
-   `SO_RCVBUF` hint (`_yk_setsockopt`) in `udev_monitor_with_filter`. The three file-descriptor writes
-   that *do* discard a return (`udev_rules.cyr:147-148`,
-   `storage.cyr:773`) are a known gap, tracked for the 2.3.2 syscall
-   review — a short write there would be silent.
+   `SO_RCVBUF` hint (`_yk_setsockopt`) in `udev_monitor_with_filter`. The
+   file-descriptor writes that decide something (`write_rule`'s rule body,
+   `storage_eject`'s sysfs `delete`) have been checked since 2.3.2; a short
+   write there is an error.
 
-   Syscall numbers are never inlined in `src/` — arch-conditional
-   `SYS_*` constants live in `src/syscalls.cyr`, and mount / umount2 /
-   mkdir route through the `_yk_*` bridges there. Arity warnings from
-   the compiler are errors. Note this holds for `src/` only: tests,
-   fuzz harnesses, benchmarks and `programs/` still carry 40 raw
-   numeric sites, which is what 2.3.2 addresses.
+   No `syscall(` appears anywhere in `src/`, `programs/`, `tests/` or
+   `fuzz/` (CI's raw-syscall gate, with no allowed site since 2.3.17), and
+   `src/` declares no `SYS_*` or `O_*` of its own: every kernel call goes
+   through a stdlib `sys_*` / `x*` wrapper or a `_yk_*` bridge in
+   `src/syscalls.cyr`. Compiler warnings fail CI on every target (2.4.1).
 2. **Struct layout** — `alloc(N)` + `store64` with named offset
    constants. Offsets are declared as enum values per-module,
    not reused across modules.

@@ -393,8 +393,10 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
     str_builder_add_cstr(sb, attr_cstr);
     var path = str_builder_build(sb);
 
-    var attr_buf[256];
-    var attr_n = file_read_all(str_cstr(path), &attr_buf, 256);
+    # 2.4.1 (audit I184): 4096, a sysfs attribute's ceiling (one page). At
+    # 256 a longer value was cut with no signal.
+    var attr_buf[4096];
+    var attr_n = file_read_all(str_cstr(path), &attr_buf, 4096);
     if (attr_n <= 0) { return 0; }
     # 2.4.1 (audit I059): a blank attribute is no value. A model of spaces
     # trimmed to "" became the device's display name, so it showed nothing
@@ -447,15 +449,29 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
     # or Windows): classification then falls back to the udev branches.
     if (devpath != 0) { map_set(props, "DEVPATH", devpath); }
 
+    # 2.4.1 (audit I186): a partition directory has no device/ link and no
+    # queue/, so these reads only failed for every partition. Whole disks only.
+    var is_disk = streq(dev_type_cstr, "disk");
+
     # Read standard sysfs attributes
-    var vendor = _read_sysfs_attr(sys_path, "device/vendor");
-    if (vendor != 0) { map_set(props, "ID_VENDOR", vendor); }
+    if (is_disk) {
+        var vendor = _read_sysfs_attr(sys_path, "device/vendor");
+        if (vendor != 0) { map_set(props, "ID_VENDOR", vendor); }
 
-    var model = _read_sysfs_attr(sys_path, "device/model");
-    if (model != 0) { map_set(props, "ID_MODEL", model); }
+        var model = _read_sysfs_attr(sys_path, "device/model");
+        if (model != 0) { map_set(props, "ID_MODEL", model); }
 
-    var serial = _read_sysfs_attr(sys_path, "device/serial");
-    if (serial != 0) { map_set(props, "ID_SERIAL_SHORT", serial); }
+        var serial = _read_sysfs_attr(sys_path, "device/serial");
+        if (serial != 0) { map_set(props, "ID_SERIAL_SHORT", serial); }
+
+        # 2.4.1 (audit I181): CAP_TRIM keyed on ID_ATA_FEATURE_SET_TRIM, which
+        # udev never emits, so no device ever had it. The block layer says it
+        # directly: a nonzero queue/discard_max_bytes.
+        var dmb = _read_sysfs_attr(sys_path, "queue/discard_max_bytes");
+        if (dmb != 0) {
+            if (str_to_int(dmb) > 0) { map_set(props, "ID_ATA_FEATURE_SET_TRIM", str_from("1")); }
+        }
+    }
 
     var removable = _read_sysfs_attr(sys_path, "removable");
     if (removable != 0) {
@@ -477,11 +493,13 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
     }
 
     # USB IDs
-    var vid = _read_sysfs_attr(sys_path, "device/idVendor");
-    if (vid != 0) { map_set(props, "ID_VENDOR_ID", vid); }
+    if (is_disk) {
+        var vid = _read_sysfs_attr(sys_path, "device/idVendor");
+        if (vid != 0) { map_set(props, "ID_VENDOR_ID", vid); }
 
-    var pid = _read_sysfs_attr(sys_path, "device/idProduct");
-    if (pid != 0) { map_set(props, "ID_MODEL_ID", pid); }
+        var pid = _read_sysfs_attr(sys_path, "device/idProduct");
+        if (pid != 0) { map_set(props, "ID_MODEL_ID", pid); }
+    }
 
     # Build dev_path: /dev/<dev_name>
     var dp_sb = str_builder_new();
@@ -500,6 +518,10 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
       );
 
     var info_r_tag, info_r = device_info_from_udev(event);
+    # 2.4.1 (audit I187): the synthetic event's struct was never freed (one
+    # freelist block per device per enumeration). Its Strs and property map
+    # live on, and the DeviceInfo keeps the map; only the struct goes.
+    udev_event_free(event);
     if (is_ok(info_r_tag) == 0) { return 0; }
     var info = info_r;
 
@@ -582,21 +604,16 @@ pub fn enumerate_devices(sysfs_root): Result {
         var sub_entries = dir_list(sys_path);
         if (sub_entries != 0) {
             var nsub = vec_len(sub_entries);
-            # NO `continue` IN THIS LOOP.
-            #
-            # 2.3.5: this loop used two `continue` guards. In this toolchain,
-            # `continue` inside a loop whose body declares `var`s after it
-            # behaves as `break` — the loop ABORTED at the first entry that
-            # failed a guard. dir_list returns sysfs entries in directory
-            # order, so on a real disk the very first entry ("ro", "size",
-            # "device", …) failed the prefix test and killed the scan.
-            # Net effect: **partitions were never enumerated at all**, on any
-            # machine. Measured on a mock tree with 5 entries — the body ran
-            # exactly once, for j=0.
-            #
-            # CLAUDE.md documents `break` as unreliable in var-heavy loops;
-            # `continue` carries the same defect. Guard with nested `if`
-            # instead, the flag/nesting shape used elsewhere in src/.
+            # 2.3.5: this loop used two `continue` guards after the outer
+            # loop's own `continue`s, and the scan stopped at the first entry
+            # that failed one: on a real disk the very first entry ("ro",
+            # "size", "device", ...) failed the prefix test, so partitions
+            # were never enumerated, on any machine. The cause (isolated by
+            # the 2.4.1 audit, I190) was cyrius <= 6.6.2's nested-`continue`
+            # patch-index bug: an outer `continue` before a nested `for`
+            # stole the inner `continue`'s jump. Fixed in cyrius 6.6.3 (and
+            # its for-in-while variant in 6.6.20). The nested-`if` shape
+            # stays; it is correct either way.
             for (var j = 0; j < nsub; j = j + 1) {
                 var part_name = vec_get(sub_entries, j);
                 var is_candidate = 1;
@@ -1069,10 +1086,9 @@ fn _udev_handle_event(mon, listener_fn, uevent) {
     return 0;
 }
 
-# No `continue` in this loop: 2.3.5 measured a `continue` aborting the
-# partition-scan loop in this same file after one iteration, and the trigger
-# was never isolated. A monitor loop that silently stops iterating would be
-# far worse than the leak this release fixes.
+# The flag-and-if shape here dates from 2.3.5's `continue` defect, a cyrius
+# <= 6.6.2 nested-`continue` bug fixed in 6.6.3 (see the partition loop in
+# enumerate_devices). It stays: it is correct either way.
 # ---------------------------------------------------------------------------
 # The run loop's scratch arena (2.4.1, audit I191 / I192 / I193 / I200)
 # ---------------------------------------------------------------------------

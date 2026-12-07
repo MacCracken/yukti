@@ -5,7 +5,7 @@
 ```
 yukti (Cyrius)
 ├── syscalls.cyr    — _yk_* bridges over the stdlib syscall wrappers (agnos
-│                     ABI splits + fail-closed arms) and the one raw call, ppoll
+│                     ABI splits + fail-closed arms); no raw syscall since 2.3.17
 ├── error.cyr       — 16 error kinds, heap-allocated error structs, errno mapping
 ├── core.cyr        — Kernel-safe types: DeviceClass (10), DeviceState (6),
 │                     DeviceCapabilities (bitflags), DeviceInfo (168 bytes,
@@ -48,7 +48,8 @@ yukti (Cyrius)
 4. **Enums as constants** — zero gvar_toks cost, compile-time values
 5. **Function pointers** — replace trait objects for polymorphic dispatch
 6. **Tagged unions** — `Ok(value)` / `Err(error)` for error handling
-7. **Direct syscalls** — mount(165), umount2(166), ioctl(16), socket(41)
+7. **Stdlib syscall wrappers only** — `sys_*` / `x*` / `_yk_*` bridges; no
+   raw `syscall()` anywhere (CI's raw-syscall gate, since 2.3.17)
 8. **sakshi logging** — structured logging on all operations
 
 ## Data Flow
@@ -111,8 +112,8 @@ three routes, and each resolves the number per target at compile time:
 - a `_yk_*` bridge in `src/syscalls.cyr`, used where agnos lacks the
   wrapper or has a different ABI.
 
-The one exception is `_yk_ppoll`: no stdlib peer wraps ppoll, so it is the
-single `syscall()` in the tree. CI allows it there and nowhere else.
+There is no exception: `_yk_ppoll`, the last raw call, became the stdlib's
+`sys_ppoll` in 2.3.17, and CI allows no `syscall()` site.
 
 The x86_64 column below is for auditing (strace, seccomp allowlists). On
 aarch64, cycc renumbers each call through ESYSXLAT.
@@ -121,15 +122,16 @@ aarch64, cycc renumbers each call through ESYSXLAT.
 |-----------|-------------|---------------|--------|-------|
 | mount | `_yk_mount` | `sys_mount` | 165 | -ENOSYS (agnos `sys_mount` is a 0-arg stub) |
 | unmount | `_yk_umount2` | `sys_umount2` | 166 | -ENOSYS |
-| ioctl (optical, eject) | `_yk_ioctl` | `sys_ioctl` | 16 | -ENOSYS |
+| ioctl (optical, eject, BLKSSZGET) | `sys_ioctl` | `sys_ioctl` | 16 | -38 from the stdlib peer |
 | socket (netlink, TCP probe) | `_yk_socket` | `sys_socket` | 41 | -ENOSYS |
 | connect (TCP probe) | `_yk_connect` | `sys_connect` | 42 | -ENOSYS |
 | bind (netlink) | `_yk_bind` | `sys_bind` | 49 | -ENOSYS |
 | setsockopt (netlink) | `_yk_setsockopt` | `sys_setsockopt` | 54 | -ENOSYS |
 | recvfrom (netlink) | `_yk_recvfrom` | `sys_recvfrom` | 45 | -ENOSYS |
-| ppoll (netlink) | `_yk_ppoll` | — (raw; see above) | 271 | -ENOSYS |
+| ppoll (netlink) | `sys_ppoll` | `sys_ppoll` | 271 | -38 from the stdlib peer |
 | statfs (usage) | `_yk_statfs` | `sys_statfs` | 137 | statfs #103 |
-| lstat (mount TOCTOU guard) | `_yk_lstat` | `sys_fstatat(AT_FDCWD, …, AT_SYMLINK_NOFOLLOW)` | 262 | lstat #102 |
+| lstat (existence checks) | `_yk_lstat` | `sys_fstatat(AT_FDCWD, …, AT_SYMLINK_NOFOLLOW)` | 262 | lstat #102 |
+| open / mkdir / rmdir under a pinned dir (mount target, 2.4.1) | `_yk_open_dir` / `_yk_openat_dir_nofollow` / `_yk_mkdirat` / `_yk_rmdirat` | `sys_openat` / `sys_mkdirat` / `sys_unlinkat` | 257 / 258 / 263 | -ENOSYS |
 | stat (permissions) | `xstat` | `sys_stat` | 4 | stat #33 |
 | mkdir / rmdir / unlink | `xmkdir` / `xrmdir` / `xunlink` | `sys_mkdir` / `sys_rmdir` / `sys_unlink` | 83 / 84 / 87 | #9 / #10 / #30 |
 | lseek (partition tables) | `xlseek` | — | 8 | #58 |

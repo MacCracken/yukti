@@ -18,17 +18,17 @@ in v5.7.30, EB() codebuf cap raised in v5.7.34). Two latent
 language gotchas surfaced during the bump — neither required a
 yukti code change but both still hold:
 
-- `var buf[N]` inside a function body is **static data**, not
-  stack. Consecutive calls share the backing memory, so any
-  `Str` or pointer that aliases into the buffer dangles on the
-  next call. Yukti's parsing-bound buffers
-  (`udev.cyr:683 udev_monitor_poll`, `udev_rules.cyr:246 query_device`,
-  `udev_rules.cyr:293 list_devices`) are safe because they pass
-  through `str_from_buf` (`alloc + memcpy`) before any `Str`
-  escapes; the syscall-buffer sites (`device.cyr:153
-  query_permissions`, `partition.cyr:358 _parse_gpt_entries`,
-  `storage.cyr:125 filesystem_usage`) only do scalar i64 loads.
-  Build warning to watch for: "large static data (N bytes)".
+- `var buf[N]` is N **bytes**. Inside a function body it was static
+  data when this note was first written (5.7.x), shared by every call.
+  Since cyrius 6.3.15 it is **per-call, per-thread stack** storage up to
+  the per-fn frame budget (~120 KiB: at 6.7.18 a 122,856-byte array is
+  stack and a 122,864-byte one is static). A larger array falls back to
+  ONE static buffer shared by all calls and threads, and the compiler
+  warns: "large static data (N bytes)", which yukti's warning-free build
+  gate fails on. For a buffer that size, use `fl_alloc` / `fl_free` (the
+  freelist's mmap path), as `_mount_stream` does. A `Str` or pointer that
+  aliases a stack buffer still dies with the call, so anything that
+  escapes goes through `str_from_buf` (`alloc + memcpy`) first.
 - 5.x stdlib lookup helpers (`toml_get`, `args_get`, etc.) take
   cstr keys, not `Str` — passing `str_from("…")` silently returns
   0 because `str_eq_cstr` calls `strlen` on a NUL-less Str. Yukti
@@ -138,7 +138,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1106 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1153 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

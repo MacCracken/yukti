@@ -73,16 +73,21 @@ pub fn linux_dm_enumerate(mgr): Result {
     var devices = r;
     var cache = load64(mgr + LDM_DEVICES);
 
-    # Clear and repopulate cache
-    # (hashmap doesn't have a clear, so we create a new one)
-    var new_cache = map_new();
+    # Clear and repopulate the cache. 2.4.1 (audit I093): the stdlib has
+    # map_clear (the old comment said otherwise), so the map is reused instead
+    # of a new one being left on the heap per enumeration.
+    if (cache == 0) {
+        cache = map_new();
+        store64(mgr + LDM_DEVICES, cache);
+    } else {
+        map_clear(cache);
+    }
     var n = vec_len(devices);
     for (var i = 0; i < n; i = i + 1) {
         var info = vec_get(devices, i);
         var id_str = device_id_str(di_id(info));
-        map_set(new_cache, str_cstr(id_str), info);
+        map_set(cache, str_cstr(id_str), info);
     }
-    store64(mgr + LDM_DEVICES, new_cache);
 
     sakshi_span_exit();
     return Ok(devices);
@@ -177,6 +182,16 @@ pub fn linux_dm_unmount(mgr, device_id): Result {
 # ---------------------------------------------------------------------------
 
 pub fn linux_dm_eject(mgr, device_id): Result {
+    # 2.4.1 (audit I094): linux_dm_with_root redirects enumeration only, and
+    # storage_eject writes the REAL /sys. A manager over another sysfs root
+    # (a test's mock tree) must not hot-remove a real disk.
+    var root = ldm_sysfs_root(mgr);
+    if (root != 0) {
+        if (str_eq_cstr(root, "/sys") == 0) {
+            return err_eject_failed(device_id_str(device_id),
+              str_from("manager reads a non-default sysfs root; refusing to eject a real device"));
+        }
+    }
     var get_r_tag, get_r = linux_dm_get(mgr, device_id);
     if (is_ok(get_r_tag) == 0) { return Err(get_r); }
     var info = get_r;

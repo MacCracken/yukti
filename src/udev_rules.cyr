@@ -121,8 +121,8 @@ pub fn render_rule(rule) {
 # the characters that can break out of the KEY=="VALUE" grammar, plus every
 # control byte — a udev rule is a single line by definition.
 #
-# No `break` in these loops: CLAUDE.md documents `break` as unreliable in
-# var-heavy loops in this toolchain, so both use the scan-and-flag shape.
+# Both loops use the scan-and-flag shape. (The old reason, `break` being
+# unreliable in var-heavy loops, has not held since cyrius 3.4.6.)
 # ---------------------------------------------------------------------------
 
 enum UdevRuleLimits {
@@ -293,8 +293,11 @@ pub fn remove_rule(name, rules_dir_cstr): Result {
 # All of these use exec_vec / exec_capture with an absolute path and
 # one argv element per token. Never concatenate arguments into a
 # single string — sys_execve doesn't tokenize, and it doesn't do PATH
-# lookup (audit finding MED-5). UDEVADM_PATH falls back to the
-# historical /sbin location for busybox-ish distros.
+# lookup (audit finding MED-5). _udevadm_path() is the fixed
+# /usr/bin/udevadm, with no /sbin fallback (CHANGELOG 2.0.0): a host with
+# udevadm only in /sbin needs a /usr/bin symlink. Without one,
+# reload_rules, trigger_device and query_device return err_udev, and
+# list_devices returns an empty vec.
 # ---------------------------------------------------------------------------
 
 fn _udevadm_path(): i64 { return "/usr/bin/udevadm"; }

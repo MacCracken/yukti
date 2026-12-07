@@ -99,7 +99,11 @@ jobs:
               out, inenum = {}, False
               for i, l in enumerate(open(path, errors='replace').read().split('\n'), 1):
                   c = re.sub(r'#.*', '', l)
-                  if re.match(r'^\s*enum\s+\w+\s*\{', c):
+                  # 2.4.1 (audit I001): any `enum NAME` line opens the block,
+                  # with the brace on it or on a line of its own (Allman). It
+                  # matched `enum NAME {` only, so the 2.3.13 O_NONBLOCK
+                  # redefinition passed when written with the brace below.
+                  if re.match(r'^\s*enum\s+\w+', c):
                       inenum = True
                   if inenum:
                       # Members with or without a value: `A = 1;`, `A;`, `A,`.
@@ -253,7 +257,10 @@ jobs:
         # `cyrius header` (cyrius 6.7.12 D23) refuses it by name and writes no
         # prototype for it. At 2.4.0 that was 52 public fns, from the err_*
         # constructors to storage_mount and the udev monitor. All are
-        # `: Result` now, which left all 16 build artifacts byte-identical.
+        # `: Result` now. That left all 16 artifacts byte-identical: the CLI
+        # (x86_64 normal and DCE, aarch64, agnos normal and DCE, Windows, both
+        # Mach-O), the suite (x86_64, aarch64), raw-include, the bench,
+        # core_smoke and the 3 fuzz harnesses (audit I225 asked for the list).
         # The step fails on any refusal, so a new public fn has to say what
         # it returns. Measured: dropping one annotation gives rc 1 and one
         # "error: cyrius header" line naming the fn.
@@ -327,6 +334,52 @@ jobs:
           echo "aarch64: $checked binaries verified"
           echo "yukti-aarch64: $(wc -c < build/yukti-aarch64) bytes"
 
+      - name: Every target builds warning-free
+        # 2.4.1 (audit I006). CI built Linux x86_64 and aarch64 only, and no
+        # step failed on a compiler WARNING, so cycc's own detectors (a
+        # single-value return from a pair fn, an undefined name, a large
+        # static buffer, an arity mismatch) could fire on agnos, Windows or
+        # Mach-O and still pass. The "unreachable fns" note is not a warning.
+        run: |
+          fail=0
+          check() {
+            out=$("$@" 2>&1); rc=$?
+            if echo "$out" | grep -v 'unreachable fns' | grep -qi 'warning'; then
+              echo "WARNING building: $*"; echo "$out" | grep -v 'unreachable fns' | grep -i -A2 'warning'; fail=1
+            fi
+            [ $rc -eq 0 ] || { echo "FAILED building: $*"; echo "$out"; fail=1; }
+          }
+          check cyrius build src/main.cyr build/w-x86_64
+          check cyrius build --aarch64 src/main.cyr build/w-aarch64
+          check cyrius build --agnos src/main.cyr build/w-agnos
+          check cyrius build --win src/main.cyr build/w-win
+          check env CYRIUS_MACHO=1 cyrius build src/main.cyr build/w-macho
+          check env CYRIUS_MACHO_ARM=1 cyrius build --aarch64 src/main.cyr build/w-macho-arm
+          check cyrius build tests/tcyr/yukti.tcyr build/w-tests
+          check cyrius build --aarch64 tests/tcyr/yukti.tcyr build/w-tests-aarch64
+          check cyrius build tests/bcyr/yukti.bcyr build/w-bench
+          [ $fail -eq 0 ] || exit 1
+          echo "9 builds, 0 warnings"
+
+      - name: Run under qemu (aarch64, and x86_64 without an invariant TSC)
+        # 2.4.1. aarch64 Linux ships since 2.4.0, but CI never ran an aarch64
+        # binary (audit I007): an aarch64-only regression passed every gate.
+        # qemu-x86_64's CPU model reports no invariant TSC, the condition in
+        # which sakshi's clock init exits the process; src/syscalls.cyr's
+        # guard works around it (audit I091), and this is its gate.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user > /dev/null
+          cyrius build --aarch64 tests/tcyr/yukti.tcyr build/q-tests-aarch64
+          qemu-aarch64 build/q-tests-aarch64 > "$RUNNER_TEMP/qa.log" 2>&1 || { cat "$RUNNER_TEMP/qa.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/qa.log"
+          cyrius build tests/tcyr/yukti.tcyr build/q-tests-x86_64
+          qemu-x86_64 build/q-tests-x86_64 > "$RUNNER_TEMP/qx.log" 2>&1 || { cat "$RUNNER_TEMP/qx.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/qx.log"
+          cyrius build src/main.cyr build/q-yukti
+          qemu-x86_64 build/q-yukti > "$RUNNER_TEMP/qcli.log" 2>&1 || {
+            cat "$RUNNER_TEMP/qcli.log"; echo "FAIL: the CLI exits without an invariant TSC"; exit 1; }
+
       - name: Test
         # yukti_raw_include.tcyr includes dist/yukti.cyr and nothing else, so it
         # proves the bundle's compile-verified requires block (cyrius 6.6.18
@@ -340,8 +393,17 @@ jobs:
         # rows reach process, freelist, patra and sakshi; with fs or hashmap
         # dropped from the block (is_dir / dir_list, map_*) they still read
         # 15/15. Any "undefined function" in the log fails the step.
+        #
+        # The assertion floor (2.4.1, audit I009): a suite that silently loses
+        # test functions still reads "N passed, 0 failed". Raise it with the
+        # count; never lower it to make a run pass.
         run: |
-          cyrius test tests/tcyr/yukti.tcyr
+          cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/test.log"
+          floor=1153
+          passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
+          [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
+            echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"
           if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi

@@ -177,6 +177,20 @@ fn _read_at(fd, byte_offset, buf, count): i64 {
     return sys_read(fd, buf, count);
 }
 
+# An open / stat / read failure as its error kind (2.4.1, audit I135): the
+# errno was dropped, so EACCES (the normal non-root case) and an empty
+# drive's ENOMEDIUM both read as IO. Linux numbering, as map_errno_to_err.
+fn _pt_errno_err(errno, dev_path_cstr): Result {
+    var dp = str_clone(str_from(dev_path_cstr));
+    if (errno == 13) { return err_permission_denied(str_from("read partition table"), dp); }
+    if (errno == 1) { return err_permission_denied(str_from("read partition table"), dp); }
+    if (errno == 123) { return err_no_media(dp); }
+    if (errno == 2) { return err_device_not_found(dp); }
+    if (errno == 6) { return err_device_not_found(dp); }
+    if (errno == 19) { return err_device_not_found(dp); }
+    return err_io(dp);
+}
+
 # Read exactly `count` bytes at `byte_offset`, looping on short reads.
 # Returns the bytes read (< count on EOF or error).
 fn _read_full_at(fd, byte_offset, buf, count): i64 {
@@ -732,9 +746,10 @@ pub fn read_partition_table(dev_path_cstr): Result {
     # driver closing an open tray on open. Windows has no xstat.
     #ifndef CYRIUS_TARGET_WIN
     var pt_st[STAT_BUFSZ];
-    if (xstat(dev_path_cstr, &pt_st) < 0) {
+    var st_rc = xstat(dev_path_cstr, &pt_st);
+    if (st_rc < 0) {
         sakshi_span_exit();
-        return err_io(str_from(dev_path_cstr));
+        return _pt_errno_err(0 - st_rc, dev_path_cstr);
     }
     var pt_fmt = load32(&pt_st + STAT_MODE) & 61440;   # S_IFMT 0xF000
     if (pt_fmt != 24576) {                              # S_IFBLK 0x6000
@@ -747,7 +762,7 @@ pub fn read_partition_table(dev_path_cstr): Result {
     var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
         sakshi_span_exit();
-        return err_io(str_from(dev_path_cstr));
+        return _pt_errno_err(0 - fd, dev_path_cstr);
     }
 
     # Read sector 0 (MBR / protective MBR)

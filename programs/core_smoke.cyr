@@ -64,6 +64,30 @@ fn main() {
     _assert(DC_OPTICAL == 1,        "DC_OPTICAL", 10);
     _assert(DC_BLOCK_INTERNAL == 2, "DC_BLOCK_INTERNAL", 17);
     _assert(DC_NETWORK == 4,        "DC_NETWORK", 10);
+    # 2.4.1 (audit I038): every DeviceClass, DeviceState and DeviceCap value
+    # is pinned. The AGNOS kernel and other consumers store these numbers.
+    _assert(DC_SD_CARD == 3,        "DC_SD_CARD", 10);
+    _assert(DC_LOOP == 5,           "DC_LOOP", 7);
+    _assert(DC_DEVICE_MAPPER == 6,  "DC_DEVICE_MAPPER", 16);
+    _assert(DC_GPU == 7,            "DC_GPU", 6);
+    _assert(DC_UNKNOWN == 8,        "DC_UNKNOWN", 10);
+    _assert(DC_AUDIO == 9,          "DC_AUDIO", 8);
+    _assert(DS_READY == 0,          "DS_READY", 8);
+    _assert(DS_MOUNTED == 1,        "DS_MOUNTED", 10);
+    _assert(DS_NO_MEDIA == 2,       "DS_NO_MEDIA", 11);
+    _assert(DS_EJECTING == 3,       "DS_EJECTING", 11);
+    _assert(DS_DETACHED == 4,       "DS_DETACHED", 11);
+    _assert(DS_ERROR == 5,          "DS_ERROR", 8);
+    _assert(CAP_READ == 1,          "CAP_READ", 8);
+    _assert(CAP_WRITE == 2,         "CAP_WRITE", 9);
+    _assert(CAP_EJECT == 4,         "CAP_EJECT", 9);
+    _assert(CAP_MEDIA_CHANGE == 8,  "CAP_MEDIA_CHANGE", 16);
+    _assert(CAP_REMOVABLE == 16,    "CAP_REMOVABLE", 13);
+    _assert(CAP_TRIM == 32,         "CAP_TRIM", 8);
+    _assert(CAP_HOTPLUG == 64,      "CAP_HOTPLUG", 11);
+    _assert(CAP_TRAY_CONTROL == 128, "CAP_TRAY_CONTROL", 16);
+    _assert(CAP_AUDIO_PLAYBACK == 256, "CAP_AUDIO_PLAYBACK", 18);
+    _assert(CAP_BURN == 512,        "CAP_BURN", 8);
     _assert(DC_GPU == 7,            "DC_GPU", 6);
     _assert(DC_UNKNOWN == 8,        "DC_UNKNOWN", 10);
 

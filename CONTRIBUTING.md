@@ -4,7 +4,7 @@ Thanks for taking the time to dig in.
 
 ## Prerequisites
 
-- Cyrius toolchain 6.7.5 (`cyrius` on `$PATH`; the `cyrius.cyml` pin) —
+- The Cyrius toolchain `cyrius.cyml` pins (`cyrius = "..."`; `cyrius` on `$PATH`) —
   <https://github.com/MacCracken/cyrius>
 - A Linux host for udev/mount behaviour to actually do anything useful
 

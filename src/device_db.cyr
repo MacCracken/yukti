@@ -20,8 +20,9 @@
 # ---------------------------------------------------------------------------
 # SQL string-literal escape
 #
-# patra 1.1.1 has no prepared-statement API, so every string
-# interpolated into SQL must be escaped here. Malicious USB descriptor
+# patra has had prepared statements since 1.12 (patra_prepare /
+# patra_bind_*); moving these writes to them is the roadmap's 2.5.0 item.
+# Until then every string interpolated into SQL must be escaped here. Malicious USB descriptor
 # fields (ID_SERIAL, vendor, model) can otherwise break out of the
 # surrounding quotes — see docs/audit/2026-04-19-audit.md finding
 # HIGH-1.
@@ -163,8 +164,9 @@ pub fn device_db_open(path): Result {
     #     every later call became a no-op returning 0 — indistinguishable
     #     from "no devices recorded".
     #
-    # Close the old handle first, and open into a LOCAL so a failed open
-    # leaves the existing handle untouched.
+    # Close the old handle first (no orphan), and open into a LOCAL: a failed
+    # open leaves _yukti_db at 0, not a half-opened handle. The old database
+    # is closed either way, so a caller that wants it back reopens it.
     if (_yukti_db != 0) {
         patra_close(_yukti_db);
         _yukti_db = 0;
@@ -266,6 +268,7 @@ fn _device_key(info): i64 {
 
 pub fn device_db_record_seen(info) {
     if (_yukti_db == 0) { return 0; }
+    if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
 
     var key = _device_key(info);
     var key_cstr = str_cstr(key);
@@ -339,6 +342,7 @@ enum MountAction {
 
 pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     if (_yukti_db == 0) { return 0; }
+    if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
 
     var key = _device_key(info);
     var dev_path = di_dev_path(info);
@@ -405,6 +409,13 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
 
 pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mount) {
     if (_yukti_db == 0) { return 0; }
+    if (serial == 0) { return 0; }   # 2.4.1 (audit I076)
+    # 2.4.1 (audit I081): a mount point longer than the 255-byte column was
+    # clamped like an identifier and stored as a DIFFERENT, truncated path,
+    # while the call reported success. A path is refused, not clamped.
+    if (mount_point != 0) {
+        if (str_len(mount_point) > 255) { return PATRA_ERR_ROWSZ; }
+    }
 
     # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
     # destroyed the stored preference while the call still returned 0. Now

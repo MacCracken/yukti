@@ -5,18 +5,18 @@
 
 # Requires (compile-verified; the leaves of dist/yukti.deps):
 include "lib/syscalls.cyr"
+include "lib/sakshi.cyr"
 include "lib/atomic.cyr"
 include "lib/patra.cyr"
 include "lib/string.cyr"
 include "lib/str.cyr"
+include "lib/io.cyr"
 include "lib/alloc.cyr"
 include "lib/result.cyr"
-include "lib/io.cyr"
 include "lib/freelist.cyr"
 include "lib/chrono.cyr"
 include "lib/vec.cyr"
 include "lib/fnptr.cyr"
-include "lib/sakshi.cyr"
 include "lib/fs.cyr"
 include "lib/hashmap.cyr"
 include "lib/process.cyr"
@@ -301,6 +301,86 @@ fn _yk_recvfrom(fd, buf, len, flags, srcaddr, srcaddrlen): i64 {
 
 # ioctl and ppoll have no bridge since 2.3.17: cyrius 6.7.9's sys_ioctl /
 # sys_ppoll carry the agnos (and macOS / PE) declines. CHANGELOG [2.3.17]
+
+# ---------------------------------------------------------------------------
+# Pinned mount-target bridges (2.4.1, audit I163)
+# ---------------------------------------------------------------------------
+# A directory opened by path, and openat / mkdirat / unlinkat relative to it.
+# Linux only: the stdlib wraps openat / mkdirat / unlinkat in
+# syscalls_linux_common.cyr alone, and agnos / Windows have no O_DIRECTORY /
+# O_NOFOLLOW / O_CLOEXEC. Those arms fail closed with -ENOSYS, like _yk_mount
+# on agnos (macOS has no mount(2) wrapper to pin for). AT_REMOVEDIR has no
+# stdlib name yet, so it is private here.
+enum PinBridgeConst {
+    _YK_AT_REMOVEDIR = 512;   # 0x200
+}
+
+fn _yk_open_dir(path_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return xopen(path_cstr, _YK_O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_openat_dir_nofollow(dirfd, leaf_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_openat(dirfd, leaf_cstr, _YK_O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_mkdirat(dirfd, leaf_cstr, mode): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_mkdirat(dirfd, leaf_cstr, mode);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_rmdirat(dirfd, leaf_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_unlinkat(dirfd, leaf_cstr, _YK_AT_REMOVEDIR);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+# ---------------------------------------------------------------------------
+# sakshi clock guard (2.4.1, audit I091) — WORKAROUND, remove when fixed
+# ---------------------------------------------------------------------------
+# On an x86 host whose CPUID reports no invariant TSC (the default QEMU / KVM
+# CPU models, qemu-x86_64 user mode) sakshi's lazy clock init calls
+# _sk_clock_panic, which EXITS the process with status 1 on the first log
+# line or span. Every yukti call that logs killed its host there: the CLI
+# printed "sakshi: clock_init: invariant TSC absent" and exited 1. Upstream:
+# sakshi docs/development/issues/2026-12-06-first-event-exits-without-
+# invariant-tsc.md.
+#
+# sakshi already ships the fallback this needs: with _sk_clock_init_done set
+# and _sk_tsc_scale left 0, _sk_now_ns reads clock_gettime instead of the
+# TSC. So on such a host the guard marks the clock initialised before
+# anything logs. It runs once, at program start, as a top-level initializer
+# (after sakshi's own globals, which the include order puts first). A sakshi
+# fold that fixes the bug makes it a no-op; one that renames these globals
+# fails the build with an undefined name, which is the cue to delete it.
+fn _yk_sakshi_clock_guard(): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_sk_clock_init_done == 0) {
+        if (_sk_cpuid_invariant_tsc() == 0) { _sk_clock_init_done = 1; }
+    }
+    #endif
+    #endif
+    return 0;
+}
+
+var _yk_sakshi_clock_guarded = _yk_sakshi_clock_guard();
 
 # --- error.cyr ---
 
@@ -782,6 +862,10 @@ pub fn pci_class_name(class_code) {
     if (class_code == PCI_CLASS_SIGNAL_PROCESSING) { return "signal-processing"; }
     if (class_code == PCI_CLASS_ACCELERATOR) { return "accelerator"; }
     if (class_code == PCI_CLASS_NON_ESSENTIAL) { return "non-essential"; }
+    # 2.4.1 (audit I142): 0x40 is Coprocessor and 0xFF Unassigned in the PCI
+    # code-ID spec; both read as "reserved".
+    if (class_code == 0x40) { return "coprocessor"; }
+    if (class_code == 0xFF) { return "unassigned"; }
     return "reserved";
 }
 
@@ -1094,16 +1178,25 @@ pub fn device_info_new(id, dev_path, class) {
 # It frees the STRUCT only. The Str fields are borrowed — device_info_new and
 # the di_set_* setters store caller-allocated pointers without copying, so
 # this cannot free them without double-freeing memory the caller may still
-# hold. Those remain bump-allocated: ~104 bytes per fully-populated device
-# (a 24-byte device id plus 16 bytes per Str). Reclaiming those needs the
-# ownership model that `enumerate_devices_into(pool)` would provide — new
-# surface, tracked separately.
-# (see comment in device_info_new). Kept in the API for symmetry
-# with device_event_free / udev_event_free and to let consumers
-# declare intent; removes the call-site churn if we later switch
-# back to fl_alloc under a specialized short-lived workload.
+# hold. Those remain bump-allocated: 88 B per device measured at 2.3.7 (the
+# device id and the Str headers; their contents are extra). Reclaiming them
+# needs the ownership model a pool API would provide: new surface, tracked
+# in the roadmap.
+enum DiFreed {
+    _YK_DI_FREED = 0x7FD1F7EE;   # no DeviceState has this value
+}
+
 pub fn device_info_free(info) {
     if (info == 0) { return 0; }
+    # 2.4.1 (audit I063): a second free of the same block made the recycle
+    # list cyclic, so the next two device_info_new calls handed out ONE
+    # block. A freed DeviceInfo is marked in DI_STATE (device_info_new
+    # overwrites it), and freeing a marked one is refused.
+    if (load64(info + DI_STATE) == _YK_DI_FREED) {
+        sakshi_warn("device_info_free: double free ignored", 37);
+        return 0;
+    }
+    store64(info + DI_STATE, _YK_DI_FREED);
     if (_threads_active != 0) { return 0; }   # 2.4.1: see device_info_new
     store64(info + DI_ID, _di_recycled);
     _di_recycled = info;
@@ -1681,31 +1774,65 @@ pub fn filesystem_usage(mount_point_cstr): Result {
         return err_io(str_builder_build(sb));
     }
 
-    var bsize = statfs_bsize(&buf);
-    var blocks = load64(&buf + STATFS_BLOCKS);
-    var bfree = load64(&buf + STATFS_BFREE);
-    var bavail = load64(&buf + STATFS_BAVAIL);
+    return _statfs_usage_from(&buf);
+}
+
+# f_frsize: the unit Linux counts f_blocks / f_bfree / f_bavail in (2.4.1,
+# audit I148 / I149). filesystem_usage multiplied them by f_bsize, the
+# preferred I/O size. The two agree on ext4 / xfs / btrfs, so nothing showed,
+# but a FUSE filesystem sets its own: sshfs to a macOS host reported a size
+# off by the ratio of the two.
+#
+# WORKAROUND: the stdlib names no STATFS_FRSIZE yet (cyrius
+# docs/development/issues/2026-11-03-statfs-names-no-inode-or-fragment-
+# fields.md). Swap _YK_STATFS_FRSIZE for the stdlib's name when it lands.
+# Linux's struct statfs is the same 120 bytes on x86_64 and aarch64, with
+# f_frsize at 72. Darwin, agnos and Windows have no f_frsize: f_bsize is
+# their unit. A 0 f_frsize (some old kernels) falls back to f_bsize too.
+enum StatfsFrsize {
+    _YK_STATFS_FRSIZE = 72;
+}
+
+fn _yk_statfs_unit(buf): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fr = load64(buf + _YK_STATFS_FRSIZE);
+    if (fr > 0) { return fr; }
+    #endif
+    return statfs_bsize(buf);
+}
+
+# The usage figures from a filled statfs buffer (split out of
+# filesystem_usage in 2.4.1 so the arithmetic is testable on a crafted one).
+fn _statfs_usage_from(buf): Result {
+    var unit = _yk_statfs_unit(buf);
+    var blocks = load64(buf + STATFS_BLOCKS);
+    var bfree = load64(buf + STATFS_BFREE);
+    var bavail = load64(buf + STATFS_BAVAIL);
 
     # 2.3.8: every field here is attacker-influenceable. statfs is a kernel
     # call, but a FUSE or network filesystem supplies these numbers itself, so
     # they are NOT trustworthy bounds. Reject nonsense before doing arithmetic
-    # on it: a negative block size or count means the multiply below is
-    # meaningless, and an absurd f_bsize makes `blocks * bsize` overflow i64.
-    if (bsize <= 0) { return err_io(str_from("statfs: non-positive f_bsize")); }
-    if (bsize > 1048576) { return err_io(str_from("statfs: implausible f_bsize")); }
+    # on it: a negative unit or count means the multiply below is meaningless.
+    #
+    # 2.4.1 (audit I147): the unit ceiling was 1 MiB, which refused real
+    # filesystems (hugetlbfs with 2 MiB or 1 GiB pages, CephFS, ZFS with a
+    # large recordsize). The overflow check below is what bounds the multiply,
+    # so the ceiling is now 1 GiB, the largest page size Linux has.
+    if (unit <= 0) { return err_io(str_from("statfs: non-positive block size")); }
+    if (unit > 1073741824) { return err_io(str_from("statfs: implausible block size")); }
     if (blocks < 0) { return err_io(str_from("statfs: negative f_blocks")); }
     if (bfree < 0) { bfree = 0; }
     if (bavail < 0) { bavail = 0; }
     if (bfree > blocks) { bfree = blocks; }
     if (bavail > blocks) { bavail = blocks; }
-    # blocks * bsize must not overflow: i64max / bsize is the largest safe count.
-    if (blocks > 9223372036854775807 / bsize) {
+    # blocks * unit must not overflow: i64max / unit is the largest safe count.
+    if (blocks > 9223372036854775807 / unit) {
         return err_io(str_from("statfs: block count overflows i64 bytes"));
     }
 
-    var total_bytes = blocks * bsize;
-    var free_bytes = bfree * bsize;
-    var available_bytes = bavail * bsize;
+    var total_bytes = blocks * unit;
+    var free_bytes = bfree * unit;
+    var available_bytes = bavail * unit;
     var used_bytes = total_bytes - free_bytes;
 
     # `(used_bytes * 10000) / total_bytes` overflowed i64 once used_bytes passed
@@ -1806,9 +1933,10 @@ fn _starts_with_dir(path_cstr, prefix): bool {
 fn _path_has_traversal(path_cstr): bool {
     var len = strlen(path_cstr);
     if (len == 0) { return true; }
-    # 2.4.1 (audit I163): a trailing '/' ("/mnt/link/") makes the final-
-    # component lstat in _mount_target_check FOLLOW a symlinked target,
-    # so the TOCTOU guard saw the directory it points to and passed.
+    # 2.4.1 (audit I163): a trailing '/' ("/mnt/link/") made the old
+    # final-component lstat guard FOLLOW a symlinked target, so it saw the
+    # directory the link points to and passed. (The target is pinned now,
+    # see _mount_pin_parent; canonical paths have no trailing '/' anyway.)
     # Canonical paths have none; "/" alone is the denylist's to refuse.
     if (len > 1) {
         if (load8(path_cstr + len - 1) == 47) { return true; }
@@ -2642,39 +2770,129 @@ enum AutoFs {
 }
 
 # ---------------------------------------------------------------------------
-# Mount-target guard — shared by storage_mount and network_mount (2.3.16)
+# The mount target, pinned — shared by storage_mount, network_mount and
+# storage_unmount (2.4.1, audit I163)
 # ---------------------------------------------------------------------------
-# TOCTOU guard (audit finding MED-2, CVE-2026-27456 class): between
-# validate_mount_point and mount(2) an attacker with write access to the
-# mount parent could symlink the target at /etc or similar. lstat via
-# newfstatat(AT_SYMLINK_NOFOLLOW) refuses to follow the final component — if
-# it's a symlink we abort. _yk_lstat (src/syscalls.cyr) issues it through the
-# stdlib wrapper.
-#   S_IFMT = 0xF000, S_IFLNK = 0xA000, S_IFDIR = 0x4000
+# validate_mount_point and the 2.3.16 lstat guard judged the PATH, and then
+# mkdir and mount(2) resolved it again. A symlinked ancestor got through both
+# checks with no race at all (/tmp/x/link -> / with target /tmp/x/link/etc),
+# and swapping the leaf between the check and the mount won 265 of 3,000
+# tries. Now:
+#   1. the parent directory is opened, and its real path (the
+#      /proc/self/fd/<fd> link) joined with the leaf must be EXACTLY the
+#      requested path, so the denylist judged the real location;
+#   2. the leaf is created with mkdirat through that fd, and opened
+#      O_NOFOLLOW | O_DIRECTORY (a symlinked or non-directory leaf fails);
+#   3. mount(2) is given /proc/self/fd/<leaf fd>, the inode that was checked,
+#      and unmount /proc/self/fd/<parent fd>/<leaf>.
+# util-linux 2.42.4 fixed its legacy mount path the same way. Without /proc
+# the pin fails closed.
 #
-# Shared since 2.3.16: network_mount had no copy of it, so an SMB / NFS
-# mount followed a symlinked target that storage_mount refused. A guard kept
-# inline in one caller is how the 8 KB /proc/mounts truncation came back in
-# network_list_mounted (2.3.4); one helper keeps the two mount paths equal.
-# `device` (a Str) is the error's context. Ok(0), or Err(MOUNT_FAILED).
-fn _mount_target_check(mount_cstr, device): Result {
-    var stbuf[STAT_BUFSZ];
-    var st_rc = _yk_lstat(mount_cstr, &stbuf);
-    if (st_rc < 0) {
-        return err_mount_failed(device, str_from("mount target stat failed"));
+# WORKAROUND for the stdlib wrapping none of open_tree / move_mount /
+# fsmount (cyrius docs/development/issues/2026-12-06-stdlib-wraps-none-of-
+# the-fd-based-mount-api.md): move to that API when it lands.
+#
+# Pin (fl_alloc'd, freed by _mount_pin_release):
+enum MountPin {
+    _YK_PIN_PFD = 0;         # parent directory fd
+    _YK_PIN_LFD = 8;         # leaf directory fd, -1 until pinned
+    _YK_PIN_CREATED = 16;    # 1 when this call created the leaf
+    _YK_PIN_LEAF = 24;       # leaf name, cstr
+    _YK_PIN_TARGET = 32;     # "/proc/self/fd/<leaf fd>", cstr
+    _YK_PIN_SIZE = 40;
+}
+
+# The path the link /proc/self/fd/<fd> names, or 0.
+fn _yk_fd_path(fd): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/proc/self/fd/");
+    str_builder_add_int(sb, fd);
+    var lb[4096];
+    var n = xreadlink(str_cstr(str_builder_build(sb)), &lb, 4096);
+    if (n <= 0) { return 0; }
+    if (n >= 4096) { return 0; }
+    return str_from_buf(&lb, n);
+}
+
+# Steps 1: Ok(pin) with the parent open and checked, or Err(reason Str).
+fn _mount_pin_parent(mount_cstr): Result {
+    var path = str_from(mount_cstr);
+    var n = str_len(path);
+    var slash = str_last_index_of(path, "/");
+    if (slash < 0) { return Err(str_from("mount target is not an absolute path")); }
+    var leaf = str_substr(path, slash + 1, n);
+    var bad_leaf = 0;
+    if (str_len(leaf) == 0) { bad_leaf = 1; }
+    if (str_eq_cstr(leaf, ".")) { bad_leaf = 1; }
+    if (str_eq_cstr(leaf, "..")) { bad_leaf = 1; }
+    if (bad_leaf == 1) { return Err(str_from("mount target has no final component")); }
+    var parent = str_from("/");
+    if (slash > 0) { parent = str_substr(path, 0, slash); }
+
+    var pfd = _yk_open_dir(str_cstr(parent));
+    if (pfd < 0) {
+        var eb = str_builder_new();
+        str_builder_add_cstr(eb, "mount target's parent cannot be opened: errno ");
+        str_builder_add_int(eb, 0 - pfd);
+        return Err(str_builder_build(eb));
     }
-    # STAT_MODE, not 24 — aarch64-Linux puts st_mode at 16 and st_uid at 24,
-    # so the literal made this guard compare a uid against S_IFLNK and the
-    # symlink check could never fire off x86_64 (2.3.4 audit).
-    var mode = load32(&stbuf + STAT_MODE);
-    var fmt = mode & 61440;   # 0xF000
-    if (fmt == 40960) {       # 0xA000 — symlink
-        return err_mount_failed(device, str_from("mount target is a symlink (TOCTOU guard)"));
+    var canon = _yk_fd_path(pfd);
+    if (canon == 0) {
+        sys_close(pfd);
+        return Err(str_from("cannot read /proc/self/fd: refusing an unpinned mount target"));
     }
-    if (fmt != 16384) {       # 0x4000 — directory
-        return err_mount_failed(device, str_from("mount target is not a directory"));
+    var want = str_builder_new();
+    str_builder_add_str(want, canon);
+    if (str_eq_cstr(canon, "/") == 0) { str_builder_add_cstr(want, "/"); }
+    str_builder_add_str(want, leaf);
+    if (str_eq_cstr(str_builder_build(want), mount_cstr) == 0) {
+        sys_close(pfd);
+        return Err(str_from("mount target is not a canonical path (a symlinked or relative component)"));
     }
-    return Ok(0);
+
+    var pin = fl_alloc(_YK_PIN_SIZE);
+    if (pin == 0) {
+        sys_close(pfd);
+        return Err(str_from("out of memory"));
+    }
+    store64(pin + _YK_PIN_PFD, pfd);
+    store64(pin + _YK_PIN_LFD, 0 - 1);
+    store64(pin + _YK_PIN_CREATED, 0);
+    store64(pin + _YK_PIN_LEAF, str_cstr(leaf));
+    store64(pin + _YK_PIN_TARGET, 0);
+    return Ok(pin);
+}
+
+# Step 2: create the leaf through the parent fd and pin it. Ok(pin) with
+# _YK_PIN_TARGET set, or Err(reason Str); the pin stays the caller's to release.
+fn _mount_pin_leaf(pin): Result {
+    var pfd = load64(pin + _YK_PIN_PFD);
+    var leaf = load64(pin + _YK_PIN_LEAF);
+    if (_yk_mkdirat(pfd, leaf, 493) == 0) { store64(pin + _YK_PIN_CREATED, 1); }
+    var lfd = _yk_openat_dir_nofollow(pfd, leaf);
+    if (lfd < 0) {
+        return Err(str_from("mount target is a symlink or not a directory (TOCTOU guard)"));
+    }
+    store64(pin + _YK_PIN_LFD, lfd);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/proc/self/fd/");
+    str_builder_add_int(sb, lfd);
+    store64(pin + _YK_PIN_TARGET, str_cstr(str_builder_build(sb)));
+    return Ok(pin);
+}
+
+# Close a pin's fds. With remove = 1 the leaf is removed too, when this call
+# created it (a failed mount leaves no directory behind; audit I165).
+fn _mount_pin_release(pin, remove) {
+    var lfd = load64(pin + _YK_PIN_LFD);
+    if (lfd >= 0) { sys_close(lfd); }
+    var pfd = load64(pin + _YK_PIN_PFD);
+    if (remove == 1) {
+        if (load64(pin + _YK_PIN_CREATED) == 1) { _yk_rmdirat(pfd, load64(pin + _YK_PIN_LEAF)); }
+    }
+    sys_close(pfd);
+    fl_free(pin);
+    return 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -2724,19 +2942,22 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
         xmkdir("/run/media", 493);
     }
-    # 2.4.1 (audit I165): remember whether THIS call made the directory, so a
-    # failed mount removes it again and never a directory that was there.
-    var mp_created = false;
-    if (_yk_path_exists(mount_cstr) == false) {
-        if (xmkdir(mount_cstr, 493) == 0) { mp_created = true; }
-    }
 
-    # TOCTOU guard: the mount target must be a real directory, not a symlink.
-    var tg_tag, tg = _mount_target_check(mount_cstr, str_from(dev_path_cstr));
-    if (is_ok(tg_tag) == 0) {
+    # The target, pinned (2.4.1, audit I163): see _mount_pin_parent. mount(2)
+    # is given the pinned inode, and a failed mount removes the directory only
+    # when this call created it (audit I165).
+    var pin_tag, pin = _mount_pin_parent(mount_cstr);
+    if (is_ok(pin_tag) == 0) {
         sakshi_span_exit();
-        return Err(tg);
+        return err_mount_failed(str_from(dev_path_cstr), pin);
     }
+    var pl_tag, pl = _mount_pin_leaf(pin);
+    if (is_ok(pl_tag) == 0) {
+        _mount_pin_release(pin, 1);
+        sakshi_span_exit();
+        return err_mount_failed(str_from(dev_path_cstr), pl);
+    }
+    var target = load64(pin + _YK_PIN_TARGET);
 
     var read_only = load64(options + 8);
     var opts_str = load64(options + 16);
@@ -2753,23 +2974,24 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (fs_type_str != 0) {
         # Explicit filesystem type
         var fs_cstr = str_cstr(fs_type_str);
-        var r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+        var r = _yk_mount(dev_path_cstr, target, fs_cstr, flags,
           _mount_data_for(fs_cstr, user_data));
         if (r < 0) {
             if ((flags & _YK_MS_RDONLY) == 0) {
                 if (_mount_errno_is_ro(0 - r)) {
                     flags = flags | _YK_MS_RDONLY;
-                    r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+                    r = _yk_mount(dev_path_cstr, target, fs_cstr, flags,
                       _mount_data_for(fs_cstr, user_data));
                 }
             }
         }
         if (r < 0) {
             var errno = 0 - r;
-            if (mp_created) { xrmdir(mount_cstr); }
+            _mount_pin_release(pin, 1);
             sakshi_span_exit();
             return map_errno_to_err(errno, "mount", str_from(dev_path_cstr));
         }
+        _mount_pin_release(pin, 0);
         sakshi_span_exit();
         var dev_id = device_id_new_cstr(dev_path_cstr);
         return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
@@ -2783,23 +3005,24 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     # EACCES / EROFS come from the device open, before any superblock is
     # read, so they say nothing about the type: rescan the WHOLE list
     # read-only rather than retrying the one type.
-    var hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+    var hit = _mount_auto_scan(dev_path_cstr, target, flags, user_data);
     if (hit < 0) {
         if ((flags & _YK_MS_RDONLY) == 0) {
             if (_mount_errno_is_ro(0 - hit)) {
                 flags = flags | _YK_MS_RDONLY;
-                hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+                hit = _mount_auto_scan(dev_path_cstr, target, flags, user_data);
             }
         }
     }
     if (hit >= 0) {
+        _mount_pin_release(pin, 0);
         sakshi_span_exit();
         var dev_id = device_id_new_cstr(dev_path_cstr);
         return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
             filesystem_from_str(_get_auto_fs_type(hit)), (flags & _YK_MS_RDONLY) != 0));
     }
 
-    if (mp_created) { xrmdir(mount_cstr); }
+    _mount_pin_release(pin, 1);
     sakshi_span_exit();
     if (_mount_errno_is_wrong_type(0 - hit)) {
         return err_unsupported_fs(str_from("auto-detect: no known filesystem"));
@@ -2830,9 +3053,22 @@ pub fn storage_unmount(mount_point_cstr): Result {
     # agnos, and its 0-arity sys_umount stub would fake success. See src/syscalls.cyr.
     # 2.4.1 (audit I171): UMOUNT_NOFOLLOW (8). With flags 0 a symlinked
     # mount-point path unmounted the link's TARGET.
-    var r = _yk_umount2(mount_point_cstr, 8);
+    # 2.4.1 (audit I163): through the pinned parent, so an ancestor swapped
+    # for a symlink cannot redirect the unmount to an unrelated mount.
+    var up_tag, up = _mount_pin_parent(mount_point_cstr);
+    if (is_ok(up_tag) == 0) {
+        sakshi_span_exit();
+        return err_unmount_failed(str_from(mount_point_cstr), up);
+    }
+    var ut = str_builder_new();
+    str_builder_add_cstr(ut, "/proc/self/fd/");
+    str_builder_add_int(ut, load64(up + _YK_PIN_PFD));
+    str_builder_add_cstr(ut, "/");
+    str_builder_add_cstr(ut, load64(up + _YK_PIN_LEAF));
+    var r = _yk_umount2(str_cstr(str_builder_build(ut)), 8);
     if (r < 0) {
         var errno = 0 - r;
+        _mount_pin_release(up, 0);
         sakshi_span_exit();
         if (errno == 1) {
             return err_permission_denied(str_from("unmount"), str_from(mount_point_cstr));
@@ -2852,8 +3088,9 @@ pub fn storage_unmount(mount_point_cstr): Result {
     # Clean up mount directory if under /run/media/. xrmdir (lib/io.cyr) handles
     # the agnos length-carrying rmdir ABI; do not call sys_rmdir directly.
     if (_unmount_rmdir_allowed(mount_point_cstr)) {
-        xrmdir(mount_point_cstr);
+        _yk_rmdirat(load64(up + _YK_PIN_PFD), load64(up + _YK_PIN_LEAF));
     }
+    _mount_pin_release(up, 0);
 
     return Ok(0);
 }
@@ -3703,9 +3940,9 @@ pub fn read_toc(dev_path_cstr): Result {
 # size `buf` to at least `nframes * 2352` bytes.
 #
 # The kernel enforces a per-call cap of 75 frames (one second) to
-# keep single-ioctl latency bounded. We enforce the same cap here
-# and return the count actually requested — callers that want a
-# whole audio track loop with the LBA from `toc_entry_start_lba`.
+# keep single-ioctl latency bounded, and so does this: nframes above 75
+# is clamped, and the result covers min(nframes, 75) frames of 2352 bytes.
+# For a whole track use read_audio_track (te_start_lba / te_length_sectors).
 #
 # struct cdrom_read_audio (x86_64 layout, 24 bytes with padding):
 #    0..3  union addr (lba i32)
@@ -4259,8 +4496,10 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
     str_builder_add_cstr(sb, attr_cstr);
     var path = str_builder_build(sb);
 
-    var attr_buf[256];
-    var attr_n = file_read_all(str_cstr(path), &attr_buf, 256);
+    # 2.4.1 (audit I184): 4096, a sysfs attribute's ceiling (one page). At
+    # 256 a longer value was cut with no signal.
+    var attr_buf[4096];
+    var attr_n = file_read_all(str_cstr(path), &attr_buf, 4096);
     if (attr_n <= 0) { return 0; }
     # 2.4.1 (audit I059): a blank attribute is no value. A model of spaces
     # trimmed to "" became the device's display name, so it showed nothing
@@ -4313,15 +4552,29 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
     # or Windows): classification then falls back to the udev branches.
     if (devpath != 0) { map_set(props, "DEVPATH", devpath); }
 
+    # 2.4.1 (audit I186): a partition directory has no device/ link and no
+    # queue/, so these reads only failed for every partition. Whole disks only.
+    var is_disk = streq(dev_type_cstr, "disk");
+
     # Read standard sysfs attributes
-    var vendor = _read_sysfs_attr(sys_path, "device/vendor");
-    if (vendor != 0) { map_set(props, "ID_VENDOR", vendor); }
+    if (is_disk) {
+        var vendor = _read_sysfs_attr(sys_path, "device/vendor");
+        if (vendor != 0) { map_set(props, "ID_VENDOR", vendor); }
 
-    var model = _read_sysfs_attr(sys_path, "device/model");
-    if (model != 0) { map_set(props, "ID_MODEL", model); }
+        var model = _read_sysfs_attr(sys_path, "device/model");
+        if (model != 0) { map_set(props, "ID_MODEL", model); }
 
-    var serial = _read_sysfs_attr(sys_path, "device/serial");
-    if (serial != 0) { map_set(props, "ID_SERIAL_SHORT", serial); }
+        var serial = _read_sysfs_attr(sys_path, "device/serial");
+        if (serial != 0) { map_set(props, "ID_SERIAL_SHORT", serial); }
+
+        # 2.4.1 (audit I181): CAP_TRIM keyed on ID_ATA_FEATURE_SET_TRIM, which
+        # udev never emits, so no device ever had it. The block layer says it
+        # directly: a nonzero queue/discard_max_bytes.
+        var dmb = _read_sysfs_attr(sys_path, "queue/discard_max_bytes");
+        if (dmb != 0) {
+            if (str_to_int(dmb) > 0) { map_set(props, "ID_ATA_FEATURE_SET_TRIM", str_from("1")); }
+        }
+    }
 
     var removable = _read_sysfs_attr(sys_path, "removable");
     if (removable != 0) {
@@ -4343,11 +4596,13 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
     }
 
     # USB IDs
-    var vid = _read_sysfs_attr(sys_path, "device/idVendor");
-    if (vid != 0) { map_set(props, "ID_VENDOR_ID", vid); }
+    if (is_disk) {
+        var vid = _read_sysfs_attr(sys_path, "device/idVendor");
+        if (vid != 0) { map_set(props, "ID_VENDOR_ID", vid); }
 
-    var pid = _read_sysfs_attr(sys_path, "device/idProduct");
-    if (pid != 0) { map_set(props, "ID_MODEL_ID", pid); }
+        var pid = _read_sysfs_attr(sys_path, "device/idProduct");
+        if (pid != 0) { map_set(props, "ID_MODEL_ID", pid); }
+    }
 
     # Build dev_path: /dev/<dev_name>
     var dp_sb = str_builder_new();
@@ -4366,6 +4621,10 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
       );
 
     var info_r_tag, info_r = device_info_from_udev(event);
+    # 2.4.1 (audit I187): the synthetic event's struct was never freed (one
+    # freelist block per device per enumeration). Its Strs and property map
+    # live on, and the DeviceInfo keeps the map; only the struct goes.
+    udev_event_free(event);
     if (is_ok(info_r_tag) == 0) { return 0; }
     var info = info_r;
 
@@ -4448,21 +4707,16 @@ pub fn enumerate_devices(sysfs_root): Result {
         var sub_entries = dir_list(sys_path);
         if (sub_entries != 0) {
             var nsub = vec_len(sub_entries);
-            # NO `continue` IN THIS LOOP.
-            #
-            # 2.3.5: this loop used two `continue` guards. In this toolchain,
-            # `continue` inside a loop whose body declares `var`s after it
-            # behaves as `break` — the loop ABORTED at the first entry that
-            # failed a guard. dir_list returns sysfs entries in directory
-            # order, so on a real disk the very first entry ("ro", "size",
-            # "device", …) failed the prefix test and killed the scan.
-            # Net effect: **partitions were never enumerated at all**, on any
-            # machine. Measured on a mock tree with 5 entries — the body ran
-            # exactly once, for j=0.
-            #
-            # CLAUDE.md documents `break` as unreliable in var-heavy loops;
-            # `continue` carries the same defect. Guard with nested `if`
-            # instead, the flag/nesting shape used elsewhere in src/.
+            # 2.3.5: this loop used two `continue` guards after the outer
+            # loop's own `continue`s, and the scan stopped at the first entry
+            # that failed one: on a real disk the very first entry ("ro",
+            # "size", "device", ...) failed the prefix test, so partitions
+            # were never enumerated, on any machine. The cause (isolated by
+            # the 2.4.1 audit, I190) was cyrius <= 6.6.2's nested-`continue`
+            # patch-index bug: an outer `continue` before a nested `for`
+            # stole the inner `continue`'s jump. Fixed in cyrius 6.6.3 (and
+            # its for-in-while variant in 6.6.20). The nested-`if` shape
+            # stays; it is correct either way.
             for (var j = 0; j < nsub; j = j + 1) {
                 var part_name = vec_get(sub_entries, j);
                 var is_candidate = 1;
@@ -4935,10 +5189,9 @@ fn _udev_handle_event(mon, listener_fn, uevent) {
     return 0;
 }
 
-# No `continue` in this loop: 2.3.5 measured a `continue` aborting the
-# partition-scan loop in this same file after one iteration, and the trigger
-# was never isolated. A monitor loop that silently stops iterating would be
-# far worse than the leak this release fixes.
+# The flag-and-if shape here dates from 2.3.5's `continue` defect, a cyrius
+# <= 6.6.2 nested-`continue` bug fixed in 6.6.3 (see the partition loop in
+# enumerate_devices). It stays: it is correct either way.
 # ---------------------------------------------------------------------------
 # The run loop's scratch arena (2.4.1, audit I191 / I192 / I193 / I200)
 # ---------------------------------------------------------------------------
@@ -5136,16 +5389,21 @@ pub fn linux_dm_enumerate(mgr): Result {
     var devices = r;
     var cache = load64(mgr + LDM_DEVICES);
 
-    # Clear and repopulate cache
-    # (hashmap doesn't have a clear, so we create a new one)
-    var new_cache = map_new();
+    # Clear and repopulate the cache. 2.4.1 (audit I093): the stdlib has
+    # map_clear (the old comment said otherwise), so the map is reused instead
+    # of a new one being left on the heap per enumeration.
+    if (cache == 0) {
+        cache = map_new();
+        store64(mgr + LDM_DEVICES, cache);
+    } else {
+        map_clear(cache);
+    }
     var n = vec_len(devices);
     for (var i = 0; i < n; i = i + 1) {
         var info = vec_get(devices, i);
         var id_str = device_id_str(di_id(info));
-        map_set(new_cache, str_cstr(id_str), info);
+        map_set(cache, str_cstr(id_str), info);
     }
-    store64(mgr + LDM_DEVICES, new_cache);
 
     sakshi_span_exit();
     return Ok(devices);
@@ -5240,6 +5498,16 @@ pub fn linux_dm_unmount(mgr, device_id): Result {
 # ---------------------------------------------------------------------------
 
 pub fn linux_dm_eject(mgr, device_id): Result {
+    # 2.4.1 (audit I094): linux_dm_with_root redirects enumeration only, and
+    # storage_eject writes the REAL /sys. A manager over another sysfs root
+    # (a test's mock tree) must not hot-remove a real disk.
+    var root = ldm_sysfs_root(mgr);
+    if (root != 0) {
+        if (str_eq_cstr(root, "/sys") == 0) {
+            return err_eject_failed(device_id_str(device_id),
+              str_from("manager reads a non-default sysfs root; refusing to eject a real device"));
+        }
+    }
     var get_r_tag, get_r = linux_dm_get(mgr, device_id);
     if (is_ok(get_r_tag) == 0) { return Err(get_r); }
     var info = get_r;
@@ -5418,8 +5686,8 @@ pub fn render_rule(rule) {
 # the characters that can break out of the KEY=="VALUE" grammar, plus every
 # control byte — a udev rule is a single line by definition.
 #
-# No `break` in these loops: CLAUDE.md documents `break` as unreliable in
-# var-heavy loops in this toolchain, so both use the scan-and-flag shape.
+# Both loops use the scan-and-flag shape. (The old reason, `break` being
+# unreliable in var-heavy loops, has not held since cyrius 3.4.6.)
 # ---------------------------------------------------------------------------
 
 enum UdevRuleLimits {
@@ -5590,8 +5858,11 @@ pub fn remove_rule(name, rules_dir_cstr): Result {
 # All of these use exec_vec / exec_capture with an absolute path and
 # one argv element per token. Never concatenate arguments into a
 # single string — sys_execve doesn't tokenize, and it doesn't do PATH
-# lookup (audit finding MED-5). UDEVADM_PATH falls back to the
-# historical /sbin location for busybox-ish distros.
+# lookup (audit finding MED-5). _udevadm_path() is the fixed
+# /usr/bin/udevadm, with no /sbin fallback (CHANGELOG 2.0.0): a host with
+# udevadm only in /sbin needs a /usr/bin symlink. Without one,
+# reload_rules, trigger_device and query_device return err_udev, and
+# list_devices returns an empty vec.
 # ---------------------------------------------------------------------------
 
 fn _udevadm_path(): i64 { return "/usr/bin/udevadm"; }
@@ -5997,6 +6268,20 @@ fn _read_at(fd, byte_offset, buf, count): i64 {
     var r = xlseek(fd, byte_offset, 0);
     if (r < 0) { return r; }
     return sys_read(fd, buf, count);
+}
+
+# An open / stat / read failure as its error kind (2.4.1, audit I135): the
+# errno was dropped, so EACCES (the normal non-root case) and an empty
+# drive's ENOMEDIUM both read as IO. Linux numbering, as map_errno_to_err.
+fn _pt_errno_err(errno, dev_path_cstr): Result {
+    var dp = str_clone(str_from(dev_path_cstr));
+    if (errno == 13) { return err_permission_denied(str_from("read partition table"), dp); }
+    if (errno == 1) { return err_permission_denied(str_from("read partition table"), dp); }
+    if (errno == 123) { return err_no_media(dp); }
+    if (errno == 2) { return err_device_not_found(dp); }
+    if (errno == 6) { return err_device_not_found(dp); }
+    if (errno == 19) { return err_device_not_found(dp); }
+    return err_io(dp);
 }
 
 # Read exactly `count` bytes at `byte_offset`, looping on short reads.
@@ -6554,9 +6839,10 @@ pub fn read_partition_table(dev_path_cstr): Result {
     # driver closing an open tray on open. Windows has no xstat.
     #ifndef CYRIUS_TARGET_WIN
     var pt_st[STAT_BUFSZ];
-    if (xstat(dev_path_cstr, &pt_st) < 0) {
+    var st_rc = xstat(dev_path_cstr, &pt_st);
+    if (st_rc < 0) {
         sakshi_span_exit();
-        return err_io(str_from(dev_path_cstr));
+        return _pt_errno_err(0 - st_rc, dev_path_cstr);
     }
     var pt_fmt = load32(&pt_st + STAT_MODE) & 61440;   # S_IFMT 0xF000
     if (pt_fmt != 24576) {                              # S_IFBLK 0x6000
@@ -6569,7 +6855,7 @@ pub fn read_partition_table(dev_path_cstr): Result {
     var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
         sakshi_span_exit();
-        return err_io(str_from(dev_path_cstr));
+        return _pt_errno_err(0 - fd, dev_path_cstr);
     }
 
     # Read sector 0 (MBR / protective MBR)
@@ -6745,8 +7031,9 @@ pub fn read_partition_table_by_name(dev_name): Result {
 # ---------------------------------------------------------------------------
 # SQL string-literal escape
 #
-# patra 1.1.1 has no prepared-statement API, so every string
-# interpolated into SQL must be escaped here. Malicious USB descriptor
+# patra has had prepared statements since 1.12 (patra_prepare /
+# patra_bind_*); moving these writes to them is the roadmap's 2.5.0 item.
+# Until then every string interpolated into SQL must be escaped here. Malicious USB descriptor
 # fields (ID_SERIAL, vendor, model) can otherwise break out of the
 # surrounding quotes — see docs/audit/2026-04-19-audit.md finding
 # HIGH-1.
@@ -6888,8 +7175,9 @@ pub fn device_db_open(path): Result {
     #     every later call became a no-op returning 0 — indistinguishable
     #     from "no devices recorded".
     #
-    # Close the old handle first, and open into a LOCAL so a failed open
-    # leaves the existing handle untouched.
+    # Close the old handle first (no orphan), and open into a LOCAL: a failed
+    # open leaves _yukti_db at 0, not a half-opened handle. The old database
+    # is closed either way, so a caller that wants it back reopens it.
     if (_yukti_db != 0) {
         patra_close(_yukti_db);
         _yukti_db = 0;
@@ -6991,6 +7279,7 @@ fn _device_key(info): i64 {
 
 pub fn device_db_record_seen(info) {
     if (_yukti_db == 0) { return 0; }
+    if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
 
     var key = _device_key(info);
     var key_cstr = str_cstr(key);
@@ -7064,6 +7353,7 @@ enum MountAction {
 
 pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
     if (_yukti_db == 0) { return 0; }
+    if (info == 0) { return 0; }   # 2.4.1 (audit I076): crashed on 0
 
     var key = _device_key(info);
     var dev_path = di_dev_path(info);
@@ -7130,6 +7420,13 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
 
 pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mount) {
     if (_yukti_db == 0) { return 0; }
+    if (serial == 0) { return 0; }   # 2.4.1 (audit I076)
+    # 2.4.1 (audit I081): a mount point longer than the 255-byte column was
+    # clamped like an identifier and stored as a DIFFERENT, truncated path,
+    # while the call reported success. A path is refused, not clamped.
+    if (mount_point != 0) {
+        if (str_len(mount_point) > 255) { return PATRA_ERR_ROWSZ; }
+    }
 
     # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
     # destroyed the stored preference while the call still returned 0. Now
@@ -7765,33 +8062,38 @@ pub fn network_mount(share, mount_point_cstr): Result {
         }
     }
 
-    # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
-    # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
-    # 2.4.1 (audit I102): remembered, so a failed mount removes it again.
-    var mp_created = false;
-    if (_yk_path_exists(mount_point_cstr) == false) {
-        if (xmkdir(mount_point_cstr, 493) == 0) { mp_created = true; }
-    }
-
-    # TOCTOU guard: storage_mount's lstat check, shared (2.3.16). Before it,
-    # a symlinked target was followed by mount(2).
-    var tg_tag, tg = _mount_target_check(mount_point_cstr, source);
-    if (is_ok(tg_tag) == 0) {
+    # The target, pinned like storage_mount's (2.4.1, audit I163: see
+    # _mount_pin_parent); a failed mount removes the directory only when this
+    # call created it (audit I102).
+    var pin_tag, pin = _mount_pin_parent(mount_point_cstr);
+    if (is_ok(pin_tag) == 0) {
         sakshi_span_exit();
-        return Err(tg);
+        return err_mount_failed(source, pin);
+    }
+    var pl_tag, pl = _mount_pin_leaf(pin);
+    if (is_ok(pl_tag) == 0) {
+        _mount_pin_release(pin, 1);
+        sakshi_span_exit();
+        return err_mount_failed(source, pl);
     }
 
     # Mount syscall: mount(source, target, fstype, flags, data)
     # _YK_MS_NOSUID=2 | _YK_MS_NODEV=4 = 6
     var flags = 6;
-    var r = _yk_mount(source_cstr, mount_point_cstr, kernel_type, flags, options_cstr);
+    var r = _yk_mount(source_cstr, load64(pin + _YK_PIN_TARGET), kernel_type, flags, options_cstr);
+    # 2.4.1 (audit I100): the option string holds the SMB password in clear;
+    # the kernel has its copy now, so ours are zeroed (the Str's bytes and the
+    # cstr copy) instead of staying in the heap for the life of the process.
+    memset(options_cstr, 0, strlen(options_cstr));
+    memset(str_data(options), 0, str_len(options));
 
     if (r < 0) {
         var errno = 0 - r;
-        if (mp_created) { xrmdir(mount_point_cstr); }
+        _mount_pin_release(pin, 1);
         sakshi_span_exit();
         return map_errno_to_err(errno, "network mount", source);
     }
+    _mount_pin_release(pin, 0);
 
     sakshi_span_exit();
 
@@ -8113,31 +8415,36 @@ pub fn gpu_info_render_node(g) { return load64(g + 56); }
 # ---------------------------------------------------------------------------
 
 fn _parse_hex_attr(s): i64 {
+    # 2.4.1 (audit I086): strict. The old parser skipped invalid bytes and
+    # wrapped past 16 digits, so garbage became a plausible-looking ID. Now a
+    # non-hex byte (other than the trailing newline) or more than 16 digits
+    # gives 0, "unknown".
     if (s == 0) { return 0; }
-    var cstr = str_cstr(s);
+    var d = str_data(s);
+    var n = str_len(s);
     var i = 0;
-    # Skip "0x" prefix if present
-    if (load8(cstr) == 0x30) {
-        if (load8(cstr + 1) == 0x78) { i = 2; }
-        elif (load8(cstr + 1) == 0x58) { i = 2; }
+    if (n >= 2) {
+        if (load8(d) == 0x30) {
+            if (load8(d + 1) == 0x78) { i = 2; }
+            elif (load8(d + 1) == 0x58) { i = 2; }
+        }
     }
     var val = 0;
-    var c = load8(cstr + i);
-    while (c != 0) {
-        if (c == 10) { c = 0; }
-        elif (c == 13) { c = 0; }
-        elif (c >= 0x30) {
-            if (c <= 0x39) {
-                val = val * 16 + (c - 0x30);
-            }
-            elif (c >= 0x61) {
-                if (c <= 0x66) { val = val * 16 + (c - 0x61 + 10); }
-            }
-            elif (c >= 0x41) {
-                if (c <= 0x46) { val = val * 16 + (c - 0x41 + 10); }
-            }
+    var digits = 0;
+    for (var k = i; k < n; k = k + 1) {
+        var c = load8(d + k);
+        var v = 0 - 1;
+        if (c >= 0x30) { if (c <= 0x39) { v = c - 0x30; } }
+        if (c >= 0x61) { if (c <= 0x66) { v = c - 0x61 + 10; } }
+        if (c >= 0x41) { if (c <= 0x46) { v = c - 0x41 + 10; } }
+        if (c == 10) { v = 0 - 2; }
+        if (c == 13) { v = 0 - 2; }
+        if (v == 0 - 1) { return 0; }
+        if (v >= 0) {
+            digits = digits + 1;
+            if (digits > 16) { return 0; }
+            val = val * 16 + v;
         }
-        if (c != 0) { i = i + 1; c = load8(cstr + i); }
     }
     return val;
 }
@@ -8318,9 +8625,39 @@ pub fn enumerate_gpus_sysfs(sysfs_root) {
 # gpu_count — quick check for how many GPUs are available
 # ---------------------------------------------------------------------------
 
+# True for a DRM card node name: "card" and digits only (not "card0-DP-1",
+# "renderD128" or "version").
+fn _gpu_is_card_name(name_cstr): bool {
+    if (load8(name_cstr) != 0x63) { return false; }      # 'c'
+    if (load8(name_cstr + 1) != 0x61) { return false; }  # 'a'
+    if (load8(name_cstr + 2) != 0x72) { return false; }  # 'r'
+    if (load8(name_cstr + 3) != 0x64) { return false; }  # 'd'
+    var j = 4;
+    var digits = 0;
+    var c = load8(name_cstr + j);
+    while (c != 0) {
+        if (c < 0x30) { return false; }
+        if (c > 0x39) { return false; }
+        digits = digits + 1;
+        j = j + 1;
+        c = load8(name_cstr + j);
+    }
+    if (digits == 0) { return false; }
+    return true;
+}
+
 pub fn gpu_count() {
-    var gpus = enumerate_gpus();
-    return vec_len(gpus);
+    # 2.4.1 (audit I089): this built and kept a full GpuInfo per card (sysfs
+    # reads, render-node lookup) only to count them: ~2.5 KB and ~67 us per
+    # call. The card nodes are counted by name instead.
+    var entries = dir_list(str_from("/sys/class/drm"));
+    if (entries == 0) { return 0; }
+    var count = 0;
+    var n = vec_len(entries);
+    for (var i = 0; i < n; i = i + 1) {
+        if (_gpu_is_card_name(str_cstr(vec_get(entries, i)))) { count = count + 1; }
+    }
+    return count;
 }
 
 # ---------------------------------------------------------------------------
@@ -8404,7 +8741,7 @@ pub fn gpu_info_report(g) {
 # ALSA's own ceiling is SNDRV_CARDS = 32. A larger index in
 # /proc/asound/cards is not a card number.
 enum AudioLimits {
-    AUDIO_MAX_CARDS = 32;
+    AUDIO_MAX_CARDS = 256;   # 2.4.1 (audit I045 / I049): SNDRV_CARDS' ceiling; 32 is only the default
 }
 
 enum AudioDirection {
@@ -8481,8 +8818,7 @@ fn _audio_parse_pcm_name(name_cstr): i64 {
     if (load8(name_cstr + 2) != 0x6D) { return 0 - 1; }   # 'm'
     if (load8(name_cstr + 3) != 0x43) { return 0 - 1; }   # 'C'
 
-    # Card number: digits at offset 4.. (CLAUDE.md: avoid `break` in
-    # var-heavy loops; use a done flag).
+    # Card number: digits at offset 4.., with a done flag.
     var i = 4;
     var card = 0;
     var card_digits = 0;
@@ -8589,6 +8925,11 @@ fn _audio_parse_cards_text(content): i64 {
             else { p = p + 1; }
         }
         if (p >= llen) { continue; }
+        # 2.4.1 (audit I048): the kernel prints a card line as "%2i [" (at
+        # most one leading space) and the longname under it indented by 22
+        # spaces. The longname is device-controlled (a USB device names
+        # itself), so an indented line is never taken for a card line.
+        if (p > 1) { continue; }
 
         # Card index — leading digits
         var idx = 0;

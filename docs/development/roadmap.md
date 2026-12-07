@@ -38,8 +38,11 @@ shipped in 2.4.0: 845/845 on a Cortex-A72 Pi 4):
       the suite itself has not.
 - [ ] **agnos: run the statfs / lstat bridges on a real kernel.**
       Disassembly shows `_yk_statfs` reaching statfs #103 and `_yk_lstat`
-      reaching lstat #102, and the 9001–9010 stub band is gone. Neither has
-      been run on agnos.
+      reaching lstat #102, and the 9001–9010 stub band is gone. The
+      2026-12-06 audit (I229) reports both correct on agnos 1.57.19
+      (QEMU + KVM + OVMF) and under mirshi 1.13.1. That is an audit
+      agent's run, not yet repeated here; close this once a repeatable
+      script (e.g. `scripts/agnos-runtime.sh`) has run it.
 
 ## Audit follow-through — 2.3.x residue
 
@@ -117,19 +120,13 @@ ownership questions it deliberately did NOT settle:
       consumer contract to settle with them, not a unilateral repair.
       (`storage_unmount`'s `rmdir` gate, filed beside this item, was fixed
       in 2.3.16.)
-- [ ] **`lib/fs.cyr`'s `dir_list` / `is_dir` scratch is no longer
-      reentrant.** 6.5.29 changed `var buf = alloc(4096)` to
-      `var sbuf[4096]; var buf = &sbuf;` (`lib/fs.cyr:125, 178, 357, 378`).
-      The stdlib comment justifies it as "per-call and therefore
-      per-THREAD", but in Cyrius `var buf[N]` inside a function body is
-      **static data** — `docs/development/cyrius-usage.md` says so
-      explicitly. yukti's seven call sites are safe today (single-threaded,
-      no nesting): `src/gpu.cyr:152`, `src/audio.cyr:428`,
-      `src/udev.cyr:297, :393, :419`, `src/optical.cyr:603, :608`. The
-      upside is a 4104 B/call bump-heap saving per enumeration, which
-      matters for exactly the long-running consumers above. Recorded so the
-      lost guarantee is a known constraint — verify before any nested or
-      threaded enumeration lands.
+- [x] **`lib/fs.cyr`'s `dir_list` / `is_dir` scratch reentrancy** —
+      closed by the 2026-12-06 audit (I023). This item assumed a fn-local
+      `var buf[N]` is static data. Since cyrius 6.3.15 it is per-call,
+      per-thread stack storage up to the ~120 KiB frame budget (measured: a
+      recursive fn keeps its own 16-byte array at each depth), so the
+      stdlib's "per-call and therefore per-THREAD" comment is right and
+      the 4 KiB scratch is reentrant.
 ### Structural / test quality
 
 - [ ] **Adopt `defer { sakshi_span_exit(); }`.** Verified to run on every
@@ -210,12 +207,11 @@ ownership questions it deliberately did NOT settle:
 Most of the audit's MEDIUM residue landed in 2.4.1's second and third passes.
 That covers mount lookup by device number, eject, GPT integrity, 4Kn, logical
 partitions, CD-Extra, per-call retention, and the monitor's per-event scratch
-arena. Still open (`docs/audit/2026-12-06-audit.md`):
+arena. A fourth pass worked around the three upstream bugs: sakshi's TSC exit,
+`STATFS_FRSIZE`, and the fd-based mount API, via the `/proc/self/fd` pin.
+Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **`filesystem_usage` in `f_frsize` units (I148 / I149)**, once the
-      stdlib names `STATFS_FRSIZE`: cyrius
-      `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`.
-- [ ] **The 157 LOW / INFO findings** in the audit's appendix: stale
+- [ ] **The 116 LOW / INFO findings** in the audit's appendix: stale
       comments and docs, gate gaps, and defence-in-depth items.
 
 ## Next minor — 2.5.0: security hardening + prepared statements
@@ -228,14 +224,13 @@ Second pass on the 2026-04-19 P(-1) audit. Pulls in cyrius
 surfaces (flagged at 2.1.4 ship time as the next defense-in-depth
 opportunity).
 
-- [ ] **`open_tree(2)` + `move_mount(2)` atomic mount path** —
-      closes the TOCTOU window that `newfstatat` still leaves open
-      (audit MED-2; 2026-12-06 measured it at 265 / 3,000, so it is not
-      narrow). **Blocked upstream**: cyrius 6.7.18 wraps none of
-      fsopen / fsconfig / fsmount / move_mount / open_tree, and the
-      raw-syscall gate allows no site (filed as cyrius
-      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). The
-      `/proc/self/fd` pin below needs no new wrapper.
+- [ ] **`open_tree(2)` + `move_mount(2)` mount path** — 2.4.1 closed the
+      TOCTOU window (audit MED-2 / I163) with the `/proc/self/fd` pin, the
+      workaround for cyrius 6.7.18 wrapping none of fsopen / fsconfig /
+      fsmount / move_mount / open_tree (filed as cyrius
+      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). Move to
+      the fd-based API once the stdlib wraps it, then drop the pin's
+      `/proc` dependency.
 - [ ] **Landlock filesystem-access rules on mount points** —
       restricts the mount syscall's filesystem write surface
       using `lib/security.cyr` (Cyrius 5.7.35). Layered on top
@@ -272,13 +267,6 @@ opportunity).
       `/run/udev/data/b<MAJ>:<MIN>` (E: lines) into the synthetic event
       before `device_info_from_udev`, after the kernel-facts class. A SAT
       USB enclosure's record says `ID_BUS=ata`.
-- [ ] **Pin the mount target — audit I163.** Open the parent
-      `O_DIRECTORY`, check `/proc/self/fd/<fd>` equals the requested
-      parent, then mkdir, lstat and mount through the pin (util-linux
-      2.42.4). The audit measured the final-component swap winning 265 of
-      3,000 attempts. An ancestor symlink needs no race at all. The fd-based
-      mount API is the better end state but is not wrapped: cyrius
-      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`.
 - [ ] **Preference keys for serial-less devices — audit I075.** The
       serial-keyed API cannot reach `_device_key`'s vendor:model rows, and
       every serial-less device shares one preference.
@@ -340,7 +328,7 @@ each:
 | argonaut    | Policy-driven automount on boot                    | yukti API ready                       |
 | aethersafha | Notifications for mount/unmount events             | yukti API ready                       |
 | vani        | Audio device discovery → descriptor → open         | unblocked by 2.2.0 — vani 0.3.x ready |
-| AGNOS kernel| `dist/yukti-core.cyr` PCI tables + DeviceClass     | shipping since 2.0.0                  |
+| AGNOS kernel| `dist/yukti-core.cyr` PCI tables + DeviceClass     | designed for since 2.0.0; not consumed yet (2.4.0 downstream check) |
 
 ## Future / unscheduled
 

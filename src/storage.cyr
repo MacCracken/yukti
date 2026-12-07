@@ -140,31 +140,65 @@ pub fn filesystem_usage(mount_point_cstr): Result {
         return err_io(str_builder_build(sb));
     }
 
-    var bsize = statfs_bsize(&buf);
-    var blocks = load64(&buf + STATFS_BLOCKS);
-    var bfree = load64(&buf + STATFS_BFREE);
-    var bavail = load64(&buf + STATFS_BAVAIL);
+    return _statfs_usage_from(&buf);
+}
+
+# f_frsize: the unit Linux counts f_blocks / f_bfree / f_bavail in (2.4.1,
+# audit I148 / I149). filesystem_usage multiplied them by f_bsize, the
+# preferred I/O size. The two agree on ext4 / xfs / btrfs, so nothing showed,
+# but a FUSE filesystem sets its own: sshfs to a macOS host reported a size
+# off by the ratio of the two.
+#
+# WORKAROUND: the stdlib names no STATFS_FRSIZE yet (cyrius
+# docs/development/issues/2026-11-03-statfs-names-no-inode-or-fragment-
+# fields.md). Swap _YK_STATFS_FRSIZE for the stdlib's name when it lands.
+# Linux's struct statfs is the same 120 bytes on x86_64 and aarch64, with
+# f_frsize at 72. Darwin, agnos and Windows have no f_frsize: f_bsize is
+# their unit. A 0 f_frsize (some old kernels) falls back to f_bsize too.
+enum StatfsFrsize {
+    _YK_STATFS_FRSIZE = 72;
+}
+
+fn _yk_statfs_unit(buf): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var fr = load64(buf + _YK_STATFS_FRSIZE);
+    if (fr > 0) { return fr; }
+    #endif
+    return statfs_bsize(buf);
+}
+
+# The usage figures from a filled statfs buffer (split out of
+# filesystem_usage in 2.4.1 so the arithmetic is testable on a crafted one).
+fn _statfs_usage_from(buf): Result {
+    var unit = _yk_statfs_unit(buf);
+    var blocks = load64(buf + STATFS_BLOCKS);
+    var bfree = load64(buf + STATFS_BFREE);
+    var bavail = load64(buf + STATFS_BAVAIL);
 
     # 2.3.8: every field here is attacker-influenceable. statfs is a kernel
     # call, but a FUSE or network filesystem supplies these numbers itself, so
     # they are NOT trustworthy bounds. Reject nonsense before doing arithmetic
-    # on it: a negative block size or count means the multiply below is
-    # meaningless, and an absurd f_bsize makes `blocks * bsize` overflow i64.
-    if (bsize <= 0) { return err_io(str_from("statfs: non-positive f_bsize")); }
-    if (bsize > 1048576) { return err_io(str_from("statfs: implausible f_bsize")); }
+    # on it: a negative unit or count means the multiply below is meaningless.
+    #
+    # 2.4.1 (audit I147): the unit ceiling was 1 MiB, which refused real
+    # filesystems (hugetlbfs with 2 MiB or 1 GiB pages, CephFS, ZFS with a
+    # large recordsize). The overflow check below is what bounds the multiply,
+    # so the ceiling is now 1 GiB, the largest page size Linux has.
+    if (unit <= 0) { return err_io(str_from("statfs: non-positive block size")); }
+    if (unit > 1073741824) { return err_io(str_from("statfs: implausible block size")); }
     if (blocks < 0) { return err_io(str_from("statfs: negative f_blocks")); }
     if (bfree < 0) { bfree = 0; }
     if (bavail < 0) { bavail = 0; }
     if (bfree > blocks) { bfree = blocks; }
     if (bavail > blocks) { bavail = blocks; }
-    # blocks * bsize must not overflow: i64max / bsize is the largest safe count.
-    if (blocks > 9223372036854775807 / bsize) {
+    # blocks * unit must not overflow: i64max / unit is the largest safe count.
+    if (blocks > 9223372036854775807 / unit) {
         return err_io(str_from("statfs: block count overflows i64 bytes"));
     }
 
-    var total_bytes = blocks * bsize;
-    var free_bytes = bfree * bsize;
-    var available_bytes = bavail * bsize;
+    var total_bytes = blocks * unit;
+    var free_bytes = bfree * unit;
+    var available_bytes = bavail * unit;
     var used_bytes = total_bytes - free_bytes;
 
     # `(used_bytes * 10000) / total_bytes` overflowed i64 once used_bytes passed
@@ -265,9 +299,10 @@ fn _starts_with_dir(path_cstr, prefix): bool {
 fn _path_has_traversal(path_cstr): bool {
     var len = strlen(path_cstr);
     if (len == 0) { return true; }
-    # 2.4.1 (audit I163): a trailing '/' ("/mnt/link/") makes the final-
-    # component lstat in _mount_target_check FOLLOW a symlinked target,
-    # so the TOCTOU guard saw the directory it points to and passed.
+    # 2.4.1 (audit I163): a trailing '/' ("/mnt/link/") made the old
+    # final-component lstat guard FOLLOW a symlinked target, so it saw the
+    # directory the link points to and passed. (The target is pinned now,
+    # see _mount_pin_parent; canonical paths have no trailing '/' anyway.)
     # Canonical paths have none; "/" alone is the denylist's to refuse.
     if (len > 1) {
         if (load8(path_cstr + len - 1) == 47) { return true; }
@@ -1101,39 +1136,129 @@ enum AutoFs {
 }
 
 # ---------------------------------------------------------------------------
-# Mount-target guard — shared by storage_mount and network_mount (2.3.16)
+# The mount target, pinned — shared by storage_mount, network_mount and
+# storage_unmount (2.4.1, audit I163)
 # ---------------------------------------------------------------------------
-# TOCTOU guard (audit finding MED-2, CVE-2026-27456 class): between
-# validate_mount_point and mount(2) an attacker with write access to the
-# mount parent could symlink the target at /etc or similar. lstat via
-# newfstatat(AT_SYMLINK_NOFOLLOW) refuses to follow the final component — if
-# it's a symlink we abort. _yk_lstat (src/syscalls.cyr) issues it through the
-# stdlib wrapper.
-#   S_IFMT = 0xF000, S_IFLNK = 0xA000, S_IFDIR = 0x4000
+# validate_mount_point and the 2.3.16 lstat guard judged the PATH, and then
+# mkdir and mount(2) resolved it again. A symlinked ancestor got through both
+# checks with no race at all (/tmp/x/link -> / with target /tmp/x/link/etc),
+# and swapping the leaf between the check and the mount won 265 of 3,000
+# tries. Now:
+#   1. the parent directory is opened, and its real path (the
+#      /proc/self/fd/<fd> link) joined with the leaf must be EXACTLY the
+#      requested path, so the denylist judged the real location;
+#   2. the leaf is created with mkdirat through that fd, and opened
+#      O_NOFOLLOW | O_DIRECTORY (a symlinked or non-directory leaf fails);
+#   3. mount(2) is given /proc/self/fd/<leaf fd>, the inode that was checked,
+#      and unmount /proc/self/fd/<parent fd>/<leaf>.
+# util-linux 2.42.4 fixed its legacy mount path the same way. Without /proc
+# the pin fails closed.
 #
-# Shared since 2.3.16: network_mount had no copy of it, so an SMB / NFS
-# mount followed a symlinked target that storage_mount refused. A guard kept
-# inline in one caller is how the 8 KB /proc/mounts truncation came back in
-# network_list_mounted (2.3.4); one helper keeps the two mount paths equal.
-# `device` (a Str) is the error's context. Ok(0), or Err(MOUNT_FAILED).
-fn _mount_target_check(mount_cstr, device): Result {
-    var stbuf[STAT_BUFSZ];
-    var st_rc = _yk_lstat(mount_cstr, &stbuf);
-    if (st_rc < 0) {
-        return err_mount_failed(device, str_from("mount target stat failed"));
+# WORKAROUND for the stdlib wrapping none of open_tree / move_mount /
+# fsmount (cyrius docs/development/issues/2026-12-06-stdlib-wraps-none-of-
+# the-fd-based-mount-api.md): move to that API when it lands.
+#
+# Pin (fl_alloc'd, freed by _mount_pin_release):
+enum MountPin {
+    _YK_PIN_PFD = 0;         # parent directory fd
+    _YK_PIN_LFD = 8;         # leaf directory fd, -1 until pinned
+    _YK_PIN_CREATED = 16;    # 1 when this call created the leaf
+    _YK_PIN_LEAF = 24;       # leaf name, cstr
+    _YK_PIN_TARGET = 32;     # "/proc/self/fd/<leaf fd>", cstr
+    _YK_PIN_SIZE = 40;
+}
+
+# The path the link /proc/self/fd/<fd> names, or 0.
+fn _yk_fd_path(fd): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/proc/self/fd/");
+    str_builder_add_int(sb, fd);
+    var lb[4096];
+    var n = xreadlink(str_cstr(str_builder_build(sb)), &lb, 4096);
+    if (n <= 0) { return 0; }
+    if (n >= 4096) { return 0; }
+    return str_from_buf(&lb, n);
+}
+
+# Steps 1: Ok(pin) with the parent open and checked, or Err(reason Str).
+fn _mount_pin_parent(mount_cstr): Result {
+    var path = str_from(mount_cstr);
+    var n = str_len(path);
+    var slash = str_last_index_of(path, "/");
+    if (slash < 0) { return Err(str_from("mount target is not an absolute path")); }
+    var leaf = str_substr(path, slash + 1, n);
+    var bad_leaf = 0;
+    if (str_len(leaf) == 0) { bad_leaf = 1; }
+    if (str_eq_cstr(leaf, ".")) { bad_leaf = 1; }
+    if (str_eq_cstr(leaf, "..")) { bad_leaf = 1; }
+    if (bad_leaf == 1) { return Err(str_from("mount target has no final component")); }
+    var parent = str_from("/");
+    if (slash > 0) { parent = str_substr(path, 0, slash); }
+
+    var pfd = _yk_open_dir(str_cstr(parent));
+    if (pfd < 0) {
+        var eb = str_builder_new();
+        str_builder_add_cstr(eb, "mount target's parent cannot be opened: errno ");
+        str_builder_add_int(eb, 0 - pfd);
+        return Err(str_builder_build(eb));
     }
-    # STAT_MODE, not 24 — aarch64-Linux puts st_mode at 16 and st_uid at 24,
-    # so the literal made this guard compare a uid against S_IFLNK and the
-    # symlink check could never fire off x86_64 (2.3.4 audit).
-    var mode = load32(&stbuf + STAT_MODE);
-    var fmt = mode & 61440;   # 0xF000
-    if (fmt == 40960) {       # 0xA000 — symlink
-        return err_mount_failed(device, str_from("mount target is a symlink (TOCTOU guard)"));
+    var canon = _yk_fd_path(pfd);
+    if (canon == 0) {
+        sys_close(pfd);
+        return Err(str_from("cannot read /proc/self/fd: refusing an unpinned mount target"));
     }
-    if (fmt != 16384) {       # 0x4000 — directory
-        return err_mount_failed(device, str_from("mount target is not a directory"));
+    var want = str_builder_new();
+    str_builder_add_str(want, canon);
+    if (str_eq_cstr(canon, "/") == 0) { str_builder_add_cstr(want, "/"); }
+    str_builder_add_str(want, leaf);
+    if (str_eq_cstr(str_builder_build(want), mount_cstr) == 0) {
+        sys_close(pfd);
+        return Err(str_from("mount target is not a canonical path (a symlinked or relative component)"));
     }
-    return Ok(0);
+
+    var pin = fl_alloc(_YK_PIN_SIZE);
+    if (pin == 0) {
+        sys_close(pfd);
+        return Err(str_from("out of memory"));
+    }
+    store64(pin + _YK_PIN_PFD, pfd);
+    store64(pin + _YK_PIN_LFD, 0 - 1);
+    store64(pin + _YK_PIN_CREATED, 0);
+    store64(pin + _YK_PIN_LEAF, str_cstr(leaf));
+    store64(pin + _YK_PIN_TARGET, 0);
+    return Ok(pin);
+}
+
+# Step 2: create the leaf through the parent fd and pin it. Ok(pin) with
+# _YK_PIN_TARGET set, or Err(reason Str); the pin stays the caller's to release.
+fn _mount_pin_leaf(pin): Result {
+    var pfd = load64(pin + _YK_PIN_PFD);
+    var leaf = load64(pin + _YK_PIN_LEAF);
+    if (_yk_mkdirat(pfd, leaf, 493) == 0) { store64(pin + _YK_PIN_CREATED, 1); }
+    var lfd = _yk_openat_dir_nofollow(pfd, leaf);
+    if (lfd < 0) {
+        return Err(str_from("mount target is a symlink or not a directory (TOCTOU guard)"));
+    }
+    store64(pin + _YK_PIN_LFD, lfd);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/proc/self/fd/");
+    str_builder_add_int(sb, lfd);
+    store64(pin + _YK_PIN_TARGET, str_cstr(str_builder_build(sb)));
+    return Ok(pin);
+}
+
+# Close a pin's fds. With remove = 1 the leaf is removed too, when this call
+# created it (a failed mount leaves no directory behind; audit I165).
+fn _mount_pin_release(pin, remove) {
+    var lfd = load64(pin + _YK_PIN_LFD);
+    if (lfd >= 0) { sys_close(lfd); }
+    var pfd = load64(pin + _YK_PIN_PFD);
+    if (remove == 1) {
+        if (load64(pin + _YK_PIN_CREATED) == 1) { _yk_rmdirat(pfd, load64(pin + _YK_PIN_LEAF)); }
+    }
+    sys_close(pfd);
+    fl_free(pin);
+    return 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -1183,19 +1308,22 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
         xmkdir("/run/media", 493);
     }
-    # 2.4.1 (audit I165): remember whether THIS call made the directory, so a
-    # failed mount removes it again and never a directory that was there.
-    var mp_created = false;
-    if (_yk_path_exists(mount_cstr) == false) {
-        if (xmkdir(mount_cstr, 493) == 0) { mp_created = true; }
-    }
 
-    # TOCTOU guard: the mount target must be a real directory, not a symlink.
-    var tg_tag, tg = _mount_target_check(mount_cstr, str_from(dev_path_cstr));
-    if (is_ok(tg_tag) == 0) {
+    # The target, pinned (2.4.1, audit I163): see _mount_pin_parent. mount(2)
+    # is given the pinned inode, and a failed mount removes the directory only
+    # when this call created it (audit I165).
+    var pin_tag, pin = _mount_pin_parent(mount_cstr);
+    if (is_ok(pin_tag) == 0) {
         sakshi_span_exit();
-        return Err(tg);
+        return err_mount_failed(str_from(dev_path_cstr), pin);
     }
+    var pl_tag, pl = _mount_pin_leaf(pin);
+    if (is_ok(pl_tag) == 0) {
+        _mount_pin_release(pin, 1);
+        sakshi_span_exit();
+        return err_mount_failed(str_from(dev_path_cstr), pl);
+    }
+    var target = load64(pin + _YK_PIN_TARGET);
 
     var read_only = load64(options + 8);
     var opts_str = load64(options + 16);
@@ -1212,23 +1340,24 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (fs_type_str != 0) {
         # Explicit filesystem type
         var fs_cstr = str_cstr(fs_type_str);
-        var r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+        var r = _yk_mount(dev_path_cstr, target, fs_cstr, flags,
           _mount_data_for(fs_cstr, user_data));
         if (r < 0) {
             if ((flags & _YK_MS_RDONLY) == 0) {
                 if (_mount_errno_is_ro(0 - r)) {
                     flags = flags | _YK_MS_RDONLY;
-                    r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+                    r = _yk_mount(dev_path_cstr, target, fs_cstr, flags,
                       _mount_data_for(fs_cstr, user_data));
                 }
             }
         }
         if (r < 0) {
             var errno = 0 - r;
-            if (mp_created) { xrmdir(mount_cstr); }
+            _mount_pin_release(pin, 1);
             sakshi_span_exit();
             return map_errno_to_err(errno, "mount", str_from(dev_path_cstr));
         }
+        _mount_pin_release(pin, 0);
         sakshi_span_exit();
         var dev_id = device_id_new_cstr(dev_path_cstr);
         return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
@@ -1242,23 +1371,24 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     # EACCES / EROFS come from the device open, before any superblock is
     # read, so they say nothing about the type: rescan the WHOLE list
     # read-only rather than retrying the one type.
-    var hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+    var hit = _mount_auto_scan(dev_path_cstr, target, flags, user_data);
     if (hit < 0) {
         if ((flags & _YK_MS_RDONLY) == 0) {
             if (_mount_errno_is_ro(0 - hit)) {
                 flags = flags | _YK_MS_RDONLY;
-                hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+                hit = _mount_auto_scan(dev_path_cstr, target, flags, user_data);
             }
         }
     }
     if (hit >= 0) {
+        _mount_pin_release(pin, 0);
         sakshi_span_exit();
         var dev_id = device_id_new_cstr(dev_path_cstr);
         return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
             filesystem_from_str(_get_auto_fs_type(hit)), (flags & _YK_MS_RDONLY) != 0));
     }
 
-    if (mp_created) { xrmdir(mount_cstr); }
+    _mount_pin_release(pin, 1);
     sakshi_span_exit();
     if (_mount_errno_is_wrong_type(0 - hit)) {
         return err_unsupported_fs(str_from("auto-detect: no known filesystem"));
@@ -1289,9 +1419,22 @@ pub fn storage_unmount(mount_point_cstr): Result {
     # agnos, and its 0-arity sys_umount stub would fake success. See src/syscalls.cyr.
     # 2.4.1 (audit I171): UMOUNT_NOFOLLOW (8). With flags 0 a symlinked
     # mount-point path unmounted the link's TARGET.
-    var r = _yk_umount2(mount_point_cstr, 8);
+    # 2.4.1 (audit I163): through the pinned parent, so an ancestor swapped
+    # for a symlink cannot redirect the unmount to an unrelated mount.
+    var up_tag, up = _mount_pin_parent(mount_point_cstr);
+    if (is_ok(up_tag) == 0) {
+        sakshi_span_exit();
+        return err_unmount_failed(str_from(mount_point_cstr), up);
+    }
+    var ut = str_builder_new();
+    str_builder_add_cstr(ut, "/proc/self/fd/");
+    str_builder_add_int(ut, load64(up + _YK_PIN_PFD));
+    str_builder_add_cstr(ut, "/");
+    str_builder_add_cstr(ut, load64(up + _YK_PIN_LEAF));
+    var r = _yk_umount2(str_cstr(str_builder_build(ut)), 8);
     if (r < 0) {
         var errno = 0 - r;
+        _mount_pin_release(up, 0);
         sakshi_span_exit();
         if (errno == 1) {
             return err_permission_denied(str_from("unmount"), str_from(mount_point_cstr));
@@ -1311,8 +1454,9 @@ pub fn storage_unmount(mount_point_cstr): Result {
     # Clean up mount directory if under /run/media/. xrmdir (lib/io.cyr) handles
     # the agnos length-carrying rmdir ABI; do not call sys_rmdir directly.
     if (_unmount_rmdir_allowed(mount_point_cstr)) {
-        xrmdir(mount_point_cstr);
+        _yk_rmdirat(load64(up + _YK_PIN_PFD), load64(up + _YK_PIN_LEAF));
     }
+    _mount_pin_release(up, 0);
 
     return Ok(0);
 }

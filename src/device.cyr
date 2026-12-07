@@ -122,16 +122,25 @@ pub fn device_info_new(id, dev_path, class) {
 # It frees the STRUCT only. The Str fields are borrowed — device_info_new and
 # the di_set_* setters store caller-allocated pointers without copying, so
 # this cannot free them without double-freeing memory the caller may still
-# hold. Those remain bump-allocated: ~104 bytes per fully-populated device
-# (a 24-byte device id plus 16 bytes per Str). Reclaiming those needs the
-# ownership model that `enumerate_devices_into(pool)` would provide — new
-# surface, tracked separately.
-# (see comment in device_info_new). Kept in the API for symmetry
-# with device_event_free / udev_event_free and to let consumers
-# declare intent; removes the call-site churn if we later switch
-# back to fl_alloc under a specialized short-lived workload.
+# hold. Those remain bump-allocated: 88 B per device measured at 2.3.7 (the
+# device id and the Str headers; their contents are extra). Reclaiming them
+# needs the ownership model a pool API would provide: new surface, tracked
+# in the roadmap.
+enum DiFreed {
+    _YK_DI_FREED = 0x7FD1F7EE;   # no DeviceState has this value
+}
+
 pub fn device_info_free(info) {
     if (info == 0) { return 0; }
+    # 2.4.1 (audit I063): a second free of the same block made the recycle
+    # list cyclic, so the next two device_info_new calls handed out ONE
+    # block. A freed DeviceInfo is marked in DI_STATE (device_info_new
+    # overwrites it), and freeing a marked one is refused.
+    if (load64(info + DI_STATE) == _YK_DI_FREED) {
+        sakshi_warn("device_info_free: double free ignored", 37);
+        return 0;
+    }
+    store64(info + DI_STATE, _YK_DI_FREED);
     if (_threads_active != 0) { return 0; }   # 2.4.1: see device_info_new
     store64(info + DI_ID, _di_recycled);
     _di_recycled = info;

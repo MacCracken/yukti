@@ -94,7 +94,7 @@ fn main() {
     alloc_init();
     test_my_feature();
     var r = assert_summary();
-    syscall(60, r);
+    sys_exit(r);   # never a raw syscall(60, ...): CI's raw-syscall gate covers tests/
 }
 main();
 ```
@@ -114,7 +114,7 @@ fn main() {
     var b = bench_new("module/operation");
     bench_run_batch(b, &_b_my_op, 10000, 100);
     bench_report(b);
-    syscall(60, 0);
+    sys_exit(0);
 }
 main();
 ```

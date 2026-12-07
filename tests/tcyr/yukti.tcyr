@@ -3678,6 +3678,227 @@ fn test_parse_uevent_header_rule() {
     return 0;
 }
 
+# 2.4.1 (audit I148 / I149 / I147): sizes count in f_frsize, not f_bsize,
+# and a large real block size is accepted (workaround until the stdlib
+# names STATFS_FRSIZE; see _yk_statfs_unit).
+fn _sf_buf(bsize, frsize, blocks, bfree, bavail) {
+    var b = alloc(STATFS_BUFSZ);
+    memset(b, 0, STATFS_BUFSZ);
+    store64(b + STATFS_BSIZE, bsize);
+    store64(b + _YK_STATFS_FRSIZE, frsize);
+    store64(b + STATFS_BLOCKS, blocks);
+    store64(b + STATFS_BFREE, bfree);
+    store64(b + STATFS_BAVAIL, bavail);
+    return b;
+}
+
+fn test_statfs_frsize_unit() {
+    test_group("statfs unit");
+    # sshfs-style: f_bsize 4096 (I/O hint), f_frsize 512 (the counting unit).
+    var u_tag, u = _statfs_usage_from(_sf_buf(4096, 512, 1000, 250, 200));
+    assert(is_ok(u_tag), "usage computes");
+    if (is_ok(u_tag)) {
+        assert_eq(load64(u), 512000, "total counts in f_frsize units");
+        assert_eq(load64(u + 8), 384000, "used counts in f_frsize units");
+        assert_eq(load64(u + 16), 102400, "available counts in f_frsize units");
+        assert_eq(load64(u + 24), 7500, "75.00 % used");
+    }
+    # f_frsize 0 (old kernels) falls back to f_bsize.
+    var z_tag, z = _statfs_usage_from(_sf_buf(4096, 0, 10, 0, 0));
+    if (is_ok(z_tag)) { assert_eq(load64(z), 40960, "f_frsize 0 falls back to f_bsize"); }
+    assert(is_ok(z_tag), "fallback computes");
+    # hugetlbfs with 2 MiB pages was refused by the 1 MiB ceiling.
+    var h_tag, h = _statfs_usage_from(_sf_buf(2097152, 2097152, 10, 5, 5));
+    assert(is_ok(h_tag), "a 2 MiB block size is accepted");
+    if (is_ok(h_tag)) { assert_eq(load64(h), 20971520, "hugetlbfs total"); }
+    # The overflow guard still bounds the multiply.
+    var o_tag, o = _statfs_usage_from(_sf_buf(4096, 4096, 4611686018427387904, 0, 0));
+    assert(is_ok(o_tag) == 0, "a block count that overflows is refused");
+    # And a real filesystem still reads.
+    var r_tag, r = filesystem_usage("/");
+    if (is_ok(r_tag)) { assert(load64(r) > 0, "/ has a size"); }
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: the mount target is pinned (audit I163). An ancestor symlink
+# passed validate_mount_point and the old lstat guard with no race.
+# ===================================================================
+
+fn test_mount_target_pinned() {
+    test_group("mount target pin");
+    var base = "/tmp/yukti_pin_t";
+    _kt_rm_tree(base);
+    xmkdir_p("/tmp/yukti_pin_t/real", 493);
+    xsymlink("/", "/tmp/yukti_pin_t/rootlink");
+    xsymlink("/tmp/yukti_pin_t/real", "/tmp/yukti_pin_t/linkdir");
+    var opts = mount_options_new();
+
+    # <tmp>/rootlink/etc resolves to /etc: refused before mount(2).
+    mount_options_set_point(opts, str_from("/tmp/yukti_pin_t/rootlink/etc"));
+    var a_tag, a = storage_mount("/dev/yukti-no-such-device", opts);
+    assert(is_ok(a_tag) == 0, "an ancestor symlink to / is refused");
+    if (is_ok(a_tag) == 0) {
+        assert_eq(yukti_err_kind(a), YUKTI_ERR_MOUNT_FAILED, "refused as MOUNT_FAILED, before mount(2)");
+        assert(str_contains_cstr(yukti_err_detail(a), "canonical"), "names the non-canonical path");
+    }
+
+    # <tmp>/linkdir/newleaf: refused, and nothing is created in the target.
+    mount_options_set_point(opts, str_from("/tmp/yukti_pin_t/linkdir/newleaf"));
+    var b_tag, b = storage_mount("/dev/yukti-no-such-device", opts);
+    assert(is_ok(b_tag) == 0, "an ancestor symlink to another directory is refused");
+    if (is_ok(b_tag) == 0) { assert_eq(yukti_err_kind(b), YUKTI_ERR_MOUNT_FAILED, "MOUNT_FAILED"); }
+    assert_eq(is_dir(str_from("/tmp/yukti_pin_t/real/newleaf")), 0, "no directory made through the link");
+
+    # network_mount takes the same pin.
+    var nfs = network_share_new(str_from("10.0.0.1"), str_from("/export"), NET_FS_NFS);
+    var c_tag, c = network_mount(nfs, "/tmp/yukti_pin_t/rootlink/etc");
+    assert(is_ok(c_tag) == 0, "network_mount refuses an ancestor symlink");
+    if (is_ok(c_tag) == 0) { assert(str_contains_cstr(yukti_err_detail(c), "canonical"), "network_mount names it"); }
+
+    # Unmount through a symlinked ancestor is refused before umount2.
+    var u_tag, u = storage_unmount("/tmp/yukti_pin_t/rootlink/etc");
+    assert(is_ok(u_tag) == 0, "unmount through an ancestor symlink is refused");
+    if (is_ok(u_tag) == 0) { assert_eq(yukti_err_kind(u), YUKTI_ERR_UNMOUNT_FAILED, "UNMOUNT_FAILED"); }
+
+    # A canonical target still reaches mount(2) (which fails here) and the
+    # leaf this call created is removed again.
+    mount_options_set_point(opts, str_from("/tmp/yukti_pin_t/real/leaf"));
+    var d_tag, d = storage_mount("/dev/yukti-no-such-device", opts);
+    assert(is_ok(d_tag) == 0, "a missing device still fails");
+    if (is_ok(d_tag) == 0) {
+        assert(yukti_err_kind(d) != YUKTI_ERR_MOUNT_FAILED, "but past the pin, at mount(2)");
+    }
+    assert_eq(is_dir(str_from("/tmp/yukti_pin_t/real/leaf")), 0, "the created leaf is removed");
+    _kt_rm_tree(base);
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: LOW / INFO batch 2 (audit I135 / I142 / I081 / I076 / I063 /
+# I086 / I089 / I093 / I094 / I184 / I181 / I048 / I097)
+# ===================================================================
+
+fn test_low2_partition_and_pci() {
+    test_group("2.4.1 low batch 2");
+    # I135: the open / stat errno keeps its kind.
+    var m_tag, m = read_partition_table("/tmp/yukti-no-such-image.img");
+    assert(is_ok(m_tag) == 0, "missing image fails");
+    if (is_ok(m_tag) == 0) {
+        assert_eq(yukti_err_kind(m), YUKTI_ERR_DEVICE_NOT_FOUND, "a missing path is DEVICE_NOT_FOUND");
+    }
+    var img = "/tmp/yukti_noperm.img";
+    xunlink(img);
+    _mock_write(img, "x");
+    sys_chmod(img, 0);
+    var fd = xopen(img, _YK_O_RDONLY);
+    if (fd < 0) {
+        var p_tag, p = read_partition_table(img);
+        if (is_ok(p_tag) == 0) {
+            assert_eq(yukti_err_kind(p), YUKTI_ERR_PERMISSION_DENIED, "EACCES is PERMISSION_DENIED");
+        }
+    } else {
+        sys_close(fd);   # root reads it anyway: nothing to assert
+    }
+    xunlink(img);
+    # I142
+    assert(streq(pci_class_name(0x40), "coprocessor"), "class 0x40 is coprocessor");
+    assert(streq(pci_class_name(0xFF), "unassigned"), "class 0xFF is unassigned");
+    return 0;
+}
+
+fn test_low2_db_guards() {
+    var path = "/tmp/yukti_241_low2.patra";
+    xunlink(path);
+    var o_tag, o = device_db_open(path);
+    assert(is_ok(o_tag), "db opens");
+    # I076: 0 arguments return instead of crashing.
+    assert_eq(device_db_record_seen(0), 0, "record_seen(0) is harmless");
+    var rm = device_db_record_mount(0, str_from("/mnt/x"), str_from("vfat"), str_from("mount"));
+    assert_eq(rm, 0, "record_mount(0) is harmless");
+    var sp0 = device_db_set_preference(0, str_from("/mnt/x"), 0, str_from("vfat"), 0);
+    assert_eq(sp0, 0, "set_preference(0 serial) is harmless");
+    # I081: a too-long mount point is refused, not stored truncated.
+    var serial = str_from("SN-LONG");
+    device_db_set_preference(serial, str_from("/mnt/short"), 0, str_from("vfat"), 0);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/mnt/");
+    for (var i = 0; i < 300; i = i + 1) { str_builder_add_cstr(sb, "a"); }
+    var rc = device_db_set_preference(serial, str_builder_build(sb), 0, str_from("vfat"), 0);
+    assert_eq(rc, PATRA_ERR_ROWSZ, "a 305-byte mount point is refused");
+    var pr = device_db_get_preference(serial);
+    if (pr != 0) { assert(str_eq_cstr(pref_mount_point(pr), "/mnt/short"), "the stored path is untouched"); }
+    device_db_close();
+    xunlink(path);
+    return 0;
+}
+
+fn test_low2_device_and_parsers() {
+    # I063: a double free is refused; it no longer aliases two new blocks.
+    var a = device_info_new(device_id_new_cstr("df:1"), str_from("/dev/df1"), DC_UNKNOWN);
+    device_info_free(a);
+    device_info_free(a);
+    var b = device_info_new(device_id_new_cstr("df:2"), str_from("/dev/df2"), DC_UNKNOWN);
+    var c = device_info_new(device_id_new_cstr("df:3"), str_from("/dev/df3"), DC_UNKNOWN);
+    assert(b != c, "two news after a double free are two blocks");
+
+    # I086: strict hex.
+    assert_eq(_parse_hex_attr(str_from("0x10de\n")), 0x10de, "hex with 0x and newline");
+    assert_eq(_parse_hex_attr(str_from("10DE")), 0x10de, "upper-case hex");
+    assert_eq(_parse_hex_attr(str_from("0x10dz")), 0, "a non-hex byte is unknown, not 0x10d");
+    assert_eq(_parse_hex_attr(str_from("0x11112222333344445")), 0, "17 digits is unknown");
+
+    # I089: counted without building records, same answer.
+    assert_eq(gpu_count(), vec_len(enumerate_gpus()), "gpu_count agrees with enumerate_gpus");
+
+    # I184: a long attribute is read whole.
+    xmkdir_p("/tmp/yukti_long_attr", 493);
+    var lb = str_builder_new();
+    for (var k = 0; k < 1000; k = k + 1) { str_builder_add_cstr(lb, "m"); }
+    _mock_write("/tmp/yukti_long_attr/model", str_cstr(str_builder_build(lb)));
+    var v = _read_sysfs_attr(str_from("/tmp/yukti_long_attr"), "model");
+    assert(v != 0, "long attribute read");
+    if (v != 0) { assert_eq(str_len(v), 1000, "all 1000 bytes, not 256"); }
+    xunlink("/tmp/yukti_long_attr/model");
+    xrmdir("/tmp/yukti_long_attr");
+
+    # I048: an indented (longname) line is never a card line.
+    var cards = str_builder_new();
+    str_builder_add_cstr(cards, " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n");
+    str_builder_add_cstr(cards, "                      HDA Intel PCH at 0xf7f10000 irq 32\n");
+    str_builder_add_cstr(cards, " 1 [Device         ]: USB-Audio - USB Audio Device\n");
+    str_builder_add_cstr(cards, "                       7 [Evil           ]: EvilDrv - forged\n");
+    var drivers = _audio_parse_cards_text(str_builder_build(cards));
+    # The table is indexed by card number; the forged "7 [Evil]" line used to
+    # grow it to 8 entries with EvilDrv at index 7.
+    assert_eq(vec_len(drivers), 2, "only the two real cards parse");
+    return 0;
+}
+
+fn test_low2_manager() {
+    # I093: the cache map is reused across enumerations.
+    var root = "/tmp/yukti_mock_sys_low2";
+    _mock_sysfs_build(root);
+    var mgr = linux_dm_with_root(str_from(root));
+    linux_dm_enumerate(mgr);
+    var cache1 = load64(mgr + LDM_DEVICES);
+    var r_tag, r = linux_dm_enumerate(mgr);
+    assert_eq(load64(mgr + LDM_DEVICES), cache1, "the same cache map is reused");
+    # I094: a mock-rooted manager refuses to eject a real device.
+    if (is_ok(r_tag)) {
+        var dev = _mock_find(r, "/dev/sdz");
+        if (dev != 0) {
+            var e_tag, e = linux_dm_eject(mgr, di_id(dev));
+            assert(is_ok(e_tag) == 0, "eject on a mock root is refused");
+            if (is_ok(e_tag) == 0) {
+                assert(str_contains_cstr(yukti_err_detail(e), "sysfs root"), "names the reason");
+            }
+        }
+    }
+    _mock_sysfs_teardown(root);
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -3834,6 +4055,12 @@ fn main() {
     test_low_batch_mount_cleanup();
     test_monitor_scratch_arena();
     test_parse_uevent_header_rule();
+    test_statfs_frsize_unit();
+    test_mount_target_pinned();
+    test_low2_partition_and_pci();
+    test_low2_db_guards();
+    test_low2_device_and_parsers();
+    test_low2_manager();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();
@@ -4357,7 +4584,7 @@ fn test_filesystem_usage_overflow_guards() {
 # SNDRV_CARDS = 32.
 
 fn test_audio_card_index_capped() {
-    assert_eq(AUDIO_MAX_CARDS, 32, "cap matches ALSA SNDRV_CARDS");
+    assert_eq(AUDIO_MAX_CARDS, 256, "cap matches SNDRV_CARDS' ceiling (32 is only the CONFIG_SND_MAX_CARDS default)");
 
     # A line with an index at and above the cap must be dropped, not padded to.
     var cb = str_builder_new();
@@ -4559,7 +4786,7 @@ fn test_smb_option_injection_refused() {
 }
 
 # 2.3.16 — network_mount gets storage_mount's TOCTOU guard (one shared
-# _mount_target_check). Before it, network_mount followed a symlinked mount
+# _mount_target_check, the pin since 2.4.1). Before it, network_mount followed a symlinked mount
 # target into mount(2); storage_mount refused the same path.
 fn test_mount_target_guard() {
     test_group("mount target guard");

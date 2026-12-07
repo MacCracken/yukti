@@ -276,3 +276,83 @@ fn _yk_recvfrom(fd, buf, len, flags, srcaddr, srcaddrlen): i64 {
 
 # ioctl and ppoll have no bridge since 2.3.17: cyrius 6.7.9's sys_ioctl /
 # sys_ppoll carry the agnos (and macOS / PE) declines. CHANGELOG [2.3.17]
+
+# ---------------------------------------------------------------------------
+# Pinned mount-target bridges (2.4.1, audit I163)
+# ---------------------------------------------------------------------------
+# A directory opened by path, and openat / mkdirat / unlinkat relative to it.
+# Linux only: the stdlib wraps openat / mkdirat / unlinkat in
+# syscalls_linux_common.cyr alone, and agnos / Windows have no O_DIRECTORY /
+# O_NOFOLLOW / O_CLOEXEC. Those arms fail closed with -ENOSYS, like _yk_mount
+# on agnos (macOS has no mount(2) wrapper to pin for). AT_REMOVEDIR has no
+# stdlib name yet, so it is private here.
+enum PinBridgeConst {
+    _YK_AT_REMOVEDIR = 512;   # 0x200
+}
+
+fn _yk_open_dir(path_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return xopen(path_cstr, _YK_O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_openat_dir_nofollow(dirfd, leaf_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_openat(dirfd, leaf_cstr, _YK_O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_mkdirat(dirfd, leaf_cstr, mode): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_mkdirat(dirfd, leaf_cstr, mode);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+fn _yk_rmdirat(dirfd, leaf_cstr): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_unlinkat(dirfd, leaf_cstr, _YK_AT_REMOVEDIR);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - YK_ENOSYS;
+    #endif
+}
+
+# ---------------------------------------------------------------------------
+# sakshi clock guard (2.4.1, audit I091) — WORKAROUND, remove when fixed
+# ---------------------------------------------------------------------------
+# On an x86 host whose CPUID reports no invariant TSC (the default QEMU / KVM
+# CPU models, qemu-x86_64 user mode) sakshi's lazy clock init calls
+# _sk_clock_panic, which EXITS the process with status 1 on the first log
+# line or span. Every yukti call that logs killed its host there: the CLI
+# printed "sakshi: clock_init: invariant TSC absent" and exited 1. Upstream:
+# sakshi docs/development/issues/2026-12-06-first-event-exits-without-
+# invariant-tsc.md.
+#
+# sakshi already ships the fallback this needs: with _sk_clock_init_done set
+# and _sk_tsc_scale left 0, _sk_now_ns reads clock_gettime instead of the
+# TSC. So on such a host the guard marks the clock initialised before
+# anything logs. It runs once, at program start, as a top-level initializer
+# (after sakshi's own globals, which the include order puts first). A sakshi
+# fold that fixes the bug makes it a no-op; one that renames these globals
+# fails the build with an undefined name, which is the cue to delete it.
+fn _yk_sakshi_clock_guard(): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_sk_clock_init_done == 0) {
+        if (_sk_cpuid_invariant_tsc() == 0) { _sk_clock_init_done = 1; }
+    }
+    #endif
+    #endif
+    return 0;
+}
+
+var _yk_sakshi_clock_guarded = _yk_sakshi_clock_guard();

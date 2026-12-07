@@ -53,7 +53,7 @@
 # ALSA's own ceiling is SNDRV_CARDS = 32. A larger index in
 # /proc/asound/cards is not a card number.
 enum AudioLimits {
-    AUDIO_MAX_CARDS = 32;
+    AUDIO_MAX_CARDS = 256;   # 2.4.1 (audit I045 / I049): SNDRV_CARDS' ceiling; 32 is only the default
 }
 
 enum AudioDirection {
@@ -130,8 +130,7 @@ fn _audio_parse_pcm_name(name_cstr): i64 {
     if (load8(name_cstr + 2) != 0x6D) { return 0 - 1; }   # 'm'
     if (load8(name_cstr + 3) != 0x43) { return 0 - 1; }   # 'C'
 
-    # Card number: digits at offset 4.. (CLAUDE.md: avoid `break` in
-    # var-heavy loops; use a done flag).
+    # Card number: digits at offset 4.., with a done flag.
     var i = 4;
     var card = 0;
     var card_digits = 0;
@@ -238,6 +237,11 @@ fn _audio_parse_cards_text(content): i64 {
             else { p = p + 1; }
         }
         if (p >= llen) { continue; }
+        # 2.4.1 (audit I048): the kernel prints a card line as "%2i [" (at
+        # most one leading space) and the longname under it indented by 22
+        # spaces. The longname is device-controlled (a USB device names
+        # itself), so an indented line is never taken for a card line.
+        if (p > 1) { continue; }
 
         # Card index — leading digits
         var idx = 0;

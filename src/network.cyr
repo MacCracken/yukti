@@ -332,33 +332,38 @@ pub fn network_mount(share, mount_point_cstr): Result {
         }
     }
 
-    # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
-    # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
-    # 2.4.1 (audit I102): remembered, so a failed mount removes it again.
-    var mp_created = false;
-    if (_yk_path_exists(mount_point_cstr) == false) {
-        if (xmkdir(mount_point_cstr, 493) == 0) { mp_created = true; }
-    }
-
-    # TOCTOU guard: storage_mount's lstat check, shared (2.3.16). Before it,
-    # a symlinked target was followed by mount(2).
-    var tg_tag, tg = _mount_target_check(mount_point_cstr, source);
-    if (is_ok(tg_tag) == 0) {
+    # The target, pinned like storage_mount's (2.4.1, audit I163: see
+    # _mount_pin_parent); a failed mount removes the directory only when this
+    # call created it (audit I102).
+    var pin_tag, pin = _mount_pin_parent(mount_point_cstr);
+    if (is_ok(pin_tag) == 0) {
         sakshi_span_exit();
-        return Err(tg);
+        return err_mount_failed(source, pin);
+    }
+    var pl_tag, pl = _mount_pin_leaf(pin);
+    if (is_ok(pl_tag) == 0) {
+        _mount_pin_release(pin, 1);
+        sakshi_span_exit();
+        return err_mount_failed(source, pl);
     }
 
     # Mount syscall: mount(source, target, fstype, flags, data)
     # _YK_MS_NOSUID=2 | _YK_MS_NODEV=4 = 6
     var flags = 6;
-    var r = _yk_mount(source_cstr, mount_point_cstr, kernel_type, flags, options_cstr);
+    var r = _yk_mount(source_cstr, load64(pin + _YK_PIN_TARGET), kernel_type, flags, options_cstr);
+    # 2.4.1 (audit I100): the option string holds the SMB password in clear;
+    # the kernel has its copy now, so ours are zeroed (the Str's bytes and the
+    # cstr copy) instead of staying in the heap for the life of the process.
+    memset(options_cstr, 0, strlen(options_cstr));
+    memset(str_data(options), 0, str_len(options));
 
     if (r < 0) {
         var errno = 0 - r;
-        if (mp_created) { xrmdir(mount_point_cstr); }
+        _mount_pin_release(pin, 1);
         sakshi_span_exit();
         return map_errno_to_err(errno, "network mount", source);
     }
+    _mount_pin_release(pin, 0);
 
     sakshi_span_exit();
 

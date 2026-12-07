@@ -584,9 +584,9 @@ pub fn read_toc(dev_path_cstr): Result {
 # size `buf` to at least `nframes * 2352` bytes.
 #
 # The kernel enforces a per-call cap of 75 frames (one second) to
-# keep single-ioctl latency bounded. We enforce the same cap here
-# and return the count actually requested — callers that want a
-# whole audio track loop with the LBA from `toc_entry_start_lba`.
+# keep single-ioctl latency bounded, and so does this: nframes above 75
+# is clamped, and the result covers min(nframes, 75) frames of 2352 bytes.
+# For a whole track use read_audio_track (te_start_lba / te_length_sectors).
 #
 # struct cdrom_read_audio (x86_64 layout, 24 bytes with padding):
 #    0..3  union addr (lba i32)

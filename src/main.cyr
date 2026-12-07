@@ -4,19 +4,44 @@
 
 include "src/lib.cyr"
 
+var _out_failed = 0;
+
+# Write to stdout and remember a failure (2.4.1, audit I099: the CLI exited 0
+# when its output could not be written, ENOSPC or a closed pipe).
+fn _out(p, n): i64 {
+    if (sys_write(1, p, n) != n) { _out_failed = 1; }
+    return 0;
+}
+
+# Append s with control bytes replaced by '?' (2.4.1, audit I097): the dev
+# path, label / model and mount point come from devices and mounters, and a
+# raw ESC sequence would drive the terminal.
+fn _add_printable(sb, s): i64 {
+    if (s == 0) { return 0; }
+    var d = str_data(s);
+    var n = str_len(s);
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c < 32) { c = 63; }
+        if (c == 127) { c = 63; }
+        str_builder_add_byte(sb, c);
+    }
+    return 0;
+}
+
 fn print_device_table(devices): i64 {
     var n = vec_len(devices);
 
     # Header
-    sys_write(1, "yukti device enumeration\n", 25);
-    sys_write(1, "========================\n\n", 26);
+    _out("yukti device enumeration\n", 25);
+    _out("========================\n\n", 26);
 
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "Found ");
     str_builder_add_int(sb, n);
     str_builder_add_cstr(sb, " device(s)\n\n");
     var header = str_builder_build(sb);
-    sys_write(1, str_cstr(header), str_len(header));
+    _out(str_cstr(header), str_len(header));
 
     for (var i = 0; i < n; i = i + 1) {
         var info = vec_get(devices, i);
@@ -29,7 +54,7 @@ fn print_device_table(devices): i64 {
         str_builder_add_cstr(line, "] ");
 
         # Dev path
-        str_builder_add_str(line, di_dev_path(info));
+        _add_printable(line, di_dev_path(info));
         str_builder_add_cstr(line, "  ");
 
         # Class
@@ -46,21 +71,21 @@ fn print_device_table(devices): i64 {
 
         # Display name
         var name = device_info_display_name(info);
-        str_builder_add_str(line, name);
+        _add_printable(line, name);
 
         # Mount point
         var mp = di_mount_point(info);
         if (mp != 0) {
             str_builder_add_cstr(line, "  -> ");
-            str_builder_add_str(line, mp);
+            _add_printable(line, mp);
         }
 
         str_builder_add_cstr(line, "\n");
         var out = str_builder_build(line);
-        sys_write(1, str_cstr(out), str_len(out));
+        _out(str_cstr(out), str_len(out));
     }
 
-    sys_write(1, "\n", 1);
+    _out("\n", 1);
     return 0;
 }
 
@@ -84,6 +109,7 @@ fn main(): i64 {
     var devices = r;
     print_device_table(devices);
 
+    if (_out_failed == 1) { sys_exit(1); }
     sys_exit(0);
 }
 

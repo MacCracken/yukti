@@ -41,9 +41,8 @@ fn main() {
 
     # Enumerate all block devices
     var mgr = linux_dm_new();
-    var r = linux_dm_enumerate(mgr);
-    if (is_ok(r)) {
-        var devices = payload(r);
+    var r_tag, devices = linux_dm_enumerate(mgr);
+    if (is_ok(r_tag)) {
         var n = vec_len(devices);
         for (var i = 0; i < n; i = i + 1) {
             var info = vec_get(devices, i);
@@ -51,7 +50,7 @@ fn main() {
             str_println(name);
         }
     }
-    syscall(60, 0);
+    sys_exit(0);
 }
 main();
 ```
@@ -70,7 +69,7 @@ cyrius build src/main.cyr build/yukti
 # Run
 ./build/yukti
 
-# Test (1106 assertions)
+# Test (1153 assertions)
 cyrius test tests/tcyr/yukti.tcyr
 
 # Benchmark
@@ -108,31 +107,30 @@ yukti device enumeration
 ### Device Detection
 ```cyrius
 var mgr = linux_dm_new();
-var r = linux_dm_enumerate(mgr);
-var devices = payload(r);
+var r_tag, devices = linux_dm_enumerate(mgr);   # Result: tag, then payload
 ```
 
 ### Mount/Unmount
 ```cyrius
 var opts = mount_options_new();
-var r = linux_dm_mount(mgr, device_id, opts);
-linux_dm_unmount(mgr, device_id);
-linux_dm_eject(mgr, device_id);
+var m_tag, mr = linux_dm_mount(mgr, device_id, opts);   # Ok: a MountResult
+if (is_ok(m_tag)) { var where = mr_mount_point(mr); }
+var u_tag, u = linux_dm_unmount(mgr, device_id);
+var e_tag, e = linux_dm_eject(mgr, device_id);
 ```
 
 ### Hotplug Monitoring
 ```cyrius
-var mon_r = udev_monitor_new();
-var mon = payload(mon_r);
-udev_monitor_run(mon, &my_event_handler);
+var mon_tag, mon = udev_monitor_new();
+if (is_ok(mon_tag)) { udev_monitor_run(mon, &my_event_handler); }
 ```
 
 ### Optical Drives
 ```cyrius
 open_tray("/dev/sr0");
 close_tray("/dev/sr0");
-var status = drive_status("/dev/sr0");
-var toc = read_toc("/dev/sr0");
+var s_tag, status = drive_status("/dev/sr0");
+var t_tag, toc = read_toc("/dev/sr0");
 ```
 
 ### Filesystem Detection
@@ -145,10 +143,11 @@ var optical = filesystem_is_optical(fs);       # 0
 ## Consumers
 
 - **jalwa** — auto-import music from USB/CD (hotplug -> detect -> mount -> import)
-- **file manager** — device sidebar with mount/eject actions
-- **aethersafha** — desktop mount/unmount notifications
-- **argonaut** — policy-driven automount on boot
-- **AGNOS kernel** — kernel-safe `dist/yukti-core.cyr` subset (`core` + `pci`: PCI class/vendor tables, zero alloc, zero syscalls)
+- **vani** — audio endpoints through the `yukti_audio_*` descriptor API
+- Planned, not including yukti yet: the **file manager** (device sidebar),
+  **aethersafha** (mount notifications), **argonaut** (automount) and the
+  **AGNOS kernel** (the kernel-safe `dist/yukti-core.cyr` subset: `core` +
+  `pci`, zero alloc, zero syscalls)
 
 ## Architecture
 

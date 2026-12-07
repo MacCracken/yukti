@@ -15,7 +15,9 @@ found three things 2.4.0 could not do at all, and all three are fixed:
 - mount a pressed CD/DVD;
 - mount any NFS share.
 
-38 of the 45 MEDIUM findings are fixed, part of 2 more, and 29 LOW / INFO.
+42 of the 45 MEDIUM findings are fixed, part of 1 more, and 70 LOW / INFO.
+Three of them were upstream bugs, sakshi's and the stdlib's; they are worked
+around here rather than left waiting for a fold.
 Every fix has a regression test that fails on the 2.4.0 code. The fixes
 include:
 - mounts looked up by device number, not a source string any FUSE user can
@@ -30,9 +32,10 @@ that way.
 
 Verification:
 
-- **Tests:** 1106/1106 in `yukti.tcyr` (261 new assertions), plus 15/15 in
+- **Tests:** 1153/1153 in `yukti.tcyr` (308 new assertions), plus 15/15 in
   `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
-  Also 1106/1106 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
+  Also 1153/1153 with `CYRIUS_DCE=1`, under `qemu-aarch64`, under
+  `qemu-x86_64` (no invariant TSC), and on the Pi 4.
   Each fix's assertions were run against the source before it:
   - classification: 18 fail;
   - partition tables: 4 fail, and the FIFO case hangs;
@@ -51,11 +54,11 @@ Verification:
 
   | Target | 2.4.0 | 2.4.1 |
   |---|---:|---:|
-  | Linux x86_64, DCE | 119,408 | 136,992 |
-  | Linux x86_64 | 516,720 | 550,688 |
-  | Linux aarch64 | 618,912 | 685,648 |
-  | agnos, DCE | 118,976 | 136,496 |
-  | Windows | 631,296 | 670,208 |
+  | Linux x86_64, DCE | 119,408 | 137,520 |
+  | Linux x86_64 | 516,720 | 555,312 |
+  | Linux aarch64 | 618,912 | 686,184 |
+  | agnos, DCE | 118,976 | 137,024 |
+  | Windows | 631,296 | 677,376 |
 - **Retention** per call (bump heap, measured in one binary):
   - `find_mount_in`, a miss over 28 lines: 14,552 → 0 B;
   - `network_list_mounted`: ~11.6 KB → 152 B;
@@ -181,7 +184,42 @@ Verification:
   - `classify_device` allocates nothing.
 - **Uevent header rule (I194).** A header-less message whose first property
   had an `@` in its value was taken for the `ACTION@DEVPATH` header.
-- **28 LOW / INFO fixes**, listed in the audit report. Among them:
+- **sakshi exited the process on x86 without an invariant TSC (I091).**
+  Default QEMU / KVM CPU models and qemu-x86_64 are affected. The first log
+  line or span called sakshi's `_sk_clock_panic` (`exit(1)`), so every yukti
+  call that logs killed its host. The CLI died with "invariant TSC absent".
+  - Workaround: a top-level initializer in `src/syscalls.cyr` selects sakshi's
+    own `clock_gettime` fallback at startup on such a CPU.
+  - The CLI and the suite now pass under qemu-x86_64, and CI runs both there.
+  - Remove the workaround when sakshi's fix folds in.
+- **Disk usage in f_frsize units (I148 / I149 / I147).** `filesystem_usage`
+  multiplied the block counts by f_bsize. Linux counts them in f_frsize, and a
+  FUSE filesystem can set the two apart.
+  - Workaround: a private `_YK_STATFS_FRSIZE` (72 on x86_64 and aarch64
+    Linux), until the stdlib names the field.
+  - The block-size ceiling rises from 1 MiB to 1 GiB (hugetlbfs pages).
+- **The mount target is pinned (I163).** A symlinked ancestor passed the path
+  checks with no race at all, and the final-component swap won 265 of 3,000
+  tries.
+  - `storage_mount`, `network_mount` and `storage_unmount` open the parent and
+    require its `/proc/self/fd` path plus the leaf to be the requested path.
+  - They create and open the leaf `O_NOFOLLOW` through that fd, and mount on
+    `/proc/self/fd/<leaf>` (util-linux 2.42.4's fix).
+  - This works around the stdlib wrapping no fd-based mount API.
+- **28 LOW / INFO fixes**, listed in the audit report.
+- **41 more LOW / INFO fixes (fourth pass)**, listed in the audit report.
+  Among them:
+  - partition errors keep their kind (I135);
+  - a DeviceInfo double free is refused (I063);
+  - strict hex parsing (I086);
+  - an indented ALSA longname line is never taken for a card (I048);
+  - full-page sysfs reads (I184);
+  - CAP_TRIM detected from `queue/discard_max_bytes` (I181);
+  - `gpu_count` without building records (I089);
+  - a mock-rooted manager refuses to eject a real device (I094);
+  - the CLI sanitises device strings and exits 1 when its output fails
+    (I097 / I099);
+  - README examples rewritten to the Result value form, and compiled (I017). Among them:
   - USB optical drives classified as optical (I180);
   - no double close of the monitor descriptor (I201);
   - NULL-safe disc-type detection (I122);
@@ -198,11 +236,24 @@ Verification:
   step runs `cyrius header dist/yukti.cyr` and fails on any refusal. All 16
   artifacts were byte-identical before and after the annotations.
 
+### Added (CI)
+
+- Every target builds warning-free: x86_64, aarch64, agnos, Windows, both
+  Mach-O, the suite and the bench. Nine builds, and any compiler warning fails
+  (I006).
+- The suite runs under qemu-aarch64 (aarch64 ships, and CI never ran it, I007)
+  and under qemu-x86_64. The x86_64 run also covers the CLI, with no invariant
+  TSC: the sakshi workaround's gate.
+- An assertion floor of 1153 (I009). The stdlib-name scan catches an enum
+  whose brace is on its own line (I001). core_smoke pins every class, state
+  and capability value (I038).
+
 ### Upstream
 
 - Filed cyrius `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`.
   The atomic mount path in the 2.5.0 plan needs it.
-- Two findings were already open upstream, so nothing was filed for them:
+- Two findings were already open upstream, so nothing was filed for them;
+  2.4.1 works around both:
   - sakshi `2026-12-06-first-event-exits-without-invariant-tsc.md`: on an x86
     host without an invariant TSC, the first span exits the process.
   - cyrius `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`:
@@ -247,6 +298,18 @@ Verification:
 - `network_mount` refuses a port outside 1..65535.
 - `parse_uevent`'s Strs (values, paths) share one copy of the message,
   instead of one copy each. They are read-only in every yukti path.
+- Mount targets must be canonical. `storage_mount`, `network_mount` and
+  `storage_unmount` refuse a path with a symlinked component (MOUNT_FAILED /
+  UNMOUNT_FAILED), and refuse every mount when `/proc` is not mounted. The 2.0.0
+  contract already said callers must pass resolved paths; this enforces it.
+  On an ostree system (`/mnt` → `var/mnt`), pass the resolved path.
+- `linux_dm_eject` on a manager built by `linux_dm_with_root` over a root
+  other than `/sys` is refused.
+- `device_db_set_preference` refuses a mount point over 255 bytes
+  (PATRA_ERR_ROWSZ) instead of storing a truncated path.
+- Devices that support discard report CAP_TRIM. `pci_class_name` names 0x40
+  and 0xFF. `AUDIO_MAX_CARDS` is 256.
+- The `yukti` CLI exits 1 when it cannot write its output.
 - Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
 
 ## [2.4.0] - 2026-12-06

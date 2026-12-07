@@ -61,6 +61,10 @@ pub fn pci_class_name(class_code) {
     if (class_code == PCI_CLASS_SIGNAL_PROCESSING) { return "signal-processing"; }
     if (class_code == PCI_CLASS_ACCELERATOR) { return "accelerator"; }
     if (class_code == PCI_CLASS_NON_ESSENTIAL) { return "non-essential"; }
+    # 2.4.1 (audit I142): 0x40 is Coprocessor and 0xFF Unassigned in the PCI
+    # code-ID spec; both read as "reserved".
+    if (class_code == 0x40) { return "coprocessor"; }
+    if (class_code == 0xFF) { return "unassigned"; }
     return "reserved";
 }
 

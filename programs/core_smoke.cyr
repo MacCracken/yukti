@@ -68,7 +68,7 @@ fn main() {
     _assert(DC_UNKNOWN == 8,        "DC_UNKNOWN", 10);
 
     # --- DeviceCap bitwise (pure has_cap, no heap) ---
-    _assert(has_cap(CAP_READ | CAP_WRITE, CAP_READ) != 0,  "has_cap READ", 13);
+    _assert(has_cap(CAP_READ | CAP_WRITE, CAP_READ) != 0,  "has_cap READ", 12);
     _assert(has_cap(CAP_READ, CAP_WRITE) == 0,             "!has_cap WRITE", 14);
 
     # --- PCI class constants (pci.cyr) ---

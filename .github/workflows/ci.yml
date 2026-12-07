@@ -232,7 +232,12 @@ jobs:
           cyrius distlib core
           fail=0
           for bundle in dist/yukti.cyr dist/yukti-core.cyr dist/yukti.deps dist/yukti-core.deps; do
-            if ! git diff --quiet "$bundle"; then
+            # 2.4.1 (audit I004): `git diff` ignores an untracked file, so a
+            # bundle or sidecar missing from git passed. It must be tracked.
+            if ! git ls-files --error-unmatch "$bundle" >/dev/null 2>&1; then
+              echo "ERROR: $bundle is not tracked in git."
+              fail=1
+            elif ! git diff --quiet "$bundle"; then
               echo "ERROR: $bundle is stale. Run 'cyrius distlib [core]' and commit the result."
               git --no-pager diff "$bundle" | head -40
               fail=1
@@ -253,8 +258,10 @@ jobs:
         # it returns. Measured: dropping one annotation gives rc 1 and one
         # "error: cyrius header" line naming the fn.
         run: |
-          cyrius header dist/yukti.cyr > "$RUNNER_TEMP/yukti.h" 2> "$RUNNER_TEMP/header.err"
-          rc=$?
+          # `|| rc=$?`: Actions runs bash -e, which would end the step on a
+          # refusal before the lines below print the fn's name (audit I005).
+          rc=0
+          cyrius header dist/yukti.cyr > "$RUNNER_TEMP/yukti.h" 2> "$RUNNER_TEMP/header.err" || rc=$?
           cat "$RUNNER_TEMP/header.err"
           [ $rc -eq 0 ] || { echo "FAIL: cyrius header exited $rc"; exit 1; }
           if grep -q 'error: cyrius header' "$RUNNER_TEMP/header.err"; then

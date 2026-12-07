@@ -15,18 +15,27 @@ found three things 2.4.0 could not do at all, and all three are fixed:
 - mount a pressed CD/DVD;
 - mount any NFS share.
 
-22 MEDIUM findings and part of 2 more are fixed alongside. Every fix has a
-regression test that fails on the 2.4.0 code. Public functions that return a
-`Result` now declare it, and a CI gate keeps it that way.
+34 of the 45 MEDIUM findings are fixed, part of 2 more, and 28 LOW / INFO.
+Every fix has a regression test that fails on the 2.4.0 code. The fixes
+include:
+- mounts looked up by device number, not a source string any FUSE user can
+  forge;
+- an eject that resolves the real disk and unmounts all of it first;
+- GPT checked the way the kernel's `efi.c` checks it;
+- 4Kn disks, logical partitions and CD-Extra.
+
+Public functions that return a `Result` now declare it, and a CI gate keeps it
+that way.
 
 Verification:
 
-- **Tests:** 996/996 in `yukti.tcyr` (151 new assertions), plus 15/15 in
+- **Tests:** 1091/1091 in `yukti.tcyr` (246 new assertions), plus 15/15 in
   `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
-  Also 996/996 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
-  Each fix's assertions were run against the 2.4.0 source:
+  Also 1091/1091 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
+  Each fix's assertions were run against the source before it:
   - classification: 18 fail;
   - partition tables: 4 fail, and the FIFO case hangs;
+  - GPT integrity / 4Kn / EBR: 7 fail, then the run crashes;
   - device_db: 3 fail;
   - JSON escaping: 3 fail.
 - **aarch64 hardware:** `scripts/retest-aarch64.sh pi` ran all six targets
@@ -41,30 +50,37 @@ Verification:
 
   | Target | 2.4.0 | 2.4.1 |
   |---|---:|---:|
-  | Linux x86_64, DCE | 119,408 | 124,208 |
-  | Linux x86_64 | 516,720 | 529,712 |
-  | Linux aarch64 | 618,912 | 619,624 |
-  | agnos, DCE | 118,976 | 123,712 |
-  | Windows | 631,296 | 643,584 |
+  | Linux x86_64, DCE | 119,408 | 136,984 |
+  | Linux x86_64 | 516,720 | 546,584 |
+  | Linux aarch64 | 618,912 | 685,640 |
+  | agnos, DCE | 118,976 | 136,488 |
+  | Windows | 631,296 | 666,112 |
+- **Retention** per call (bump heap, measured in one binary):
+  - `find_mount_in`, a miss over 28 lines: 14,552 → 0 B;
+  - `network_list_mounted`: ~11.6 KB → 152 B.
 - **Benchmarks:** 46 benchmarks, 6 interleaved runs per side against the 2.4.0
-  binary. The geometric-mean ratio, 2.4.1 / 2.4.0, is 1.060. These ranges do
+  binary. The geometric-mean ratio, 2.4.1 / 2.4.0, is 0.986. These ranges do
   not overlap:
-  - Costs of the fixes:
-    - `udev/classify_usb`: 188 → 466 ns
-    - `udev/classify_dm`: 456 → 735 ns
+  - Faster:
+    - `storage/find_mount_in`: 2,672 → 766 ns
+    - `storage/find_mount_in_miss`: 4,862 → 1,056 ns
 
-    Both come from the kernel-facts checks that now run first, once per
-    hotplug event.
-  - `serialization/device_info_json`: 1,995 → 2,624 ns, from the RFC 8259
-    escaper.
-  - `storage/validate_mount_ok` / `_deep`: +3%, from the `.` / trailing-`/`
-    checks.
-  - Not attributed: `device_id/create` 47 → 60 ns, `device_id/eq`
-    118 → 142 ns and `optical/detect_disc_type_dvd` 154 → 177 ns got slower;
-    `storage/mount_options_create` 64 → 53 ns,
-    `optical/detect_disc_type_unknown` 1,014 → 973 ns and
-    `storage/default_mount_point` 250 → 242 ns got faster. None of those
-    functions changed, so this is layout, as in 2.4.0.
+    Lines are matched in place, with nothing allocated per line.
+  - Costs of the fixes:
+    - `udev/classify_usb`: 189 → 501 ns
+    - `udev/classify_dm`: 460 → 736 ns
+    - `udev/classify_and_extract`: 670 → 978 ns
+
+    All three come from the kernel-facts checks, once per hotplug event.
+    `serialization/device_info_json` goes 2,022 → 2,386 ns from the RFC 8259
+    escaper. `storage/validate_mount_deep` goes 427 → 468 ns from the `.` /
+    trailing-`/` checks, and `storage/filesystem_parse_unknown` 594 → 644 ns
+    from the `ntfs3` name.
+  - Not attributed: `device_id/create` 47 → 57 ns, `device_id/eq`
+    119 → 138 ns and `optical/detect_disc_type_dvd` / `_bluray` (+10–12%) got
+    slower; `storage/mount_options_create` 65 → 52 ns and `udev/parse_uevent`
+    1,578 → 1,305 ns got faster. None of those functions changed, so this is
+    layout, as in 2.4.0.
 
 ### Fixed
 
@@ -124,6 +140,43 @@ Verification:
 - **Threads (I060).** The DeviceInfo recycle list is bypassed once a thread
   exists. It was an unlocked global.
 
+- **Mounts by device number (I154 / I155 / I153 / I188).**
+  `find_mount_point` matched the `/proc/mounts` source string, which any
+  FUSE user sets with `-o fsname=/dev/sdb1`. A spoof became the stick's
+  "mount", so storage_mount refused it and storage_eject unmounted the
+  bait. Block devices are now matched by major:minor in
+  `/proc/self/mountinfo`, streamed with no 1 MiB cap (a mount listed past the
+  cap read as unmounted). btrfs is matched by its exact source.
+  `find_mount_in` and `network_list_mounted` allocate only for a match.
+- **Eject (I173 / I172).** The disk is resolved from the node, not the
+  caller's string: a stick labelled `sda` ejected through
+  `/dev/disk/by-label/sda` deleted `/dev/sda`. Before the delete:
+  - every mount of the disk and its partitions is unmounted, binds included,
+    last first;
+  - a dm / LUKS / md holder or a system mount refuses with DEVICE_BUSY;
+  - a disk with no `device/delete` is refused before anything is unmounted.
+- **GPT integrity (I139).** Checked as in the kernel's `efi.c`: all 8
+  signature bytes, HeaderSize, header and entry-array CRC32, MyLBA, and the
+  usable range. The backup header is the fallback. A protective MBR is found
+  in any slot.
+- **4Kn disks (I124 / I137).** The sector size comes from BLKSSZGET, or for
+  an image from where the GPT header is. LBAs are reported in 512-byte units
+  and sizes are exact.
+- **Logical partitions (I127).** EBR chains are followed and bounded; the
+  logicals are reported from index 4 (sda5).
+- **CD-Extra (I118).** The last audio track before a data session ends at
+  the 11,400-sector session gap; it was ~152 s too long.
+- **28 LOW / INFO fixes**, listed in the audit report. Among them:
+  - USB optical drives classified as optical (I180);
+  - no double close of the monitor descriptor (I201);
+  - NULL-safe disc-type detection (I122);
+  - `read_partition_table_by_name` confined to `/dev` (I141);
+  - signed TOC LBAs (I116);
+  - UMOUNT_NOFOLLOW on unmount (I171);
+  - a failed mount removes the directory it made (I102 / I165);
+  - the macOS mode bits (I065);
+  - a GPU name check that read past the string (I087).
+
 ### Added
 
 - `: Result` on the 52 public functions that return `Ok` / `Err`. A new CI
@@ -158,6 +211,25 @@ Verification:
   the filesystem.
 - `device_db_set_preference` returns patra's code on failure (it returned 0
   always).
+- `find_mount_point` / `is_mounted` answer by device number for a block
+  device. A FUSE mount that names itself after a device no longer counts as
+  that device's mount. A dm / LUKS / by-id path now finds its mount.
+- `storage_eject` on a disk unmounts every partition's mounts first.
+  It refuses (DEVICE_BUSY) when a dm / LUKS / md holder or a system mount
+  sits on it, and refuses an nvme / mmc disk (no `device/delete`) before
+  unmounting anything. A path that does not resolve to `/dev/<kernel name>`
+  is refused.
+- `read_partition_table`:
+  - refuses a GPT whose header or entry array fails its CRC32 (PARSE), unless
+    the backup header is good;
+  - reports logical partitions;
+  - reports 4Kn disks with correct sizes.
+- `read_partition_table_by_name` accepts only a kernel block name.
+- `storage_unmount` does not follow a symlinked mount point
+  (UMOUNT_NOFOLLOW).
+- A failed `storage_mount` / `network_mount` removes the mount-point
+  directory it created.
+- `network_mount` refuses a port outside 1..65535.
 - Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
 
 ## [2.4.0] - 2026-12-06

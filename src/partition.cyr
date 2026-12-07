@@ -177,12 +177,273 @@ fn _read_at(fd, byte_offset, buf, count): i64 {
     return sys_read(fd, buf, count);
 }
 
+# Read exactly `count` bytes at `byte_offset`, looping on short reads.
+# Returns the bytes read (< count on EOF or error).
+fn _read_full_at(fd, byte_offset, buf, count): i64 {
+    var r = xlseek(fd, byte_offset, 0);
+    if (r < 0) { return 0; }
+    var got = 0;
+    var going = 1;
+    while (going == 1) {
+        if (got >= count) {
+            going = 0;
+        } else {
+            var n = sys_read(fd, buf + got, count - got);
+            if (n <= 0) { going = 0; } else { got = got + n; }
+        }
+    }
+    return got;
+}
+
+# ---------------------------------------------------------------------------
+# 2.4.1 — sector size, CRC32 and GPT integrity (audit I124 / I137 / I139)
+# ---------------------------------------------------------------------------
+
+enum PartCheck {
+    _YK_BLKSSZGET = 0x1268;               # _IO(0x12, 104), x86_64 = aarch64
+    _YK_GPT_SIG = 0x5452415020494645;     # "EFI PART", little-endian u64
+    _YK_GPT_ARRAY_MAX = 1048576;          # largest entry array read (bytes)
+    _YK_EBR_MAX_HOPS = 128;
+}
+
+# CRC32 (IEEE 802.3, reflected, as UEFI uses). Bitwise: the inputs are at
+# most a header and a 1 MiB entry array, read once per call.
+fn _yk_crc32(p, n): i64 {
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < n; i = i + 1) {
+        crc = crc ^ load8(p + i);
+        for (var k = 0; k < 8; k = k + 1) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn _pt_ssz_ok(v): bool {
+    if (v == 512) { return true; }
+    if (v == 1024) { return true; }
+    if (v == 2048) { return true; }
+    if (v == 4096) { return true; }
+    return false;
+}
+
+# The logical sector size of a block device (BLKSSZGET), or 0 when it is
+# not one or the size is outside 512..4096: a regular file's -ENOTTY, the
+# -38 stub on agnos and Windows. Partition tables count in LOGICAL sectors,
+# and a 4Kn disk's GPT header sits at byte 4096, not 512.
+fn _pt_blkssz(fd): i64 {
+    var out[8];
+    store64(&out, 0);
+    if (sys_ioctl(fd, _YK_BLKSSZGET, &out) != 0) { return 0; }
+    var v = load32(&out);
+    if (_pt_ssz_ok(v)) { return v; }
+    return 0;
+}
+
+# An image's sector size from where its GPT header is: the first of 512,
+# 1024, 2048, 4096 holding "EFI PART" with MyLBA 1. 512 when none does.
+fn _pt_gpt_probe_ssz(fd): i64 {
+    var probe[512];
+    for (var ssz = 512; ssz <= 4096; ssz = ssz * 2) {
+        if (_read_at(fd, ssz, &probe, 512) == 512) {
+            if (load64(&probe) == _YK_GPT_SIG) {
+                if (load64(&probe + 24) == 1) { return ssz; }
+            }
+        }
+    }
+    return 512;
+}
+
+# The device's last LBA in `ssz` units, or -1 when its size is unknown.
+fn _pt_last_lba(fd, ssz): i64 {
+    var size = xlseek(fd, 0, 2);   # SEEK_END: block devices and files alike
+    if (size < ssz) { return 0 - 1; }
+    return size / ssz - 1;
+}
+
+# A GPT header read from LBA `lba` into hdr (512 bytes) passes the UEFI
+# checks: all 8 signature bytes, 92 <= HeaderSize <= 512, the header CRC32
+# over HeaderSize bytes with its own field zeroed, MyLBA == lba, and
+# FirstUsable <= LastUsable <= the device's last LBA.
+fn _gpt_header_ok(hdr, lba, last_lba): bool {
+    if (load64(hdr) != _YK_GPT_SIG) { return false; }
+    var hsz = load32(hdr + 12);
+    if (hsz < 92) { return false; }
+    if (hsz > 512) { return false; }
+    var want = load32(hdr + 16);
+    store32(hdr + 16, 0);
+    var got = _yk_crc32(hdr, hsz);
+    store32(hdr + 16, want);
+    if (got != want) { return false; }
+    if (load64(hdr + 24) != lba) { return false; }
+    var first = load64(hdr + 40);
+    var last = load64(hdr + 48);
+    if (first < 0) { return false; }
+    if (last < first) { return false; }
+    if (last_lba >= 0) {
+        if (last > last_lba) { return false; }
+    }
+    return true;
+}
+
+# Read and check the GPT header at `lba` and its entry array. Ok(array)
+# (an fl_alloc buffer the caller fl_frees; 0 for an empty array), or Err:
+# PARSE for a bad header or array CRC, IO for an unreadable array.
+fn _gpt_load(fd, ssz, lba, last_lba, hdr): Result {
+    if (_read_at(fd, lba * ssz, hdr, 512) != 512) {
+        return err_parse(str_from("GPT header unreadable"));
+    }
+    if (_gpt_header_ok(hdr, lba, last_lba) == false) {
+        return err_parse(str_from("invalid GPT header (signature, size, CRC32 or LBA)"));
+    }
+    var entry_start_lba = load64(hdr + 72);
+    var num_entries = load32(hdr + 80);
+    var entry_size = load32(hdr + 84);
+    # GPT spec permits entry_size multiples of 128, but every real-world
+    # producer writes exactly 128 and the entry parser assumes it. A crafted
+    # disk with entry_size > 128 overflowed the old per-entry stack buffer
+    # (docs/audit/2026-04-19-audit.md finding HIGH-2) — reject instead.
+    if (entry_size != GPT_ENTRY_SIZE) {
+        return err_parse(str_from("GPT entry_size must be 128"));
+    }
+    # 2.4.1 (audit I131): the entry array starts at LBA 2 or later (LBA 0
+    # is the protective MBR, LBA 1 the header).
+    if (entry_start_lba < 2) {
+        return err_parse(str_from("GPT entry array starts before LBA 2"));
+    }
+    if (entry_start_lba >= GPT_MAX_LBA) {
+        return err_parse(str_from("GPT entry array LBA out of range"));
+    }
+    var bytes = num_entries * GPT_ENTRY_SIZE;
+    if (bytes > _YK_GPT_ARRAY_MAX) {
+        return err_parse(str_from("GPT entry array larger than 1 MiB"));
+    }
+    if (bytes == 0) {
+        if (load32(hdr + 88) != _yk_crc32(hdr, 0)) {
+            return err_parse(str_from("GPT entry array CRC32 mismatch"));
+        }
+        return Ok(0);
+    }
+    var arr = fl_alloc(bytes);
+    if (arr == 0) { return err_io(str_from("GPT entry array: out of memory")); }
+    if (_read_full_at(fd, entry_start_lba * ssz, arr, bytes) < bytes) {
+        fl_free(arr);
+        return err_io(str_from("GPT entry array truncated or unreadable"));
+    }
+    if (_yk_crc32(arr, bytes) != load32(hdr + 88)) {
+        fl_free(arr);
+        return err_parse(str_from("GPT entry array CRC32 mismatch"));
+    }
+    return Ok(arr);
+}
+
+# Any of the four MBR slots marks a protective MBR (the kernel's
+# is_pmbr_valid scans all four; slot 0 alone missed hybrid layouts).
+fn _mbr_has_pmbr(sector0): bool {
+    for (var i = 0; i < 4; i = i + 1) {
+        if (load8(sector0 + MBR_PART_OFFSET + i * 16 + 4) == MBR_TYPE_GPT_PROTECTIVE) { return true; }
+    }
+    return false;
+}
+
+fn _mbr_is_extended(t): bool {
+    if (t == 0x05) { return true; }
+    if (t == 0x0F) { return true; }
+    if (t == 0x85) { return true; }
+    return false;
+}
+
+fn _vec_has_i64(v, x): bool {
+    var n = vec_len(v);
+    for (var i = 0; i < n; i = i + 1) {
+        if (vec_get(v, i) == x) { return true; }
+    }
+    return false;
+}
+
+# Logical partitions in the extended partition at ext_start (ext_count
+# sectors): each EBR holds one logical (its start relative to THIS EBR)
+# and a link to the next EBR (relative to the FIRST one). Appended with
+# Linux numbering, index 4 = sda5. 2.4.1 (audit I127): the chain was never
+# followed, so no logical partition was reported. Bounded for hostile
+# disks the way the kernel bounds it: every EBR inside the container, no
+# EBR visited twice, at most _YK_EBR_MAX_HOPS hops and GPT_MAX_ENTRIES
+# logicals.
+fn _parse_ebr_chain(fd, ext_start, ext_count, ssz, entries): i64 {
+    var ebr[512];
+    var visited = vec_new();
+    var scale = ssz / SECTOR_SIZE;
+    var link = 0;
+    var idx = MBR_MAX_PARTS;
+    var hops = 0;
+    var go = 1;
+    while (go == 1) {
+        hops = hops + 1;
+        if (hops > _YK_EBR_MAX_HOPS) { go = 0; }
+        if (link >= ext_count) { go = 0; }
+        var this_lba = ext_start + link;
+        if (go == 1) {
+            if (_vec_has_i64(visited, this_lba)) { go = 0; }
+        }
+        if (go == 1) {
+            vec_push(visited, this_lba);
+            var ok = 1;
+            if (_read_at(fd, this_lba * ssz, &ebr, 512) != 512) { ok = 0; }
+            if (ok == 1) {
+                if (load8(&ebr + MBR_SIG_OFFSET) != MBR_SIG_LO) { ok = 0; }
+                if (load8(&ebr + MBR_SIG_OFFSET + 1) != MBR_SIG_HI) { ok = 0; }
+            }
+            if (ok == 0) { go = 0; }
+            if (go == 1) {
+                var next_link = 0 - 1;
+                for (var sl = 0; sl < MBR_MAX_PARTS; sl = sl + 1) {
+                    var off = MBR_PART_OFFSET + sl * MBR_PART_ENTRY_SIZE;
+                    var t = load8(&ebr + off + 4);
+                    var rel = load32(&ebr + off + 8);
+                    var cnt = load32(&ebr + off + 12);
+                    if (t != MBR_TYPE_EMPTY) {
+                        if (_mbr_is_extended(t)) {
+                            if (next_link < 0) { next_link = rel; }
+                        } else {
+                            var inside = 1;
+                            if (cnt == 0) { inside = 0; }
+                            if (rel == 0) { inside = 0; }
+                            if (this_lba + rel + cnt > ext_start + ext_count) { inside = 0; }
+                            if (idx >= MBR_MAX_PARTS + GPT_MAX_ENTRIES) { inside = 0; }
+                            if (inside == 1) {
+                                var pe = partition_entry_new();
+                                store64(pe + PE_INDEX, idx);
+                                store64(pe + PE_TYPE_ID, t);
+                                store64(pe + PE_START_LBA, (this_lba + rel) * scale);
+                                store64(pe + PE_SIZE_SECTORS, cnt * scale);
+                                store64(pe + PE_SIZE_BYTES, cnt * ssz);
+                                if (load8(&ebr + off) == 0x80) { store64(pe + PE_BOOTABLE, 1); }
+                                store64(pe + PE_NAME, str_from(mbr_type_to_str(t)));
+                                if (t == MBR_TYPE_EFI) { store64(pe + PE_IS_EFI, 1); }
+                                vec_push(entries, pe);
+                                idx = idx + 1;
+                            }
+                        }
+                    }
+                }
+                if (next_link <= 0) { go = 0; } else { link = next_link; }
+            }
+        }
+    }
+    return 0;
+}
+
 # ---------------------------------------------------------------------------
 # Parse MBR partition table from sector 0 buffer
 # ---------------------------------------------------------------------------
 
-fn _parse_mbr_entries(buf): i64 {
+fn _parse_mbr_entries(buf, fd, ssz): i64 {
     var entries = vec_new();
+    var scale = ssz / SECTOR_SIZE;
 
     for (var i = 0; i < MBR_MAX_PARTS; i = i + 1) {
         var offset = MBR_PART_OFFSET + i * MBR_PART_ENTRY_SIZE;
@@ -208,17 +469,30 @@ fn _parse_mbr_entries(buf): i64 {
         (load8(buf + offset + 14) << 16) |
         (load8(buf + offset + 15) << 24);
 
+        # 2.4.1 (audit I124 / I137): LBAs count LOGICAL sectors. The entry
+        # reports them in 512-byte units, as the kernel's sysfs start / size
+        # do, so the fields mean the same on a 4Kn disk; size_bytes is exact.
         var pe = partition_entry_new();
         store64(pe + PE_INDEX, i);
         store64(pe + PE_TYPE_ID, type_id);
-        store64(pe + PE_START_LBA, lba_start);
-        store64(pe + PE_SIZE_SECTORS, sector_count);
-        store64(pe + PE_SIZE_BYTES, sector_count * SECTOR_SIZE);
+        store64(pe + PE_START_LBA, lba_start * scale);
+        store64(pe + PE_SIZE_SECTORS, sector_count * scale);
+        store64(pe + PE_SIZE_BYTES, sector_count * ssz);
         if (status == 0x80) { store64(pe + PE_BOOTABLE, 1); }
         store64(pe + PE_NAME, str_from(mbr_type_to_str(type_id)));
         if (type_id == MBR_TYPE_EFI) { store64(pe + PE_IS_EFI, 1); }
 
         vec_push(entries, pe);
+    }
+
+    # Logical partitions behind each extended primary (2.4.1, audit I127).
+    var nprim = vec_len(entries);
+    for (var x = 0; x < nprim; x = x + 1) {
+        var xpe = vec_get(entries, x);
+        if (_mbr_is_extended(pe_type_id(xpe))) {
+            var xoff = MBR_PART_OFFSET + pe_index(xpe) * MBR_PART_ENTRY_SIZE;
+            _parse_ebr_chain(fd, load32(buf + xoff + 8), load32(buf + xoff + 12), ssz, entries);
+        }
     }
 
     return entries;
@@ -371,25 +645,12 @@ fn _parse_gpt_name(buf): i64 {
 # Parse GPT partition entries
 # ---------------------------------------------------------------------------
 
-fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
+fn _parse_gpt_entries(arr, num_entries, ssz): i64 {
     var entries = vec_new();
-    var buf[128];
-
-    # entry_start_lba is read straight out of the GPT header and was used
-    # unvalidated (2.3.8). `entry_start_lba * SECTOR_SIZE` on a crafted value
-    # overflows i64 and wraps — a negative or aliased byte offset, then fed to
-    # _read_at as a seek target.
-    if (entry_start_lba <= 0) { return entries; }
-    if (entry_start_lba >= GPT_MAX_LBA) { return entries; }
-    var byte_offset = entry_start_lba * SECTOR_SIZE;
+    var scale = ssz / SECTOR_SIZE;
 
     for (var i = 0; i < num_entries; i = i + 1) {
-        var n = _read_at(fd, byte_offset + i * entry_size, &buf, entry_size);
-        # 2.4.1 (audit I131): a short read used to `break` and return the
-        # entries read so far, so an unreadable or truncated entry array
-        # came back Ok(PT_GPT) with fewer (or zero) partitions. 0 tells
-        # read_partition_table to report it.
-        if (n < entry_size) { return 0; }
+        var ent = arr + i * GPT_ENTRY_SIZE;
 
         # GPT partition entry layout (128 bytes):
         #  0-15: Partition type GUID (16 bytes)
@@ -408,17 +669,12 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
         # produced negative or wrapped partition sizes that flowed straight
         # into pe_size_bytes and out to callers. A u64 LBA above 2^63 also
         # reads as negative here, which the `< 0` checks catch.
-        #
-        # `keep` rather than `continue`: 2.3.5 measured a `continue` aborting a
-        # loop in src/udev.cyr after one iteration and the trigger was never
-        # isolated. A partition scan that silently stops is worse than a slow
-        # one.
         var keep = 1;
-        if (_is_zero_guid(&buf)) { keep = 0; }
+        if (_is_zero_guid(ent)) { keep = 0; }
 
-        var start_lba = load64(&buf + 32);
-        var end_lba = load64(&buf + 40);
-        var attrs = load64(&buf + 48);
+        var start_lba = load64(ent + 32);
+        var end_lba = load64(ent + 40);
+        var attrs = load64(ent + 48);
 
         if (start_lba < 0) { keep = 0; }
         if (start_lba >= GPT_MAX_LBA) { keep = 0; }
@@ -429,29 +685,30 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
         if (keep == 1) {
             var sector_count = end_lba - start_lba + 1;
 
+            # 2.4.1: LBAs in 512-byte units, bytes exact (see the MBR parser).
             var pe = partition_entry_new();
             store64(pe + PE_INDEX, i);
             store64(pe + PE_TYPE_ID, 0);
-            store64(pe + PE_START_LBA, start_lba);
-            store64(pe + PE_SIZE_SECTORS, sector_count);
-            store64(pe + PE_SIZE_BYTES, sector_count * SECTOR_SIZE);
+            store64(pe + PE_START_LBA, start_lba * scale);
+            store64(pe + PE_SIZE_SECTORS, sector_count * scale);
+            store64(pe + PE_SIZE_BYTES, sector_count * ssz);
 
             # GPT legacy BIOS bootable: attribute bit 2
             store64(pe + PE_BOOTABLE, (attrs >> 2) & 1);
 
             # Name
-            var name = _parse_gpt_name(&buf + 56);
+            var name = _parse_gpt_name(ent + 56);
             if (str_len(name) == 0) {
-                name = _gpt_type_guid_to_str(&buf);
+                name = _gpt_type_guid_to_str(ent);
             }
             store64(pe + PE_NAME, name);
 
             # Type GUID
-            store64(pe + PE_TYPE_GUID_HI, load64(&buf));
-            store64(pe + PE_TYPE_GUID_LO, load64(&buf + 8));
+            store64(pe + PE_TYPE_GUID_HI, load64(ent));
+            store64(pe + PE_TYPE_GUID_LO, load64(ent + 8));
 
             # EFI detection
-            store64(pe + PE_IS_EFI, _is_efi_type_guid(&buf));
+            store64(pe + PE_IS_EFI, _is_efi_type_guid(ent));
 
             vec_push(entries, pe);
         }
@@ -514,89 +771,58 @@ pub fn read_partition_table(dev_path_cstr): Result {
         return Ok(partition_table_new(PT_NONE, vec_new(), 0));
     }
 
-    # Check if this is a GPT protective MBR
-    var mbr_type0 = load8(&sector0 + MBR_PART_OFFSET + 4);
-    if (mbr_type0 == MBR_TYPE_GPT_PROTECTIVE) {
-        # Read GPT header at LBA 1
+    # 2.4.1: the logical sector size, from the device (BLKSSZGET); an image
+    # is probed for its GPT header below. 0 = not known yet.
+    var ssz = _pt_blkssz(fd);
+
+    # A protective MBR in any slot means GPT (2.4.1, audit I139).
+    if (_mbr_has_pmbr(&sector0)) {
+        if (ssz == 0) { ssz = _pt_gpt_probe_ssz(fd); }
+        var last_lba = _pt_last_lba(fd, ssz);
+
+        # 2.4.1 (audit I139): the header and the entry array are checked
+        # the way the kernel's efi.c checks them, and the backup header at
+        # the device's last LBA is used when the primary fails. Before,
+        # two of the eight signature bytes were compared and nothing else:
+        # no CRC32, no HeaderSize / MyLBA / usable-range check.
         var gpt_hdr[512];
-        n = _read_sector(fd, GPT_HEADER_LBA, &gpt_hdr);
-        if (n < SECTOR_SIZE) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_io(str_from("failed to read GPT header"));
+        var arr_tag, arr = _gpt_load(fd, ssz, GPT_HEADER_LBA, last_lba, &gpt_hdr);
+        if (is_ok(arr_tag) == 0) {
+            var primary_err = arr;
+            var used_backup = 0;
+            if (last_lba > GPT_HEADER_LBA) {
+                var b_tag, b = _gpt_load(fd, ssz, last_lba, last_lba, &gpt_hdr);
+                if (is_ok(b_tag)) {
+                    arr_tag = b_tag;
+                    arr = b;
+                    used_backup = 1;
+                    sakshi_warn("read_pt: primary GPT invalid, using the backup", 46);
+                }
+            }
+            if (used_backup == 0) {
+                sys_close(fd);
+                sakshi_span_exit();
+                return Err(primary_err);
+            }
         }
 
-        # GPT header layout:
-        #  0-7: Signature "EFI PART" (45 46 49 20 50 41 52 54)
-        #  8-11: Revision (usually 00 00 01 00)
-        # 12-15: Header size (usually 92)
-        # 16-19: CRC32 of header
-        # 20-23: Reserved
-        # 24-31: My LBA
-        # 32-39: Alternate LBA
-        # 40-47: First usable LBA
-        # 48-55: Last usable LBA
-        # 56-71: Disk GUID (16 bytes)
-        # 72-79: Partition entry start LBA
-        # 80-83: Number of partition entries
-        # 84-87: Size of partition entry
-        # 88-91: CRC32 of partition entries
-
-        # Validate signature: "EFI PART"
-        if (load8(&gpt_hdr) != 0x45) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("invalid GPT signature"));
-        }
-        if (load8(&gpt_hdr + 1) != 0x46) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("invalid GPT signature"));
-        }
-
-        var entry_start_lba = load64(&gpt_hdr + 72);
         var num_entries = load32(&gpt_hdr + 80);
-        var entry_size = load32(&gpt_hdr + 84);
-        # GPT spec permits entry_size multiples of 128, but every real-world
-        # producer writes exactly 128 and our stack buffer in
-        # _parse_gpt_entries is sized for 128. A crafted disk with
-        # entry_size > 128 would overflow that buffer (see
-        # docs/audit/2026-04-19-audit.md finding HIGH-2) — reject instead.
-        if (entry_size != GPT_ENTRY_SIZE) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry_size must be 128"));
-        }
         if (num_entries > GPT_MAX_ENTRIES) { num_entries = GPT_MAX_ENTRIES; }
-
-        # 2.4.1 (audit I131): the entry array starts at LBA 2 or later (LBA 0
-        # is the protective MBR, LBA 1 the header). An out-of-range start
-        # was returned as Ok(PT_GPT) with no partitions; it is a parse error.
-        if (entry_start_lba < 2) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry array starts before LBA 2"));
-        }
-        if (entry_start_lba >= GPT_MAX_LBA) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry array LBA out of range"));
-        }
 
         # Disk GUID
         var disk_guid = _format_guid(&gpt_hdr + 56);
 
-        var entries = _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size);
-        if (entries == 0) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_io(str_from("GPT entry array truncated or unreadable"));
+        var entries = vec_new();
+        if (arr != 0) {
+            entries = _parse_gpt_entries(arr, num_entries, ssz);
+            fl_free(arr);
         }
 
         sys_close(fd);
         sakshi_span_exit();
         return Ok(partition_table_new(PT_GPT, entries, disk_guid));
     }
+    if (ssz == 0) { ssz = SECTOR_SIZE; }
 
     # 2.4.1 (audit I129 / I136): a filesystem boot sector (a whole-device
     # FAT / exFAT / NTFS volume) also ends in 0x55AA, and its boot code
@@ -617,7 +843,7 @@ pub fn read_partition_table(dev_path_cstr): Result {
     }
 
     # Plain MBR
-    var entries = _parse_mbr_entries(&sector0);
+    var entries = _parse_mbr_entries(&sector0, fd, ssz);
     sys_close(fd);
     sakshi_span_exit();
     return Ok(partition_table_new(PT_MBR, entries, 0));
@@ -662,6 +888,11 @@ pub fn has_efi_partition(pt) {
 
 # Read partition table from sysfs device name (e.g. "sda", "nvme0n1")
 pub fn read_partition_table_by_name(dev_name): Result {
+    # 2.4.1 (audit I141): the name was joined onto "/dev/" unchecked, so
+    # "../etc/passwd" or "a/b" escaped /dev. Kernel block names only.
+    if (_blk_name_ok(dev_name) == false) {
+        return err_parse(str_from("not a block device name"));
+    }
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "/dev/");
     str_builder_add_str(sb, dev_name);

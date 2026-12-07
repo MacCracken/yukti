@@ -36,20 +36,26 @@ Yukti trusts the caller to:
 
 Yukti explicitly does **not** trust:
 
-- Contents of `/proc/mounts` — parsed defensively with bounded
-  field splitting and octal unescape. Read in 4 KB chunks up to
-  1 MB; truncation under a hostile `/proc/mounts` becomes a
-  visible "mount not found" result, never a buffer overrun.
+- Contents of `/proc/mounts` and `/proc/self/mountinfo` — streamed in
+  64 KiB chunks with no total cap (2.4.1; the old 1 MB cap made a mount
+  listed past it read as unmounted), matched in place with octal unescape.
+  The SOURCE field is chosen by whoever mounted (`-o fsname=` on FUSE), so
+  a block device is matched by its major:minor in mountinfo, not by that
+  string (2.4.1); only btrfs, whose superblock is anonymous, is matched by
+  its exact source.
 - Sysfs attribute values — read as `Str`; no struct that consumes
   them dereferences a missing / zero value without a null check.
 - Netlink uevent messages — parsed null-separated with `ACTION`
   and `DEVPATH` required; parser discards malformed messages with
   a `sakshi_warn`. The monitor verifies `nl_pid == 0` (kernel
   origin) on every packet.
-- Raw disk sectors for MBR / GPT — signature checked, entry sizes
-  clamped (GPT `entry_size` must be exactly 128; `num_entries`
-  capped at `GPT_MAX_ENTRIES=128`), integer fields widened to i64
-  before arithmetic.
+- Raw disk sectors for MBR / GPT — the GPT header and entry array are
+  checked as the kernel's efi.c checks them (all 8 signature bytes,
+  HeaderSize, both CRC32s, MyLBA, usable range; the backup header as the
+  fallback; 2.4.1), the array is read once and capped at 1 MiB,
+  `entry_size` must be exactly 128, `num_entries` parsed up to
+  `GPT_MAX_ENTRIES=128`, EBR chains bounded (inside the container, no EBR
+  twice, 128 hops), and integer fields widened to i64 before arithmetic.
 - CDROM TOC ioctl output — track lengths and lead-out LBA clamped
   to 128 M sectors before any multiplication.
 - Filesystem-type strings — case-insensitive compare against a

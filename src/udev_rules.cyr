@@ -309,7 +309,29 @@ fn _is_sysfs_path(p): i64 {
     if (load8(p + 2) != 121) { return 0; }     # 'y'
     if (load8(p + 3) != 115) { return 0; }     # 's'
     if (load8(p + 4) != 47) { return 0; }      # '/'
+    # 2.4.1 (audit I207): "/sys/devices/../../dev/null" passed the prefix
+    # test, and udevadm resolved it to the /dev node.
+    if (_yk_has_dotdot(p)) { return 0; }
     return 1;
+}
+
+# A ".." component in the cstr path p ("/../" or a trailing "/..").
+fn _yk_has_dotdot(p): bool {
+    var n = strlen(p);
+    for (var i = 0; i + 1 < n; i = i + 1) {
+        if (load8(p + i) == 46) {
+            if (load8(p + i + 1) == 46) {
+                var before = 47;
+                if (i > 0) { before = load8(p + i - 1); }
+                var after = load8(p + i + 2);
+                if (before == 47) {
+                    if (after == 47) { return true; }
+                    if (after == 0) { return true; }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 # ---------------------------------------------------------------------------

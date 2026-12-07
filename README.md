@@ -70,7 +70,7 @@ cyrius build src/main.cyr build/yukti
 # Run
 ./build/yukti
 
-# Test (996 assertions)
+# Test (1091 assertions)
 cyrius test tests/tcyr/yukti.tcyr
 
 # Benchmark

@@ -40,6 +40,34 @@ fn _inv(cond, msg, code) {
     return 0;
 }
 
+# 2.4.1: read_partition_table checks the GPT header and entry-array CRC32s,
+# HeaderSize, MyLBA and the usable range, the way the kernel does. A
+# hostile ENTRY only reaches the entry parser behind a header that passes,
+# so the LBA fixtures below are given valid checksums first.
+fn _gpt_fixup(buf, gh, nbytes) {
+    var last_lba = nbytes / 512 - 1;
+    var usable = 1;
+    if (last_lba < 1) { usable = 0; }
+    store32(buf + gh + 12, 92);
+    store64(buf + gh + 24, 1);
+    store64(buf + gh + 40, usable);
+    store64(buf + gh + 48, usable);
+    var start = load64(buf + gh + 72);
+    var bytes = load32(buf + gh + 80) * 128;
+    var crc_arr = 0;
+    if (start >= 0) {
+        if (start < 1048576) {
+            if (start * 512 + bytes <= nbytes) {
+                crc_arr = _yk_crc32(buf + start * 512, bytes);
+            }
+        }
+    }
+    store32(buf + gh + 88, crc_arr);
+    store32(buf + gh + 16, 0);
+    store32(buf + gh + 16, _yk_crc32(buf + gh, 92));
+    return 0;
+}
+
 fn fuzz_one(buf, n) {
     _write_fixture(buf, n);
     var r_tag, r = read_partition_table(_tmp_path);
@@ -205,10 +233,12 @@ fn main() {
     store8(&pgpt + gh + 80, 1);       # num_entries = 1
     for (var b = 0; b < 8; b = b + 1) { store8(&pgpt + gh + 72 + b, 0); }
     store8(&pgpt + gh + 72 + 7, 0x01);
+    _gpt_fixup(&pgpt, gh, 1024);
     fuzz_one(&pgpt, 1024);
 
     # 2. entry_start_lba = 0xFFFFFFFFFFFFFFFF (reads as -1)
     for (var b = 0; b < 8; b = b + 1) { store8(&pgpt + gh + 72 + b, 0xFF); }
+    _gpt_fixup(&pgpt, gh, 1024);
     fuzz_one(&pgpt, 1024);
 
     # Put the entry array back at LBA 2 so the entries below are reachable.
@@ -223,17 +253,24 @@ fn main() {
     for (var b = 0; b < 16; b = b + 1) { store8(&pgpt + ent + 32 + b, 0); }
     store8(&pgpt + ent + 32, 200);    # start_lba = 200
     store8(&pgpt + ent + 40, 100);    # end_lba   = 100
+    _gpt_fixup(&pgpt, gh, 1152);
     fuzz_one(&pgpt, 1152);
+    # The fixed-up header must PASS, or the hostile entries below never
+    # reach the entry parser and this section tests nothing.
+    var fx_tag, fx = read_partition_table(_tmp_path);
+    _inv(is_ok(fx_tag), "fixed-up GPT header rejected: hostile entries unreachable", 40);
 
     # 4. start_lba = 2^63 (negative as i64)
     for (var b = 0; b < 16; b = b + 1) { store8(&pgpt + ent + 32 + b, 0); }
     store8(&pgpt + ent + 32 + 7, 0x80);
     store8(&pgpt + ent + 40 + 7, 0x80);
+    _gpt_fixup(&pgpt, gh, 1152);
     fuzz_one(&pgpt, 1152);
 
     # 5. huge but "positive" span -> sector_count * 512 overflows
     for (var b = 0; b < 16; b = b + 1) { store8(&pgpt + ent + 32 + b, 0); }
     store8(&pgpt + ent + 40 + 6, 0x40);   # end_lba ~ 2^54, start 0
+    _gpt_fixup(&pgpt, gh, 1152);
     fuzz_one(&pgpt, 1152);
 
     # 6. both LBAs at the i64 max nibble
@@ -241,6 +278,7 @@ fn main() {
     for (var b = 0; b < 8; b = b + 1) { store8(&pgpt + ent + 40 + b, 0xFF); }
     store8(&pgpt + ent + 32 + 7, 0x7F);
     store8(&pgpt + ent + 40 + 7, 0x7F);
+    _gpt_fixup(&pgpt, gh, 1152);
     fuzz_one(&pgpt, 1152);
 
     # Restore a sane entry for the mutation pass below.
@@ -252,12 +290,45 @@ fn main() {
     # Random mutation fuzzing on the GPT-header sector
     var mutbuf[1024];
     memcpy(&mutbuf, &pgpt, 1024);
+    var fixbuf[1024];
     for (var round = 0; round < 500; round = round + 1) {
         var pos = (round * 13 + 17) % 1024;
         var orig = load8(&mutbuf + pos);
         store8(&mutbuf + pos, (orig + round * 7) & 0xFF);
         fuzz_one(&mutbuf, 1024);
+        # 2.4.1: the same mutation behind valid checksums, so it is the
+        # header and entry fields that get fuzzed, not only the CRC check.
+        memcpy(&fixbuf, &mutbuf, 1024);
+        _gpt_fixup(&fixbuf, 512, 1024);
+        fuzz_one(&fixbuf, 1024);
         store8(&mutbuf + pos, orig);
+    }
+
+    # 2.4.1: logical partitions. An extended partition whose EBR chain
+    # loops, links past the container, and claims huge logicals: the walk
+    # must stay bounded and every entry it reports must hold the invariants.
+    var ebrb[8192];
+    for (var i = 0; i < 8192; i = i + 1) { store8(&ebrb + i, 0); }
+    store8(&ebrb + 510, 0x55); store8(&ebrb + 511, 0xAA);
+    store8(&ebrb + 446 + 4, 0x0F);                 # extended LBA
+    store32(&ebrb + 446 + 8, 2);
+    store32(&ebrb + 446 + 12, 14);                 # LBAs 2..15
+    for (var k = 2; k < 16; k = k + 1) {
+        var eb = k * 512;
+        store8(&ebrb + eb + 510, 0x55); store8(&ebrb + eb + 511, 0xAA);
+        store8(&ebrb + eb + 446 + 4, 0x83);
+        store32(&ebrb + eb + 446 + 8, 1);
+        store32(&ebrb + eb + 446 + 12, 0xFFFFFFFF);  # huge logical
+        store8(&ebrb + eb + 462 + 4, 0x05);
+        store32(&ebrb + eb + 462 + 8, (k * 7) % 14); # links loop around
+    }
+    fuzz_one(&ebrb, 8192);
+    for (var round2 = 0; round2 < 200; round2 = round2 + 1) {
+        var p2 = 1024 + (round2 * 37) % 7168;
+        var o2 = load8(&ebrb + p2);
+        store8(&ebrb + p2, (o2 + round2 * 11) & 0xFF);
+        fuzz_one(&ebrb, 8192);
+        store8(&ebrb + p2, o2);
     }
 
     # Truncation fuzzing — truncate to every length 0..1024

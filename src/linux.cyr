@@ -188,8 +188,10 @@ pub fn linux_dm_eject(mgr, device_id): Result {
     var r_tag, r = storage_eject(str_cstr(dev_path));
     if (is_ok(r_tag) == 0) { return Err(r); }
 
-    # Update cached state
+    # Update cached state. 2.4.1 (audit I095): storage_eject unmounted it,
+    # so the cached mount point goes too; device_info_is_mounted() stayed 1.
     di_set_state(info, DS_EJECTING);
+    di_set_mount_point(info, 0);
 
     return Ok(0);
 }

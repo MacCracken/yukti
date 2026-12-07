@@ -371,30 +371,409 @@ pub fn unescape_mount_path(s, s_len) {
 # ---------------------------------------------------------------------------
 
 pub fn find_mount_in(dev_path_cstr, mount_table) {
-    var lines = str_split(mount_table, 10);
-    var nlines = vec_len(lines);
-
-    for (var i = 0; i < nlines; i = i + 1) {
-        var line = vec_get(lines, i);
-        var trimmed = str_trim(line);
-        if (str_len(trimmed) == 0) { continue; }
-        if (load8(str_data(trimmed)) == 35) { continue; }
-
-        # Split line by spaces: device mountpoint fstype options dump pass
-        var fields = str_split(trimmed, 32);
-        if (vec_len(fields) < 2) { continue; }
-
-        var device_field = vec_get(fields, 0);
-        var mount_field = vec_get(fields, 1);
-
-        var device_unesc = unescape_mount_path(str_data(device_field), str_len(device_field));
-        var mount_unesc = unescape_mount_path(str_data(mount_field), str_len(mount_field));
-
-        if (str_eq_cstr(device_unesc, dev_path_cstr)) {
-            return mount_unesc;
+    # 2.4.1 (audit I153): the table was str_split into lines, each line
+    # trimmed and split into fields, and both fields unescaped, all on the
+    # bump heap: ~550 B retained per line per lookup, hit or miss. Lines are
+    # now matched in place; only a match is allocated.
+    if (mount_table == 0) { return 0; }
+    var d = str_data(mount_table);
+    var n = str_len(mount_table);
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } else { if (load8(d + i) == 10) { eol = 1; } }
+        if (eol == 1) {
+            if (i > start) {
+                var mp = _mounts_line(d + start, i - start, dev_path_cstr);
+                if (mp != 0) { return mp; }
+            }
+            start = i + 1;
         }
     }
     return 0;
+}
+
+# One /proc/mounts line, "SOURCE MOUNTPOINT FSTYPE OPTS DUMP PASS": the
+# unescaped mount point when SOURCE (unescaped) is dev_path_cstr, else 0.
+# Leading blanks and '#' lines are skipped, as before.
+fn _mounts_line(p, len, dev_path_cstr): i64 {
+    var i = _yk_skip_blanks(p, 0, len);
+    if (i >= len) { return 0; }
+    if (load8(p + i) == 35) { return 0; }
+    var s0 = i;
+    i = _yk_field_end(p, i, len);
+    var e0 = i;
+    i = _yk_skip_blanks(p, i, len);
+    var s1 = i;
+    i = _yk_field_end(p, i, len);
+    var e1 = i;
+    if (e1 == s1) { return 0; }
+    var hit = false;
+    if (_yk_has_byte(p + s0, e0 - s0, 92)) {
+        var u = unescape_mount_path(p + s0, e0 - s0);
+        if (str_eq_cstr(u, dev_path_cstr)) { hit = true; }
+    } else {
+        if (_yk_bytes_eq_cstr(p + s0, e0 - s0, dev_path_cstr)) { hit = true; }
+    }
+    if (hit == false) { return 0; }
+    return unescape_mount_path(p + s1, e1 - s1);
+}
+
+fn _yk_skip_blanks(p, i, len): i64 {
+    var j = i;
+    var going = 1;
+    while (going == 1) {
+        if (j >= len) {
+            going = 0;
+        } else {
+            var c = load8(p + j);
+            if (c == 32) { j = j + 1; } elif (c == 9) { j = j + 1; } else { going = 0; }
+        }
+    }
+    return j;
+}
+
+fn _yk_field_end(p, i, len): i64 {
+    var j = i;
+    var going = 1;
+    while (going == 1) {
+        if (j >= len) {
+            going = 0;
+        } else {
+            var c = load8(p + j);
+            if (c == 32) { going = 0; } elif (c == 9) { going = 0; } elif (c == 13) { going = 0; } else { j = j + 1; }
+        }
+    }
+    return j;
+}
+
+fn _yk_has_byte(p, n, b): bool {
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(p + i) == b) { return true; }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# Mount lookup by device number (2.4.1, audit I154 / I155 / I153 / I188)
+# ---------------------------------------------------------------------------
+#
+# find_mount_in matches the /proc/mounts SOURCE string, which the mounter
+# chooses: an unprivileged `sshfs -o fsname=/dev/sdb1 host: ~/bait` made a
+# FUSE mount the "mount" of /dev/sdb1. Enumeration then reported the stick
+# mounted at ~/bait, storage_mount refused it as already mounted, and
+# storage_eject unmounted the bait and deleted the device under its real
+# mount. dm / LUKS, /dev/root and by-* mounts never matched at all. And the
+# table was read whole under a 1 MiB cap, so a mount listed past the cap
+# (a thousand FUSE mounts ahead of the stick) read as not mounted.
+#
+# A block device is now matched by its major:minor in /proc/self/mountinfo
+# (field 3, from the superblock, not the mounter). FUSE, tmpfs and overlay
+# superblocks are anonymous 0:N and cannot match a real disk. btrfs is the
+# exception: its superblock is anonymous too, so a btrfs line also matches
+# when its source is exactly /dev/<name> (fstype exactly "btrfs", never
+# "fuse.*"). The table is streamed in 64 KiB chunks with no total cap; a
+# line longer than 128 KiB (escaped paths reach ~32 KiB) is skipped.
+# Nothing is allocated per line, only for a match.
+
+enum MountinfoConst {
+    _YK_MI_CHUNK = 65536;
+    _YK_MI_LINE_MAX = 131072;
+    _YK_MI_BUF = 196608;      # _YK_MI_LINE_MAX + _YK_MI_CHUNK
+}
+
+fn _yk_bytes_eq_cstr(p, n, cstr): bool {
+    if (cstr == 0) { return false; }
+    if (strlen(cstr) != n) { return false; }
+    if (memeq(p, cstr, n)) { return true; }
+    return false;
+}
+
+fn _yk_bytes_eq_str(p, n, s): bool {
+    if (s == 0) { return false; }
+    if (str_len(s) != n) { return false; }
+    if (memeq(p, str_data(s), n)) { return true; }
+    return false;
+}
+
+# One mountinfo line: "ID PARENT MAJ:MIN ROOT MOUNTPOINT OPTS [OPTIONAL...] -
+# FSTYPE SOURCE SUPEROPTS". Returns the unescaped mount point when the line
+# is a mount of majmin (or a btrfs mount of src_cstr), else 0.
+fn _mountinfo_line(p, len, majmin, src_cstr): i64 {
+    var f = 0;
+    var fs = 0;
+    var mm_s = 0 - 1;
+    var mm_e = 0;
+    var mp_s = 0 - 1;
+    var mp_e = 0;
+    var dash = 0;
+    var after = 0;
+    var ty_s = 0 - 1;
+    var ty_e = 0;
+    var so_s = 0 - 1;
+    var so_e = 0;
+    for (var i = 0; i <= len; i = i + 1) {
+        var c = 32;
+        if (i < len) { c = load8(p + i); }
+        if (c == 32) {
+            if (dash == 0) {
+                if (f == 2) { mm_s = fs; mm_e = i; }
+                if (f == 4) { mp_s = fs; mp_e = i; }
+                if (f >= 6) {
+                    if (i - fs == 1) {
+                        if (load8(p + fs) == 45) { dash = 1; }
+                    }
+                }
+            } else {
+                if (after == 0) { ty_s = fs; ty_e = i; }
+                if (after == 1) { so_s = fs; so_e = i; }
+                after = after + 1;
+            }
+            f = f + 1;
+            fs = i + 1;
+        }
+    }
+    if (mm_s < 0) { return 0; }
+    if (mp_s < 0) { return 0; }
+    var hit = false;
+    if (majmin != 0) {
+        if (_yk_bytes_eq_str(p + mm_s, mm_e - mm_s, majmin)) { hit = true; }
+    }
+    if (hit == false) {
+        if (src_cstr != 0) {
+            if (ty_s >= 0) {
+                if (so_s >= 0) {
+                    if (_yk_bytes_eq_cstr(p + ty_s, ty_e - ty_s, "btrfs")) {
+                        if (_yk_bytes_eq_cstr(p + so_s, so_e - so_s, src_cstr)) { hit = true; }
+                    }
+                }
+            }
+        }
+    }
+    if (hit == false) { return 0; }
+    return unescape_mount_path(p + mp_s, mp_e - mp_s);
+}
+
+# Stream a mountinfo file. With `all` = 0, returns the first matching mount
+# point (a Str) or 0. With `all` = 1, returns a vec of every match in table
+# order (empty when the file cannot be read).
+fn _mountinfo_scan(path_cstr, majmin, src_cstr, all): i64 {
+    return _mount_stream(path_cstr, 0, majmin, src_cstr, all);
+}
+
+# One line, by table kind: 0 = mountinfo (k1 MAJ:MIN Str, k2 source cstr),
+# 1 = /proc/mounts (k1 device path cstr), 2 = /proc/mounts network shares.
+fn _mount_stream_line(kind, p, len, k1, k2): i64 {
+    if (kind == 0) { return _mountinfo_line(p, len, k1, k2); }
+    if (kind == 1) { return _mounts_line(p, len, k1); }
+    return _network_share_line(p, len);
+}
+
+# Stream a mount table line by line in 64 KiB chunks, with no total cap.
+# With `all` = 0, returns the first non-zero line result or 0; with
+# `all` = 1, a vec of every one (empty when the file cannot be read).
+fn _mount_stream(path_cstr, kind, k1, k2, all): i64 {
+    var found = 0;
+    if (all == 1) { found = vec_new(); }
+    var fd = xopen(path_cstr, _YK_O_RDONLY);
+    if (fd < 0) { return found; }
+    # One mapping per scan from the freelist's large path (mmap / munmap), so
+    # nothing is retained per call; the bump heap would keep 192 KiB each time.
+    var buf = fl_alloc(_YK_MI_BUF);
+    if (buf == 0) {
+        sys_close(fd);
+        return found;
+    }
+    var have = 0;
+    var eof = 0;
+    var skipping = 0;
+    while (eof == 0) {
+        var n = sys_read(fd, buf + have, _YK_MI_CHUNK);
+        if (n <= 0) {
+            eof = 1;
+        } else {
+            have = have + n;
+        }
+        var start = 0;
+        for (var i = 0; i < have; i = i + 1) {
+            if (load8(buf + i) == 10) {
+                if (skipping == 0) {
+                    var mp = _mount_stream_line(kind, buf + start, i - start, k1, k2);
+                    if (mp != 0) {
+                        if (all == 0) {
+                            fl_free(buf);
+                            sys_close(fd);
+                            return mp;
+                        }
+                        vec_push(found, mp);
+                    }
+                }
+                skipping = 0;
+                start = i + 1;
+            }
+        }
+        if (eof == 1) {
+            if (start < have) {
+                if (skipping == 0) {
+                    var last = _mount_stream_line(kind, buf + start, have - start, k1, k2);
+                    if (last != 0) {
+                        if (all == 0) {
+                            fl_free(buf);
+                            sys_close(fd);
+                            return last;
+                        }
+                        vec_push(found, last);
+                    }
+                }
+            }
+        } else {
+            var rest = have - start;
+            if (rest > _YK_MI_LINE_MAX) {
+                skipping = 1;
+                rest = 0;
+            }
+            for (var k = 0; k < rest; k = k + 1) {
+                store8(buf + k, load8(buf + start + k));
+            }
+            have = rest;
+        }
+    }
+    fl_free(buf);
+    sys_close(fd);
+    return found;
+}
+
+# The kernel block-device name a /dev path names, or 0. A symlink (a
+# /dev/disk/by-* or /dev/mapper link, /dev/cdrom) is followed, up to 4
+# hops, and the result must be exactly /dev/<name> with name in
+# [a-zA-Z0-9_-]{1,32}. 2.4.1 (audit I173): storage_eject took the BASENAME
+# OF THE CALLER'S PATH, so a stick labelled "sda" ejected through
+# /dev/disk/by-label/sda deleted /dev/sda, the internal disk.
+fn _blk_resolve_name(dev_path_cstr): i64 {
+    if (dev_path_cstr == 0) { return 0; }
+    var path = str_from(dev_path_cstr);
+    var lb[512];
+    var hops = 0;
+    var more = 1;
+    while (more == 1) {
+        var n = xreadlink(str_cstr(path), &lb, 512);
+        if (n <= 0) {
+            more = 0;
+        } elif (n >= 512) {
+            return 0;
+        } else {
+            var target = str_from_buf(&lb, n);
+            if (load8(str_data(target)) == 47) {
+                path = target;
+            } else {
+                var slash = str_last_index_of(path, "/");
+                var dir = str_from("/");
+                if (slash > 0) { dir = str_substr(path, 0, slash); }
+                path = _yk_join_norm(dir, target);
+            }
+            hops = hops + 1;
+            if (hops >= 4) { more = 0; }
+        }
+    }
+    return _blk_name_from_path(path);
+}
+
+# "/dev/<name>" -> name (allowlisted), anything else -> 0.
+fn _blk_name_from_path(path): i64 {
+    if (path == 0) { return 0; }
+    if (_yk_starts_with_cstr(path, "/dev/") == false) { return 0; }
+    var name = str_substr(path, 5, str_len(path));
+    if (_blk_name_ok(name) == false) { return 0; }
+    return name;
+}
+
+fn _blk_name_ok(name): bool {
+    if (name == 0) { return false; }
+    var d = str_data(name);
+    var n = str_len(name);
+    if (n == 0) { return false; }
+    if (n > 32) { return false; }
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        var good = 0;
+        if (c >= 48) { if (c <= 57) { good = 1; } }
+        if (c >= 65) { if (c <= 90) { good = 1; } }
+        if (c >= 97) { if (c <= 122) { good = 1; } }
+        if (c == 45) { good = 1; }
+        if (c == 95) { good = 1; }
+        if (good == 0) { return false; }
+    }
+    return true;
+}
+
+# dir + "/" + rel with "." and ".." components resolved, always absolute.
+fn _yk_join_norm(dir, rel): Str {
+    var sb = str_builder_new();
+    str_builder_add_str(sb, dir);
+    str_builder_add_cstr(sb, "/");
+    str_builder_add_str(sb, rel);
+    var parts = str_split(str_builder_build(sb), 47);
+    var keep = vec_new();
+    var np = vec_len(parts);
+    for (var i = 0; i < np; i = i + 1) {
+        var c = vec_get(parts, i);
+        var skip = 0;
+        if (str_len(c) == 0) { skip = 1; }
+        if (str_eq_cstr(c, ".")) { skip = 1; }
+        if (str_eq_cstr(c, "..")) {
+            skip = 1;
+            if (vec_len(keep) > 0) { vec_pop(keep); }
+        }
+        if (skip == 0) { vec_push(keep, c); }
+    }
+    var out = str_builder_new();
+    var nk = vec_len(keep);
+    if (nk == 0) { str_builder_add_cstr(out, "/"); }
+    for (var j = 0; j < nk; j = j + 1) {
+        str_builder_add_cstr(out, "/");
+        str_builder_add_str(out, vec_get(keep, j));
+    }
+    return str_builder_build(out);
+}
+
+# "MAJ:MIN" of block device `name` from <sysfs_root>/class/block/<name>/dev,
+# or 0. Digits and one ':' only.
+fn _blk_majmin(sysfs_root_cstr, name): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, sysfs_root_cstr);
+    str_builder_add_cstr(sb, "/class/block/");
+    str_builder_add_str(sb, name);
+    var mm = _read_sysfs_attr(str_builder_build(sb), "dev");
+    if (_yk_majmin_ok(mm) == false) { return 0; }
+    return mm;
+}
+
+fn _yk_majmin_ok(mm): bool {
+    if (mm == 0) { return false; }
+    var d = str_data(mm);
+    var n = str_len(mm);
+    var colons = 0;
+    var digits = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c == 58) {
+            colons = colons + 1;
+        } elif (c >= 48) {
+            if (c <= 57) { digits = digits + 1; } else { return false; }
+        } else {
+            return false;
+        }
+    }
+    if (colons != 1) { return false; }
+    if (digits < 2) { return false; }
+    return true;
+}
+
+fn _yk_dev_cstr(name): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/dev/");
+    str_builder_add_str(sb, name);
+    return str_cstr(str_builder_build(sb));
 }
 
 # ---------------------------------------------------------------------------
@@ -459,9 +838,18 @@ pub fn read_procfs_text(path_cstr, cap) {
 }
 
 pub fn find_mount_point(dev_path_cstr) {
-    var table = read_procfs_text("/proc/mounts", PROC_READ_CAP);
-    if (table == 0) { return 0; }
-    return find_mount_in(dev_path_cstr, table);
+    # 2.4.1: a block device is matched by device number in
+    # /proc/self/mountinfo (see _mountinfo_line). Anything else, and any
+    # host without /sys/class/block (agnos, macOS), keeps the /proc/mounts
+    # source-string match.
+    var name = _blk_resolve_name(dev_path_cstr);
+    if (name != 0) {
+        var majmin = _blk_majmin("/sys", name);
+        if (majmin != 0) {
+            return _mountinfo_scan("/proc/self/mountinfo", majmin, _yk_dev_cstr(name), 0);
+        }
+    }
+    return _mount_stream("/proc/mounts", 1, dev_path_cstr, 0, 0);
 }
 
 # ---------------------------------------------------------------------------
@@ -795,7 +1183,12 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
         xmkdir("/run/media", 493);
     }
-    xmkdir(mount_cstr, 493);
+    # 2.4.1 (audit I165): remember whether THIS call made the directory, so a
+    # failed mount removes it again and never a directory that was there.
+    var mp_created = false;
+    if (_yk_path_exists(mount_cstr) == false) {
+        if (xmkdir(mount_cstr, 493) == 0) { mp_created = true; }
+    }
 
     # TOCTOU guard: the mount target must be a real directory, not a symlink.
     var tg_tag, tg = _mount_target_check(mount_cstr, str_from(dev_path_cstr));
@@ -832,6 +1225,7 @@ pub fn storage_mount(dev_path_cstr, options): Result {
         }
         if (r < 0) {
             var errno = 0 - r;
+            if (mp_created) { xrmdir(mount_cstr); }
             sakshi_span_exit();
             return map_errno_to_err(errno, "mount", str_from(dev_path_cstr));
         }
@@ -864,6 +1258,7 @@ pub fn storage_mount(dev_path_cstr, options): Result {
             filesystem_from_str(_get_auto_fs_type(hit)), (flags & _YK_MS_RDONLY) != 0));
     }
 
+    if (mp_created) { xrmdir(mount_cstr); }
     sakshi_span_exit();
     if (_mount_errno_is_wrong_type(0 - hit)) {
         return err_unsupported_fs(str_from("auto-detect: no known filesystem"));
@@ -892,7 +1287,9 @@ pub fn storage_unmount(mount_point_cstr): Result {
 
     # flags = 0. Routed through _yk_umount2: sys_umount2 does not exist on
     # agnos, and its 0-arity sys_umount stub would fake success. See src/syscalls.cyr.
-    var r = _yk_umount2(mount_point_cstr, 0);
+    # 2.4.1 (audit I171): UMOUNT_NOFOLLOW (8). With flags 0 a symlinked
+    # mount-point path unmounted the link's TARGET.
+    var r = _yk_umount2(mount_point_cstr, 8);
     if (r < 0) {
         var errno = 0 - r;
         sakshi_span_exit();
@@ -928,31 +1325,192 @@ enum EjectConst {
     CDROMEJECT_IOCTL = 0x5309;
 }
 
-pub fn storage_eject(dev_path_cstr): Result {
-    sakshi_span_enter("eject", 5);
+# True when `path` exists (any file type). lstat, not open: sysfs's
+# device/delete is write-only, so file_exists' read-only open fails on it
+# for anyone but root.
+fn _yk_path_exists(path_cstr): bool {
+    var st[STAT_BUFSZ];
+    if (_yk_lstat(path_cstr, &st) == 0) { return true; }
+    return false;
+}
 
-    # Unmount first if mounted
-    var mp = find_mount_point(dev_path_cstr);
-    if (mp != 0) {
-        var um_r_tag, um_r = storage_unmount(str_cstr(mp));
-        if (is_ok(um_r_tag) == 0) {
-            sakshi_span_exit();
-            return Err(um_r);
+fn _yk_path2(a_cstr, b) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, a_cstr);
+    str_builder_add_str(sb, b);
+    return str_builder_build(sb);
+}
+
+# The whole disk `name` belongs to: `name` itself for a disk, or the parent
+# of a partition's sysfs entry (<root>/class/block/sdb1 links to
+# ../../devices/.../block/sdb/sdb1). 0 when `name` is not a block device.
+fn _blk_disk_of(sysfs_root_cstr, name): i64 {
+    var entry = str_builder_new();
+    str_builder_add_cstr(entry, sysfs_root_cstr);
+    str_builder_add_cstr(entry, "/class/block/");
+    str_builder_add_str(entry, name);
+    var entry_s = str_builder_build(entry);
+    var pf = str_builder_new();
+    str_builder_add_str(pf, entry_s);
+    str_builder_add_cstr(pf, "/partition");
+    if (_yk_path_exists(str_cstr(str_builder_build(pf))) == false) {
+        var bd = str_builder_new();
+        str_builder_add_cstr(bd, sysfs_root_cstr);
+        str_builder_add_cstr(bd, "/block/");
+        str_builder_add_str(bd, name);
+        if (_yk_path_exists(str_cstr(str_builder_build(bd)))) { return name; }
+        return 0;
+    }
+    var lb[1024];
+    var n = xreadlink(str_cstr(entry_s), &lb, 1024);
+    if (n <= 0) { return 0; }
+    if (n >= 1024) { return 0; }
+    var parts = str_split(str_from_buf(&lb, n), 47);
+    var np = vec_len(parts);
+    if (np < 2) { return 0; }
+    if (str_eq(vec_get(parts, np - 1), name) == 0) { return 0; }
+    var disk = vec_get(parts, np - 2);
+    if (_blk_name_ok(disk) == false) { return 0; }
+    return disk;
+}
+
+# Entries of a directory other than "." / "..", or 0 when none.
+fn _yk_first_entry(dir_cstr): i64 {
+    var entries = dir_list(str_from(dir_cstr));
+    if (entries == 0) { return 0; }
+    var n = vec_len(entries);
+    for (var i = 0; i < n; i = i + 1) {
+        var e = vec_get(entries, i);
+        var skip = 0;
+        if (str_eq_cstr(e, ".")) { skip = 1; }
+        if (str_eq_cstr(e, "..")) { skip = 1; }
+        if (skip == 0) { return e; }
+    }
+    return 0;
+}
+
+# Every mount of `disk` and its partitions, in mountinfo order, or Err when
+# the eject must not go ahead. 2.4.1 (audit I172): storage_eject unmounted
+# only a mount whose SOURCE was the exact node it was given, then deleted
+# the whole disk. Ejecting /dev/sdb with /dev/sdb1 mounted unmounted nothing,
+# and sibling partitions, repeat mounts and dm / LUKS holders were torn down
+# under their users while Ok(0) came back. Refused here:
+#   - a holder (dm, LUKS, md) on the disk or a partition: DEVICE_BUSY;
+#   - a mount the system needs (/, /home, /var, ...): DEVICE_BUSY.
+fn _eject_plan(sysfs_root_cstr, mountinfo_cstr, disk): Result {
+    var dir = str_builder_new();
+    str_builder_add_cstr(dir, sysfs_root_cstr);
+    str_builder_add_cstr(dir, "/block/");
+    str_builder_add_str(dir, disk);
+    var dir_s = str_builder_build(dir);
+
+    # Member sysfs dirs: the disk, then each partition (an entry with a
+    # `partition` file, the enumerate_devices rule).
+    var names = vec_new();
+    var dirs = vec_new();
+    vec_push(names, disk);
+    vec_push(dirs, dir_s);
+    var entries = dir_list(dir_s);
+    if (entries != 0) {
+        var ne = vec_len(entries);
+        for (var i = 0; i < ne; i = i + 1) {
+            var e = vec_get(entries, i);
+            var ps = str_builder_new();
+            str_builder_add_str(ps, dir_s);
+            str_builder_add_cstr(ps, "/");
+            str_builder_add_str(ps, e);
+            var pdir = str_builder_build(ps);
+            var pf = str_builder_new();
+            str_builder_add_str(pf, pdir);
+            str_builder_add_cstr(pf, "/partition");
+            if (_blk_name_ok(e)) {
+                if (_yk_path_exists(str_cstr(str_builder_build(pf)))) {
+                    vec_push(names, e);
+                    vec_push(dirs, pdir);
+                }
+            }
         }
     }
 
-    # Get device name from path
-    var dev_s = str_from(dev_path_cstr);
-    var idx = str_last_index_of(dev_s, "/");
-    var dev_name = dev_s;
-    if (idx >= 0) {
-        dev_name = str_substr(dev_s, idx + 1, str_len(dev_s));
+    var mounts = vec_new();
+    var nm = vec_len(names);
+    for (var m = 0; m < nm; m = m + 1) {
+        var mdir = vec_get(dirs, m);
+        var hs = str_builder_new();
+        str_builder_add_str(hs, mdir);
+        str_builder_add_cstr(hs, "/holders");
+        var holder = _yk_first_entry(str_cstr(str_builder_build(hs)));
+        if (holder != 0) {
+            var bs = str_builder_new();
+            str_builder_add_str(bs, vec_get(names, m));
+            str_builder_add_cstr(bs, " is in use by ");
+            str_builder_add_str(bs, holder);
+            return err_device_busy(str_builder_build(bs));
+        }
+        var mm = _read_sysfs_attr(mdir, "dev");
+        if (_yk_majmin_ok(mm)) {
+            var found = _mountinfo_scan(mountinfo_cstr, mm, _yk_dev_cstr(vec_get(names, m)), 1);
+            var nf = vec_len(found);
+            for (var f = 0; f < nf; f = f + 1) { vec_push(mounts, vec_get(found, f)); }
+        }
     }
 
-    # Check if optical drive (starts with "sr")
-    if (_yk_starts_with_cstr(dev_name, "sr")) {
-        # Optical: open device and CDROMEJECT ioctl
-        var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
+    var nmp = vec_len(mounts);
+    for (var k = 0; k < nmp; k = k + 1) {
+        var mp = vec_get(mounts, k);
+        if (_is_forbidden_mount(str_cstr(mp))) {
+            var fs = str_builder_new();
+            str_builder_add_str(fs, disk);
+            str_builder_add_cstr(fs, " holds a system mount: ");
+            str_builder_add_str(fs, mp);
+            return err_device_busy(str_builder_build(fs));
+        }
+    }
+    return Ok(mounts);
+}
+
+# Unmount every mount point in `mounts`, last first (a later mount can sit
+# inside an earlier one). Ok(0), or the first unmount's Err.
+fn _eject_unmount_all(mounts): Result {
+    var n = vec_len(mounts);
+    for (var k = n - 1; k >= 0; k = k - 1) {
+        var um_tag, um = storage_unmount(str_cstr(vec_get(mounts, k)));
+        if (is_ok(um_tag) == 0) { return Err(um); }
+    }
+    return Ok(0);
+}
+
+pub fn storage_eject(dev_path_cstr): Result {
+    sakshi_span_enter("eject", 5);
+    var dev_s = str_from(dev_path_cstr);
+
+    # 2.4.1 (audit I173): the kernel device behind the path, not the
+    # basename of the caller's string. See _blk_resolve_name.
+    var name = _blk_resolve_name(dev_path_cstr);
+    if (name == 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("not a block device node under /dev"));
+    }
+
+    # Optical: the kernel names SCSI CD-ROMs sr<N>; the name is the
+    # resolved kernel name now, so a link called "sr0" cannot steer this.
+    var is_optical = false;
+    if (_yk_starts_with_cstr(name, "sr")) {
+        if (_yk_digits_then_slash(str_data(name), 2, str_len(name))) { is_optical = true; }
+    }
+
+    if (is_optical) {
+        # Every mount of the disc, not only the first (2.4.1).
+        var omm = _blk_majmin("/sys", name);
+        if (omm != 0) {
+            var omounts = _mountinfo_scan("/proc/self/mountinfo", omm, _yk_dev_cstr(name), 1);
+            var ou_tag, ou = _eject_unmount_all(omounts);
+            if (is_ok(ou_tag) == 0) {
+                sakshi_span_exit();
+                return Err(ou);
+            }
+        }
+        var fd = xopen(_yk_dev_cstr(name), _YK_O_RDONLY | _YK_O_NONBLOCK);
         if (fd < 0) {
             sakshi_span_exit();
             return err_eject_failed(dev_s, str_from("failed to open device"));
@@ -963,88 +1521,53 @@ pub fn storage_eject(dev_path_cstr): Result {
             sakshi_span_exit();
             return err_eject_failed(dev_s, str_from("CDROMEJECT ioctl failed"));
         }
-    } else {
-        # USB/block: strip partition suffix to get base device name
-        var base_name = dev_name;
-        # For nvme/mmcblk: strip p<digits> suffix
-        if (str_contains_cstr(dev_name, "nvme")) {
-            var p_idx = str_last_index_of(dev_name, "p");
-            if (p_idx > 0) {
-                base_name = str_substr(dev_name, 0, p_idx);
-            }
-        } elif (str_contains_cstr(dev_name, "mmcblk")) {
-            var p_idx = str_last_index_of(dev_name, "p");
-            if (p_idx > 0) {
-                base_name = str_substr(dev_name, 0, p_idx);
-            }
-        } else {
-            # sdb1 -> sdb: strip trailing digits
-            var name_data = str_data(dev_name);
-            var name_len = str_len(dev_name);
-            var end = name_len;
-            while (end > 0) {
-                var c = load8(name_data + end - 1);
-                if (c < 48) { break; }
-                if (c > 57) { break; }
-                end = end - 1;
-            }
-            if (end > 0) {
-                base_name = str_substr(dev_name, 0, end);
-            }
-        }
+        sakshi_span_exit();
+        return Ok(0);
+    }
 
-        # Strict allowlist for base_name before building the sysfs path:
-        # [a-zA-Z0-9_-]+, length 1..32. Sysfs legitimately uses
-        # symlinks under /sys/block/, so O_NOFOLLOW on the full path
-        # would break the common case — we validate the untrusted
-        # component instead (audit finding LOW-1).
-        var bn_data = str_data(base_name);
-        var bn_len = str_len(base_name);
-        if (bn_len == 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("empty device name"));
-        }
-        if (bn_len > 32) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("device name too long"));
-        }
-        var bn_ok = 1;
-        for (var ci = 0; ci < bn_len; ci = ci + 1) {
-            var bc = load8(bn_data + ci);
-            var good = 0;
-            if (bc >= 48) { if (bc <= 57) { good = 1; } }    # 0-9
-            if (bc >= 65) { if (bc <= 90) { good = 1; } }    # A-Z
-            if (bc >= 97) { if (bc <= 122) { good = 1; } }   # a-z
-            if (bc == 45) { good = 1; }                      # -
-            if (bc == 95) { good = 1; }                      # _
-            if (good == 0) { bn_ok = 0; }
-        }
-        if (bn_ok == 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("invalid device name chars"));
-        }
+    var disk = _blk_disk_of("/sys", name);
+    if (disk == 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("no such block device in sysfs"));
+    }
 
-        # Write "1" to /sys/block/<base>/device/delete
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "/sys/block/");
-        str_builder_add_str(sb, base_name);
-        str_builder_add_cstr(sb, "/device/delete");
-        var delete_path = str_builder_build(sb);
+    # Pre-flight BEFORE unmounting anything: a disk with no device/delete
+    # (nvme, an mmc card) cannot be hot-removed, and used to be unmounted
+    # and then fail.
+    var delete_path = str_builder_new();
+    str_builder_add_cstr(delete_path, "/sys/block/");
+    str_builder_add_str(delete_path, disk);
+    str_builder_add_cstr(delete_path, "/device/delete");
+    var delete_cstr = str_cstr(str_builder_build(delete_path));
+    if (_yk_path_exists(delete_cstr) == false) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("device is not hot-removable (no sysfs delete)"));
+    }
 
-        var fd = xopen(str_cstr(delete_path), O_WRONLY);
-        if (fd < 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("failed to open sysfs delete"));
-        }
-        # 2.3.2: this write previously discarded its return, so a rejected
-        # sysfs delete still returned Ok(0) — the same fabricated-success shape
-        # `_yk_mount` exists to prevent. The caller believed the device was gone.
-        var w = sys_write(fd, "1", 1);
-        sys_close(fd);
-        if (w != 1) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("sysfs delete write rejected"));
-        }
+    var plan_tag, plan = _eject_plan("/sys", "/proc/self/mountinfo", disk);
+    if (is_ok(plan_tag) == 0) {
+        sakshi_span_exit();
+        return Err(plan);
+    }
+    var um_tag, um = _eject_unmount_all(plan);
+    if (is_ok(um_tag) == 0) {
+        sakshi_span_exit();
+        return Err(um);
+    }
+
+    var fd = xopen(delete_cstr, O_WRONLY);
+    if (fd < 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("failed to open sysfs delete"));
+    }
+    # 2.3.2: this write previously discarded its return, so a rejected
+    # sysfs delete still returned Ok(0) — the same fabricated-success shape
+    # `_yk_mount` exists to prevent. The caller believed the device was gone.
+    var w = sys_write(fd, "1", 1);
+    sys_close(fd);
+    if (w != 1) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("sysfs delete write rejected"));
     }
 
     sakshi_span_exit();

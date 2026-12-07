@@ -233,7 +233,10 @@ pub fn query_permissions(dev_path_cstr) {
     var r = xstat(dev_path_cstr, &buf);
     if (r < 0) { return 0; }
 
-    var mode = load32(&buf + STAT_MODE);
+    # & 0xFFFF (2.4.1, audit I065): Darwin's st_mode is a u16 with st_nlink
+    # packed above it, so load32 returned mode | nlink << 16 (0x121b6 for
+    # /dev/null on real macOS). The mode never exceeds 16 bits on any target.
+    var mode = load32(&buf + STAT_MODE) & 0xFFFF;
     var uid = load32(&buf + STAT_UID);
     var gid = load32(&buf + STAT_GID);
 

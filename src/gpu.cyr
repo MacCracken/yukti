@@ -189,10 +189,14 @@ pub fn enumerate_gpus_sysfs(sysfs_root) {
         # Ensure no more chars after digit(s) — reject "card0-DP-1"
         var j = 5;
         var valid = 1;
-        while (load8(name_cstr + j) != 0) {
+        # 2.4.1 (audit I087): this set j = 100 to leave the loop, so the next
+        # test read the byte at offset 101, past the end of the name.
+        var scanning = 1;
+        while (scanning == 1) {
             var ch = load8(name_cstr + j);
-            if (ch < 0x30) { valid = 0; j = 100; }
-            elif (ch > 0x39) { valid = 0; j = 100; }
+            if (ch == 0) { scanning = 0; }
+            elif (ch < 0x30) { valid = 0; scanning = 0; }
+            elif (ch > 0x39) { valid = 0; scanning = 0; }
             j = j + 1;
         }
         if (valid == 0) { continue; }

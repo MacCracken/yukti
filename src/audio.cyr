@@ -180,6 +180,10 @@ fn _audio_parse_pcm_name(name_cstr): i64 {
     # Trailing must be NUL
     if (load8(name_cstr + i + 1) != 0) { return 0 - 1; }
 
+    # 2.4.1 (audit I046): three digits allow 999, but card and device are
+    # packed into 8-bit fields, so pcmC0D256p decoded as device 0.
+    if (card > 255) { return 0 - 1; }
+    if (device > 255) { return 0 - 1; }
     return (card * 65536) + (device * 256) + direction;
 }
 

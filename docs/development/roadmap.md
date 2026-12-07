@@ -207,32 +207,20 @@ ownership questions it deliberately did NOT settle:
 
 ## Next patches — 2.4.x: the 2026-12-06 audit residue
 
-Deferred from 2.4.1 (`docs/audit/2026-12-06-audit.md`). Each is patch-safe
-and needs no new public surface.
+Most of the audit's MEDIUM residue landed in 2.4.1's second pass. That covers
+mount lookup by device number, eject, GPT integrity, 4Kn, logical partitions,
+CD-Extra and per-call retention. Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **Bump-heap retention per call.** `find_mount_in` keeps ~550 B per
-      `/proc/mounts` line per lookup (I153). `enumerate_devices` re-reads
-      `/proc/mounts` once per disk and partition (I188). `network_list_mounted`
-      keeps ~19 KB per call (I104). The monitor keeps ~2 KB per uevent,
-      filtered or not (I191 / I192 / I193 / I200). Route the transient
-      parses through a scratch arena or the freelist, and measure each.
-- [ ] **Partition reading.** 4Kn logical sectors: read `BLKSSZGET` instead of
-      assuming 512 (I124 / I137). EBR logical partitions (I127). GPT header
-      and entry-array CRC32, and the header-size / MyLBA / usable-range
-      checks (I139).
-- [ ] **Optical.** CD-Extra's last audio track absorbs the 11,400-sector
-      session gap (I118).
-- [ ] **Mount table and eject.**
-      - `find_mount_in` should match major:minor, not the forgeable source
-        string (I154).
-      - A truncated `/proc/mounts` should be an error (I155).
-      - `storage_eject` deletes the whole disk after unmounting only the exact
-        node (I172), and takes the device from a by-label symlink's name
-        (I173).
+- [ ] **The monitor's ~2 KB per uevent (I191 / I192 / I193 / I200).** Thread
+      one per-event arena (`arena_allocator`, reset after the listener
+      returns) through `parse_uevent` → `udev_event_to_device_event` →
+      `device_info_from_udev`, using the stdlib's `_a` collections
+      (`map_new_a`, `str_from_a`, `str_split_a`, ...). 2.3.7's contract already
+      says nothing from the event outlives the callback.
 - [ ] **`filesystem_usage` in `f_frsize` units (I148 / I149)**, once the
       stdlib names `STATFS_FRSIZE`: cyrius
       `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`.
-- [ ] **The 186 LOW / INFO findings** in the audit's appendix: stale
+- [ ] **The 158 LOW / INFO findings** in the audit's appendix: stale
       comments and docs, gate gaps, and defence-in-depth items.
 
 ## Next minor — 2.5.0: security hardening + prepared statements

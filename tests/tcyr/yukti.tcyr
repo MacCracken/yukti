@@ -2703,8 +2703,8 @@ fn test_udev_overrun_and_enum_error() {
 var _pti = 0;
 
 fn _pti_reset(nbytes) {
-    if (_pti == 0) { _pti = alloc(4096); }
-    memset(_pti, 0, 4096);
+    if (_pti == 0) { _pti = alloc(32768); }
+    memset(_pti, 0, 32768);
     return nbytes;
 }
 
@@ -2754,16 +2754,50 @@ fn test_pt_vbr_is_not_mbr() {
 }
 
 # PMBR at LBA 0, header at LBA 1 with entry array start `start_lba` and
-# `count` entries; the file is `nbytes` long.
+# `count` entries; the file is `nbytes` long. 2.4.1: the header is a valid
+# UEFI one (HeaderSize 92, MyLBA 1, usable range inside the file, both
+# CRC32s), so each test reaches the check it is about.
 fn _pti_gpt(start_lba, count, nbytes) {
     _pti_reset(nbytes);
     store8(_pti + 446 + 4, 0xEE);
     store32(_pti + 446 + 8, 1);
     store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
-    memcpy(_pti + 512, "EFI PART", 8);
-    store64(_pti + 512 + 72, start_lba);
-    store32(_pti + 512 + 80, count);
-    store32(_pti + 512 + 84, 128);
+    _pti_gpt_hdr(512, 1, start_lba, count, nbytes);
+    return 0;
+}
+
+# A valid GPT header at byte `at` claiming MyLBA `my_lba`.
+fn _pti_gpt_hdr(at, my_lba, start_lba, count, nbytes) {
+    var last_lba = nbytes / 512 - 1;
+    var usable = 3;
+    if (usable > last_lba) { usable = last_lba; }
+    memcpy(_pti + at, "EFI PART", 8);
+    store32(_pti + at + 8, 0x00010000);
+    store32(_pti + at + 12, 92);
+    store64(_pti + at + 24, my_lba);
+    store64(_pti + at + 40, usable);
+    store64(_pti + at + 48, usable);
+    store64(_pti + at + 72, start_lba);
+    store32(_pti + at + 80, count);
+    store32(_pti + at + 84, 128);
+    _pti_gpt_crc(at, start_lba * 512, count * 128);
+    return 0;
+}
+
+# Recompute a header's array CRC (over what the file holds there, zeros
+# past its end) and then its own CRC.
+fn _pti_gpt_crc(at, arr_off, arr_bytes) {
+    var crc_arr = 0;
+    if (arr_off + arr_bytes <= 32768) {
+        crc_arr = _yk_crc32(_pti + arr_off, arr_bytes);
+    } else {
+        var z = alloc(arr_bytes + 1);
+        memset(z, 0, arr_bytes);
+        crc_arr = _yk_crc32(z, arr_bytes);
+    }
+    store32(_pti + at + 88, crc_arr);
+    store32(_pti + at + 16, 0);
+    store32(_pti + at + 16, _yk_crc32(_pti + at, load32(_pti + at + 12)));
     return 0;
 }
 
@@ -2989,7 +3023,11 @@ fn test_gpu_render_node_from_sysfs() {
     _gpu_mock_card(root, "card1", "renderD128");
     _gpu_mock_card(root, "card1", "card1");
     _gpu_mock_card(root, "card0", "card0");
+    # A connector entry is not a card (2.4.1, audit I087: its name check
+    # read past the end of the string).
+    xmkdir_p(_mock_path(root, "/class/drm/card1-DP-1"), 493);
     var gpus = enumerate_gpus_sysfs(str_from(root));
+    assert_eq(_gpu_find(gpus, "card1-DP-1"), 0, "a connector is not enumerated");
     var c1 = _gpu_find(gpus, "card1");
     assert(c1 != 0, "card1 enumerated");
     if (c1 != 0) {
@@ -3048,6 +3086,503 @@ fn test_device_info_recycle_threaded_gate() {
     # The block freed before threads started is still there afterwards.
     var e = device_info_new(device_id_new_cstr("r:5"), str_from("/dev/r5"), DC_UNKNOWN);
     assert_eq(e, b, "single-threaded again: the list resumes");
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: mount lookup by device number; eject resolves and plans
+# (audit I154 / I155 / I172 / I173)
+# ===================================================================
+
+var _mi_path = "/tmp/yukti_mountinfo_test";
+
+fn _mi_write(text_cstr) {
+    xunlink(_mi_path);
+    _mock_write(_mi_path, text_cstr);
+    return 0;
+}
+
+fn _mi_lines() {
+    var sb = str_builder_new();
+    # An unprivileged FUSE mount naming itself /dev/sdy1 (anonymous 0:77).
+    str_builder_add_cstr(sb, "90 30 0:77 / /home/u/bait rw,nosuid,nodev - fuse.sshfs /dev/sdy1 rw,user_id=1000\n");
+    str_builder_add_cstr(sb, "91 30 8:33 / /run/media/a rw,nosuid shared:1 - vfat /dev/sdy1 rw\n");
+    str_builder_add_cstr(sb, "92 30 8:33 /sub /mnt/x rw - vfat /dev/sdy1 rw\n");
+    str_builder_add_cstr(sb, "93 30 8:34 / /run/media/b\\040c rw - ext4 /dev/sdy2 rw\n");
+    str_builder_add_cstr(sb, "94 30 0:45 / /mnt/btr rw - btrfs /dev/sdy3 rw\n");
+    str_builder_add_cstr(sb, "95 30 0:46 / /mnt/fb rw - fuse.btrfs /dev/sdy4 rw\n");
+    return str_cstr(str_builder_build(sb));
+}
+
+fn test_mountinfo_by_devnum() {
+    test_group("mount by device number");
+    _mi_write(_mi_lines());
+    var a = _mountinfo_scan(_mi_path, str_from("8:33"), "/dev/sdy1", 0);
+    assert(a != 0, "sdy1 found");
+    if (a != 0) { assert(str_eq_cstr(a, "/run/media/a"), "the real mount, not the fsname= spoof"); }
+    var all = _mountinfo_scan(_mi_path, str_from("8:33"), "/dev/sdy1", 1);
+    assert_eq(vec_len(all), 2, "both mounts of 8:33 (bind included)");
+    var b = _mountinfo_scan(_mi_path, str_from("8:34"), "/dev/sdy2", 0);
+    if (b != 0) { assert(str_eq_cstr(b, "/run/media/b c"), "mount point unescaped"); }
+    assert(b != 0, "sdy2 found");
+    var t = _mountinfo_scan(_mi_path, str_from("8:35"), "/dev/sdy3", 0);
+    assert(t != 0, "btrfs matched by its source");
+    var f = _mountinfo_scan(_mi_path, str_from("8:36"), "/dev/sdy4", 0);
+    assert_eq(f, 0, "fuse.btrfs is not btrfs");
+    assert_eq(_mountinfo_scan(_mi_path, str_from("8:99"), "/dev/sdy9", 0), 0, "absent device not found");
+    assert_eq(_mountinfo_scan("/tmp/yukti-no-such-mountinfo", str_from("8:33"), "/dev/sdy1", 0), 0, "unreadable file");
+    xunlink(_mi_path);
+    return 0;
+}
+
+# I155: no 1 MiB cap. 12,000 FUSE lines (~1.3 MiB) ahead of the stick, then
+# one 200 KiB line (skipped whole), then the stick.
+fn test_mountinfo_no_cap() {
+    xunlink(_mi_path);
+    var fd = xopen(_mi_path, O_WRONLY | O_CREAT | O_TRUNC);
+    assert(fd >= 0, "big mountinfo fixture");
+    var line = "100 30 0:88 / /home/u/fuse-mount-with-a-long-name-xxxxxxxxxxxxxxxxxx rw - fuse.x /dev/fake rw\n";
+    var ll = strlen(line);
+    for (var i = 0; i < 12000; i = i + 1) { sys_write(fd, line, ll); }
+    var pad = alloc(4096);
+    memset(pad, 97, 4096);
+    sys_write(fd, "101 30 0:89 / /", 15);
+    for (var j = 0; j < 50; j = j + 1) { sys_write(fd, pad, 4096); }
+    sys_write(fd, " rw - fuse.y y rw\n", 18);
+    var tail = "102 30 8:49 / /run/media/late rw - vfat /dev/sdz1 rw\n";
+    sys_write(fd, tail, strlen(tail));
+    sys_close(fd);
+    var m = _mountinfo_scan(_mi_path, str_from("8:49"), "/dev/sdz1", 0);
+    assert(m != 0, "a mount listed past 1 MiB is found");
+    if (m != 0) { assert(str_eq_cstr(m, "/run/media/late"), "past the cap and a 200 KiB line"); }
+    xunlink(_mi_path);
+    return 0;
+}
+
+fn test_blk_name_resolution() {
+    var j1 = _yk_join_norm(str_from("/dev/disk/by-label"), str_from("../../sdb1"));
+    assert(str_eq_cstr(j1, "/dev/sdb1"), "by-label link joins");
+    var j2 = _yk_join_norm(str_from("/dev/mapper"), str_from("../dm-0"));
+    assert(str_eq_cstr(j2, "/dev/dm-0"), "mapper link joins");
+    assert(str_eq_cstr(_blk_name_from_path(str_from("/dev/sdb1")), "sdb1"), "/dev/<name>");
+    assert_eq(_blk_name_from_path(str_from("/dev/disk/by-label/sda")), 0, "a nested /dev path is not a kernel name");
+    assert_eq(_blk_name_from_path(str_from("/tmp/sda")), 0, "outside /dev");
+    assert_eq(_blk_name_from_path(str_from("/dev/a b")), 0, "allowlist");
+
+    # A by-label link named after ANOTHER disk resolves to its own target.
+    var dir = "/tmp/yukti_lbl/by-label";
+    _kt_rm_tree("/tmp/yukti_lbl");
+    xmkdir_p(dir, 493);
+    xsymlink("../../../dev/sdb1", "/tmp/yukti_lbl/by-label/sda");
+    var nm = _blk_resolve_name("/tmp/yukti_lbl/by-label/sda");
+    assert(nm != 0, "a link resolves");
+    if (nm != 0) { assert(str_eq_cstr(nm, "sdb1"), "eject takes the link's TARGET, not its name"); }
+    _kt_rm_tree("/tmp/yukti_lbl");
+
+    var e_tag, e = storage_eject("/tmp/yukti-not-a-dev");
+    assert(is_ok(e_tag) == 0, "a path outside /dev is refused");
+    return 0;
+}
+
+fn _ej_dev(root, rel_cstr, mm_cstr) {
+    var d = str_builder_new();
+    str_builder_add_cstr(d, root);
+    str_builder_add_cstr(d, rel_cstr);
+    var ds = str_builder_build(d);
+    xmkdir_p(str_cstr(ds), 493);
+    var f = str_builder_new();
+    str_builder_add_str(f, ds);
+    str_builder_add_cstr(f, "/dev");
+    _mock_write(str_cstr(str_builder_build(f)), mm_cstr);
+    return ds;
+}
+
+fn _ej_part(root, rel_cstr, mm_cstr) {
+    var ds = _ej_dev(root, rel_cstr, mm_cstr);
+    var p = str_builder_new();
+    str_builder_add_str(p, ds);
+    str_builder_add_cstr(p, "/partition");
+    _mock_write(str_cstr(str_builder_build(p)), "1\n");
+    return ds;
+}
+
+fn test_eject_plan() {
+    test_group("eject plan");
+    var root = "/tmp/yukti_mock_ej";
+    _kt_rm_tree(root);
+    _ej_dev(root, "/block/sdy", "8:32\n");
+    _ej_part(root, "/block/sdy/sdy1", "8:33\n");
+    _ej_part(root, "/block/sdy/sdy2", "8:34\n");
+    _mi_write(_mi_lines());
+
+    # Ejecting the DISK unmounts its partitions' mounts: all three.
+    var p_tag, p = _eject_plan(root, _mi_path, str_from("sdy"));
+    assert(is_ok(p_tag), "plan ok");
+    if (is_ok(p_tag)) {
+        assert_eq(vec_len(p), 3, "every mount of every partition, bind included");
+    }
+
+    # A dm / LUKS holder on a partition refuses the eject before any unmount.
+    xmkdir_p(_mock_path(root, "/block/sdy/sdy2/holders/dm-3"), 493);
+    var h_tag, h = _eject_plan(root, _mi_path, str_from("sdy"));
+    assert(is_ok(h_tag) == 0, "a holder refuses the eject");
+    if (is_ok(h_tag) == 0) {
+        assert_eq(yukti_err_kind(h), YUKTI_ERR_DEVICE_BUSY, "holder is DEVICE_BUSY");
+        assert(str_contains_cstr(yukti_err_detail(h), "dm-3"), "names the holder");
+    }
+    xrmdir(_mock_path(root, "/block/sdy/sdy2/holders/dm-3"));
+
+    # A partition holding a system mount refuses the eject.
+    _mi_write("91 30 8:33 / /home rw - ext4 /dev/sdy1 rw\n");
+    var s_tag, s = _eject_plan(root, _mi_path, str_from("sdy"));
+    assert(is_ok(s_tag) == 0, "a system mount refuses the eject");
+    if (is_ok(s_tag) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(s), "/home"), "names the mount");
+    }
+
+    # The whole disk of a partition comes from its sysfs link.
+    xmkdir_p(_mock_path(root, "/devices/x/block/sdy/sdy1"), 493);
+    _mock_write(_mock_path(root, "/devices/x/block/sdy/sdy1/partition"), "1\n");
+    xmkdir_p(_mock_path(root, "/class/block"), 493);
+    xsymlink("../../devices/x/block/sdy/sdy1", _mock_path(root, "/class/block/sdy1"));
+    var d1 = _blk_disk_of(root, str_from("sdy1"));
+    assert(d1 != 0, "partition maps to a disk");
+    if (d1 != 0) { assert(str_eq_cstr(d1, "sdy"), "sdy1 -> sdy"); }
+    var d0 = _blk_disk_of(root, str_from("sdy"));
+    if (d0 != 0) { assert(str_eq_cstr(d0, "sdy"), "a disk is its own disk"); }
+    assert(d0 != 0, "disk found");
+    assert_eq(_blk_disk_of(root, str_from("sdq")), 0, "unknown name");
+
+    xunlink(_mi_path);
+    _kt_rm_tree(root);
+    return 0;
+}
+
+# 2.4.1 (audit I153 / I104): mount-table lookups allocate only for a match.
+fn test_mount_lookup_retention() {
+    test_group("mount lookup retention");
+    var sb = str_builder_new();
+    for (var i = 0; i < 28; i = i + 1) {
+        str_builder_add_cstr(sb, "/dev/nvme0n1p");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, " /mnt/some/where rw,relatime 0 0\n");
+    }
+    var table = str_builder_build(sb);
+    find_mount_in("/dev/sdz9", table);
+    var before = alloc_used();
+    for (var k = 0; k < 100; k = k + 1) { find_mount_in("/dev/sdz9", table); }
+    var per_call = (alloc_used() - before) / 100;
+    assert_eq(per_call, 0, "a miss over 28 lines retains nothing");
+    assert(str_eq_cstr(find_mount_in("/dev/nvme0n1p7", table), "/mnt/some/where"), "a hit still returns the mount");
+    var esc = str_from("/dev/my\\040disk /mnt/a\\040b ext4 rw 0 0\n");
+    var e = find_mount_in("/dev/my disk", esc);
+    assert(e != 0, "an escaped source still matches");
+    if (e != 0) { assert(str_eq_cstr(e, "/mnt/a b"), "and its mount point is unescaped"); }
+
+    _network_shares_from(table);
+    var nb = alloc_used();
+    for (var j = 0; j < 100; j = j + 1) { _network_shares_from(table); }
+    var per_list = (alloc_used() - nb) / 100;
+    var vb = alloc_used();
+    for (var v = 0; v < 100; v = v + 1) { vec_new(); }
+    var per_vec = (alloc_used() - vb) / 100;
+    assert_eq(per_list, per_vec, "no network lines: only the empty result vec is kept");
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: GPT integrity, backup header, 4Kn, EBR, PMBR slots
+# (audit I139 / I124 / I137 / I127)
+# ===================================================================
+
+var _pt_img = "/tmp/yukti_pt_241.img";
+
+fn _pt_read(nbytes) {
+    _pti_write(_pt_img, nbytes);
+    var r_tag, r = read_partition_table(_pt_img);
+    if (is_ok(r_tag)) { return r; }
+    return 0 - yukti_err_kind(r) - 1;
+}
+
+# One GPT entry at array slot `slot` (array at byte arr_off).
+fn _pt_entry(arr_off, slot, start, end) {
+    var e = _pti + arr_off + slot * 128;
+    memset(e, 0x5A, 16);
+    store64(e + 32, start);
+    store64(e + 40, end);
+    return 0;
+}
+
+fn test_gpt_integrity() {
+    test_group("gpt integrity");
+    # Baseline: a valid GPT with one entry parses.
+    _pti_gpt(2, 4, 4096);
+    _pt_entry(1024, 0, 3, 7);
+    _pti_gpt_crc(512, 1024, 512);
+    var ok = _pt_read(4096);
+    assert(ok > 0, "a valid GPT parses");
+    if (ok > 0) { assert_eq(partition_count(ok), 1, "its one entry"); }
+
+    # Header CRC wrong, no usable backup: PARSE.
+    store32(_pti + 512 + 16, load32(_pti + 512 + 16) ^ 1);
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "a bad header CRC is refused");
+
+    # Signature bytes 2-7 wrong WITH a recomputed CRC: still refused (the
+    # old check compared 2 of the 8 bytes).
+    _pti_gpt_crc(512, 1024, 512);
+    memcpy(_pti + 512 + 2, "ABCDEF", 6);
+    _pti_gpt_crc(512, 1024, 512);
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "all 8 signature bytes are compared");
+
+    # MyLBA 2 with a valid CRC.
+    _pti_gpt(2, 4, 4096);
+    store64(_pti + 512 + 24, 2);
+    _pti_gpt_crc(512, 1024, 512);
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "MyLBA must be the LBA it was read from");
+
+    # HeaderSize 60 with a valid CRC over 60 bytes.
+    _pti_gpt(2, 4, 4096);
+    store32(_pti + 512 + 12, 60);
+    _pti_gpt_crc(512, 1024, 512);
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "HeaderSize below 92 is refused");
+
+    # Entry array CRC wrong.
+    _pti_gpt(2, 4, 4096);
+    _pt_entry(1024, 0, 3, 7);
+    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "an entry array that does not match its CRC is refused");
+    xunlink(_pt_img);
+    return 0;
+}
+
+fn test_gpt_backup_header() {
+    # 8 KiB image: last LBA 15. Primary header broken; the backup at LBA 15
+    # points at its own copy of the array at LBA 13.
+    var nbytes = 8192;
+    _pti_gpt(2, 4, nbytes);
+    _pt_entry(1024, 0, 4, 9);
+    _pti_gpt_crc(512, 1024, 512);
+    _pt_entry(13 * 512, 0, 4, 9);
+    _pti_gpt_hdr(15 * 512, 15, 13, 4, nbytes);
+    store32(_pti + 512 + 16, 0);   # break the primary's CRC
+    var r = _pt_read(nbytes);
+    assert(r > 0, "a broken primary falls back to the backup header");
+    if (r > 0) {
+        assert_eq(pt_type(r), PT_GPT, "backup GPT type");
+        assert_eq(partition_count(r), 1, "backup GPT entries");
+    }
+    xunlink(_pt_img);
+    return 0;
+}
+
+fn test_gpt_4kn_image() {
+    # 4Kn image: PMBR in sector 0, header at byte 4096 (LBA 1), array at
+    # LBA 2 (byte 8192); 16 KiB = 4 logical sectors, last LBA 3.
+    _pti_reset(16384);
+    store8(_pti + 446 + 4, 0xEE);
+    store32(_pti + 446 + 8, 1);
+    store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
+    memcpy(_pti + 4096, "EFI PART", 8);
+    store32(_pti + 4096 + 12, 92);
+    store64(_pti + 4096 + 24, 1);
+    store64(_pti + 4096 + 40, 3);
+    store64(_pti + 4096 + 48, 3);
+    store64(_pti + 4096 + 72, 2);
+    store32(_pti + 4096 + 80, 4);
+    store32(_pti + 4096 + 84, 128);
+    _pt_entry(8192, 0, 3, 3);
+    _pti_gpt_crc(4096, 8192, 512);
+    var r = _pt_read(16384);
+    assert(r > 0, "a 4Kn GPT image parses (the header is at byte 4096)");
+    if (r > 0) {
+        var pe = vec_get(pt_entries(r), 0);
+        assert_eq(pe_start_lba(pe), 24, "start in 512-byte units: LBA 3 x 8");
+        assert_eq(pe_size_sectors(pe), 8, "one 4 KiB sector is 8 x 512");
+        assert_eq(pe_size_bytes(pe), 4096, "size in bytes is exact");
+    }
+    xunlink(_pt_img);
+    return 0;
+}
+
+fn _pt_mbr_slot(sector_off, slot, type_id, start, count) {
+    var e = _pti + sector_off + 446 + slot * 16;
+    store8(e + 4, type_id);
+    store32(e + 8, start);
+    store32(e + 12, count);
+    store8(_pti + sector_off + 510, 0x55);
+    store8(_pti + sector_off + 511, 0xAA);
+    return 0;
+}
+
+fn test_mbr_logical_partitions() {
+    test_group("mbr logical partitions");
+    _pti_reset(16384);
+    _pt_mbr_slot(0, 0, 0x83, 1, 6);          # a primary
+    _pt_mbr_slot(0, 1, 0x05, 8, 24);         # extended: LBAs 8..31
+    _pt_mbr_slot(8 * 512, 0, 0x83, 2, 10);   # EBR @8: logical at 10, 10 sectors
+    _pt_mbr_slot(8 * 512, 1, 0x05, 20, 4);   # link -> EBR @28 (relative to 8)
+    _pt_mbr_slot(28 * 512, 0, 0x83, 1, 3);   # EBR @28: logical at 29, 3 sectors
+    var r = _pt_read(16384);
+    assert(r > 0, "an MBR with an extended partition parses");
+    if (r > 0) {
+        assert_eq(partition_count(r), 4, "2 primaries + 2 logicals");
+        var l1 = vec_get(pt_entries(r), 2);
+        assert_eq(pe_index(l1), 4, "first logical is sda5");
+        assert_eq(pe_start_lba(l1), 10, "its start is relative to its EBR");
+        var l2 = vec_get(pt_entries(r), 3);
+        assert_eq(pe_start_lba(l2), 29, "second logical via the link");
+        assert_eq(pe_size_sectors(l2), 3, "second logical size");
+    }
+    # A link back to the first EBR ends the walk instead of looping.
+    _pt_mbr_slot(28 * 512, 1, 0x05, 0, 4);
+    _pt_mbr_slot(28 * 512, 1, 0x05, 20, 4);
+    var loop = _pt_read(16384);
+    assert(loop > 0, "an EBR loop still parses");
+    if (loop > 0) { assert_eq(partition_count(loop), 4, "and each EBR is read once"); }
+    xunlink(_pt_img);
+    return 0;
+}
+
+fn test_pmbr_any_slot() {
+    _pti_gpt(2, 4, 4096);
+    store8(_pti + 446 + 4, 0);
+    store8(_pti + 446 + 32 + 4, 0xEE);       # the 0xEE entry in slot 2
+    var r = _pt_read(4096);
+    assert(r > 0, "a protective MBR in slot 2 parses");
+    if (r > 0) { assert_eq(pt_type(r), PT_GPT, "and is GPT"); }
+    xunlink(_pt_img);
+    return 0;
+}
+
+# 2.4.1 (audit I118): an Enhanced CD's last audio track stops before the
+# 11,400-sector session gap.
+fn test_toc_cd_extra_length() {
+    test_group("cd-extra");
+    # Audio track at 0, data track (second session) at 200,000.
+    assert_eq(_toc_track_length(0, 200000, 0, 1, 200000), 188600, "last audio track ends before the session gap");
+    assert_eq(_toc_track_length(0, 200000, 0, 1, 0), 200000, "single-session disc unchanged");
+    assert_eq(_toc_track_length(0, 200000, 0, 0, 200000), 200000, "audio followed by audio unchanged");
+    assert_eq(_toc_track_length(0, 200000, 1, 1, 200000), 200000, "a data track is not cut");
+    assert_eq(_toc_track_length(195000, 200000, 0, 1, 200000), 5000, "a cut outside the track is not applied");
+    assert_eq(_toc_track_length(500, 100, 0, 0, 0), 0, "negative span clamps to 0");
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: LOW batch (audit I180 / I201 / I122 / I141 / I207 / I059 /
+# I087 / I116 / I120 / I112 / I183 / I046 / I065 / I102 / I165 / I109)
+# ===================================================================
+
+fn test_low_batch_udev() {
+    test_group("2.4.1 low batch");
+    # I180: a USB optical drive known only by udev properties is optical.
+    var props = map_new();
+    map_set(props, "ID_BUS", str_from("usb"));
+    map_set(props, "ID_CDROM", str_from("1"));
+    var e = udev_event_new(str_from("add"), str_from("/sys/x/block/sdq"), str_from("/dev/sdq"),
+      str_from("block"), str_from("disk"), props);
+    assert_eq(classify_device(e), DC_OPTICAL, "ID_CDROM wins over ID_BUS=usb");
+
+    # I201: a closed monitor forgets its descriptor; a second close is a no-op.
+    var mon = alloc(32);
+    store64(mon, xopen("/dev/null", _YK_O_RDONLY));
+    store64(mon + 8, 1);
+    store64(mon + 16, 0);
+    store64(mon + 24, 0);
+    udev_monitor_close(mon);
+    assert_eq(load64(mon), 0 - 1, "closed monitor holds -1");
+    udev_monitor_close(mon);
+    assert_eq(load64(mon), 0 - 1, "second close is harmless");
+
+    # I183: an absurd size is not scaled into a negative byte count.
+    var sp = map_new();
+    map_set(sp, "ID_PART_ENTRY_SIZE", str_from("18014398509481985"));
+    var se = udev_event_new(str_from("add"), str_from("/sys/x/block/sdr"), str_from("/dev/sdr"),
+      str_from("block"), str_from("disk"), sp);
+    var si_tag, si = device_info_from_udev(se);
+    if (is_ok(si_tag)) { assert(di_size_bytes(si) >= 0, "2^54 + 1 sectors does not wrap negative"); }
+
+    # I059: a blank sysfs attribute is no value.
+    xmkdir_p("/tmp/yukti_blank_attr", 493);
+    _mock_write("/tmp/yukti_blank_attr/model", "        \n");
+    assert_eq(_read_sysfs_attr(str_from("/tmp/yukti_blank_attr"), "model"), 0, "blank attribute reads as none");
+    xunlink("/tmp/yukti_blank_attr/model");
+    xrmdir("/tmp/yukti_blank_attr");
+
+    # I207: '..' in a sysfs path is refused; a plain one is not.
+    assert_eq(_is_sysfs_path("/sys/devices/../../dev/null"), 0, "sysfs path with .. refused");
+    assert_eq(_is_sysfs_path("/sys/devices/pci0000:00"), 1, "plain sysfs path ok");
+
+    # I046: card / device numbers above 255 do not fit their 8-bit fields.
+    assert(_audio_parse_pcm_name("pcmC0D256p") < 0, "pcm device 256 refused");
+    assert(_audio_parse_pcm_name("pcmC0D255p") >= 0, "pcm device 255 ok");
+    return 0;
+}
+
+fn test_low_batch_media() {
+    # I122: no NULL crash.
+    assert_eq(detect_disc_type(0, 1, 0), DT_UNKNOWN, "detect_disc_type(NULL) is unknown");
+    assert_eq(is_dvd_video(0), 0, "is_dvd_video(NULL) is 0");
+
+    # I116: a negative (pregap) TOC LBA stays negative.
+    assert_eq(_toc_lba(4294967146), 0 - 150, "signed TOC LBA");
+    assert_eq(_toc_lba(150), 150, "positive TOC LBA unchanged");
+
+    # I120: the LBA must fit the request's 32-bit field.
+    var abuf = alloc(2352);
+    var a_tag, a = read_audio_sectors("/dev/yukti-no-such-optical", 4294967312, 1, abuf, 2352);
+    assert(is_ok(a_tag) == 0, "an LBA above 2^31 is refused");
+    if (is_ok(a_tag) == 0) { assert(str_contains_cstr(yukti_err_detail(a), "LBA"), "names the LBA"); }
+
+    # I112: the error keeps its own copy of the path.
+    var pbuf = alloc(64);
+    memcpy(pbuf, "/dev/yukti-gone-1", 18);
+    var o_tag, o = _optical_errno_err(2, "open", pbuf);
+    memcpy(pbuf, "/dev/OVERWRITTEN!", 18);
+    assert(str_eq_cstr(yukti_err_detail(o), "/dev/yukti-gone-1"), "error detail survives the caller's buffer");
+
+    # I141: a name that escapes /dev is refused.
+    var r_tag, r = read_partition_table_by_name(str_from("../etc/passwd"));
+    assert(is_ok(r_tag) == 0, "../etc/passwd is not a device name");
+
+    # I065: the mode is the mode, with no st_nlink above it.
+    var perms = query_permissions("/dev/null");
+    if (perms != 0) {
+        assert(perms_mode(perms) <= 65535, "mode fits 16 bits");
+        assert_eq(perms_mode(perms) & 61440, 8192, "/dev/null is a character device");
+    }
+    return 0;
+}
+
+fn test_low_batch_mount_cleanup() {
+    # I102 / I165: a failed mount removes the directory it created.
+    var mp = "/tmp/yukti_241_cleanup_mp";
+    xrmdir(mp);
+    var nfs = network_share_new(str_from("127.0.0.1"), str_from("/export"), NET_FS_NFS);
+    var n_tag, n = network_mount(nfs, mp);
+    if (is_ok(n_tag) == 0) {
+        assert_eq(is_dir(str_from(mp)), 0, "failed network mount leaves no directory");
+    } else {
+        network_unmount(mp);
+    }
+    var opts = mount_options_new();
+    mount_options_set_point(opts, str_from(mp));
+    var s_tag, s = storage_mount("/dev/yukti-no-such-device", opts);
+    assert(is_ok(s_tag) == 0, "mounting a missing device fails");
+    assert_eq(is_dir(str_from(mp)), 0, "failed storage mount leaves no directory");
+
+    # A directory that was already there is never removed.
+    xmkdir(mp, 493);
+    storage_mount("/dev/yukti-no-such-device", opts);
+    assert_eq(is_dir(str_from(mp)), 1, "a pre-existing mount point stays");
+    xrmdir(mp);
+
+    # I109: an out-of-range port is refused before anything is touched.
+    var sp = network_share_new(str_from("10.0.0.1"), str_from("/pub"), NET_FS_SMB);
+    ns_set_port(sp, 70000);
+    var p_tag, p = network_mount(sp, mp);
+    assert(is_ok(p_tag) == 0, "port 70000 refused");
+    if (is_ok(p_tag) == 0) { assert(str_contains_cstr(yukti_err_detail(p), "port"), "names the port"); }
+    assert_eq(is_dir(str_from(mp)), 0, "port refusal leaves no directory");
     return 0;
 }
 
@@ -3191,6 +3726,20 @@ fn main() {
     test_gpu_render_node_from_sysfs();
     test_optical_errno_kinds();
     test_device_info_recycle_threaded_gate();
+    test_mountinfo_by_devnum();
+    test_mountinfo_no_cap();
+    test_blk_name_resolution();
+    test_eject_plan();
+    test_mount_lookup_retention();
+    test_gpt_integrity();
+    test_gpt_backup_header();
+    test_gpt_4kn_image();
+    test_mbr_logical_partitions();
+    test_pmbr_any_slot();
+    test_toc_cd_extra_length();
+    test_low_batch_udev();
+    test_low_batch_media();
+    test_low_batch_mount_cleanup();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();

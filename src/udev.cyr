@@ -185,16 +185,18 @@ pub fn classify_device(event) {
         if (kernel_class != DC_UNKNOWN) { return kernel_class; }
     }
 
+    # Optical drive. 2.4.1 (audit I180): checked BEFORE the USB branch, or a
+    # USB DVD writer (ID_BUS=usb and ID_CDROM=1) was usb-storage and lost
+    # its tray-control and media-change caps.
+    if (str_eq_cstr(subsystem, "block")) {
+        var cdrom = udev_event_property(event, "ID_CDROM");
+        if (cdrom != 0) { return DC_OPTICAL; }
+    }
+
     # USB storage
     if (str_eq_cstr(bus, "usb")) {
         if (str_eq_cstr(dev_type, "disk")) { return DC_USB_STORAGE; }
         if (str_eq_cstr(dev_type, "partition")) { return DC_USB_STORAGE; }
-    }
-
-    # Optical drive
-    if (str_eq_cstr(subsystem, "block")) {
-        var cdrom = udev_event_property(event, "ID_CDROM");
-        if (cdrom != 0) { return DC_OPTICAL; }
     }
 
     # SD card
@@ -343,8 +345,12 @@ pub fn device_info_from_udev(event): Result {
     var size_str = udev_event_property(event, "ID_PART_ENTRY_SIZE");
     if (size_str != 0) {
         var sectors = str_to_int(size_str);
+        # 2.4.1 (audit I183): bounded before scaling; 2^54 + 1 sectors
+        # wrapped to a negative size. 2^48 sectors is 128 PiB.
         if (sectors > 0) {
-            di_set_size_bytes(info, sectors * 512);
+            if (sectors < 281474976710656) {
+                di_set_size_bytes(info, sectors * 512);
+            }
         }
     }
 
@@ -386,7 +392,12 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
     var attr_buf[256];
     var attr_n = file_read_all(str_cstr(path), &attr_buf, 256);
     if (attr_n <= 0) { return 0; }
-    return str_trim(str_from_buf(&attr_buf, attr_n));
+    # 2.4.1 (audit I059): a blank attribute is no value. A model of spaces
+    # trimmed to "" became the device's display name, so it showed nothing
+    # instead of falling back to the device path.
+    var v = str_trim(str_from_buf(&attr_buf, attr_n));
+    if (str_len(v) == 0) { return 0; }
+    return v;
 }
 
 # ---------------------------------------------------------------------------
@@ -496,8 +507,18 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
         di_set_mode(info, perms_mode(perms));
     }
 
-    # Check mount status
-    var mp = find_mount_point(str_cstr(dev_path));
+    # Check mount status. 2.4.1: by this entry's own device number (its
+    # `dev` attribute; this also works under a mock sysfs root), streamed
+    # from /proc/self/mountinfo. It used to read and split all of
+    # /proc/mounts once per disk and partition and keep it on the bump heap
+    # (audit I188).
+    var mp = 0;
+    var majmin = _read_sysfs_attr(sys_path, "dev");
+    if (_yk_majmin_ok(majmin)) {
+        mp = _mountinfo_scan("/proc/self/mountinfo", majmin, str_cstr(dev_path), 0);
+    } else {
+        mp = find_mount_point(str_cstr(dev_path));
+    }
     if (mp != 0) {
         di_set_mount_point(info, mp);
         di_set_state(info, DS_MOUNTED);
@@ -930,7 +951,11 @@ pub fn udev_monitor_stop(mon) {
 pub fn udev_monitor_close(mon) {
     udev_monitor_stop(mon);
     var fd = load64(mon);
-    sys_close(fd);
+    # 2.4.1 (audit I201): the closed number stayed in mon+0, so a second
+    # close (udev_monitor_close, then linux_dm_stop_monitor) closed whatever
+    # descriptor the process had reused that number for.
+    store64(mon, 0 - 1);
+    if (fd >= 0) { sys_close(fd); }
     return 0;
 }
 

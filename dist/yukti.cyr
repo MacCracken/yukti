@@ -1205,7 +1205,10 @@ pub fn query_permissions(dev_path_cstr) {
     var r = xstat(dev_path_cstr, &buf);
     if (r < 0) { return 0; }
 
-    var mode = load32(&buf + STAT_MODE);
+    # & 0xFFFF (2.4.1, audit I065): Darwin's st_mode is a u16 with st_nlink
+    # packed above it, so load32 returned mode | nlink << 16 (0x121b6 for
+    # /dev/null on real macOS). The mode never exceeds 16 bits on any target.
+    var mode = load32(&buf + STAT_MODE) & 0xFFFF;
     var uid = load32(&buf + STAT_UID);
     var gid = load32(&buf + STAT_GID);
 
@@ -1909,30 +1912,409 @@ pub fn unescape_mount_path(s, s_len) {
 # ---------------------------------------------------------------------------
 
 pub fn find_mount_in(dev_path_cstr, mount_table) {
-    var lines = str_split(mount_table, 10);
-    var nlines = vec_len(lines);
-
-    for (var i = 0; i < nlines; i = i + 1) {
-        var line = vec_get(lines, i);
-        var trimmed = str_trim(line);
-        if (str_len(trimmed) == 0) { continue; }
-        if (load8(str_data(trimmed)) == 35) { continue; }
-
-        # Split line by spaces: device mountpoint fstype options dump pass
-        var fields = str_split(trimmed, 32);
-        if (vec_len(fields) < 2) { continue; }
-
-        var device_field = vec_get(fields, 0);
-        var mount_field = vec_get(fields, 1);
-
-        var device_unesc = unescape_mount_path(str_data(device_field), str_len(device_field));
-        var mount_unesc = unescape_mount_path(str_data(mount_field), str_len(mount_field));
-
-        if (str_eq_cstr(device_unesc, dev_path_cstr)) {
-            return mount_unesc;
+    # 2.4.1 (audit I153): the table was str_split into lines, each line
+    # trimmed and split into fields, and both fields unescaped, all on the
+    # bump heap: ~550 B retained per line per lookup, hit or miss. Lines are
+    # now matched in place; only a match is allocated.
+    if (mount_table == 0) { return 0; }
+    var d = str_data(mount_table);
+    var n = str_len(mount_table);
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } else { if (load8(d + i) == 10) { eol = 1; } }
+        if (eol == 1) {
+            if (i > start) {
+                var mp = _mounts_line(d + start, i - start, dev_path_cstr);
+                if (mp != 0) { return mp; }
+            }
+            start = i + 1;
         }
     }
     return 0;
+}
+
+# One /proc/mounts line, "SOURCE MOUNTPOINT FSTYPE OPTS DUMP PASS": the
+# unescaped mount point when SOURCE (unescaped) is dev_path_cstr, else 0.
+# Leading blanks and '#' lines are skipped, as before.
+fn _mounts_line(p, len, dev_path_cstr): i64 {
+    var i = _yk_skip_blanks(p, 0, len);
+    if (i >= len) { return 0; }
+    if (load8(p + i) == 35) { return 0; }
+    var s0 = i;
+    i = _yk_field_end(p, i, len);
+    var e0 = i;
+    i = _yk_skip_blanks(p, i, len);
+    var s1 = i;
+    i = _yk_field_end(p, i, len);
+    var e1 = i;
+    if (e1 == s1) { return 0; }
+    var hit = false;
+    if (_yk_has_byte(p + s0, e0 - s0, 92)) {
+        var u = unescape_mount_path(p + s0, e0 - s0);
+        if (str_eq_cstr(u, dev_path_cstr)) { hit = true; }
+    } else {
+        if (_yk_bytes_eq_cstr(p + s0, e0 - s0, dev_path_cstr)) { hit = true; }
+    }
+    if (hit == false) { return 0; }
+    return unescape_mount_path(p + s1, e1 - s1);
+}
+
+fn _yk_skip_blanks(p, i, len): i64 {
+    var j = i;
+    var going = 1;
+    while (going == 1) {
+        if (j >= len) {
+            going = 0;
+        } else {
+            var c = load8(p + j);
+            if (c == 32) { j = j + 1; } elif (c == 9) { j = j + 1; } else { going = 0; }
+        }
+    }
+    return j;
+}
+
+fn _yk_field_end(p, i, len): i64 {
+    var j = i;
+    var going = 1;
+    while (going == 1) {
+        if (j >= len) {
+            going = 0;
+        } else {
+            var c = load8(p + j);
+            if (c == 32) { going = 0; } elif (c == 9) { going = 0; } elif (c == 13) { going = 0; } else { j = j + 1; }
+        }
+    }
+    return j;
+}
+
+fn _yk_has_byte(p, n, b): bool {
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(p + i) == b) { return true; }
+    }
+    return false;
+}
+
+# ---------------------------------------------------------------------------
+# Mount lookup by device number (2.4.1, audit I154 / I155 / I153 / I188)
+# ---------------------------------------------------------------------------
+#
+# find_mount_in matches the /proc/mounts SOURCE string, which the mounter
+# chooses: an unprivileged `sshfs -o fsname=/dev/sdb1 host: ~/bait` made a
+# FUSE mount the "mount" of /dev/sdb1. Enumeration then reported the stick
+# mounted at ~/bait, storage_mount refused it as already mounted, and
+# storage_eject unmounted the bait and deleted the device under its real
+# mount. dm / LUKS, /dev/root and by-* mounts never matched at all. And the
+# table was read whole under a 1 MiB cap, so a mount listed past the cap
+# (a thousand FUSE mounts ahead of the stick) read as not mounted.
+#
+# A block device is now matched by its major:minor in /proc/self/mountinfo
+# (field 3, from the superblock, not the mounter). FUSE, tmpfs and overlay
+# superblocks are anonymous 0:N and cannot match a real disk. btrfs is the
+# exception: its superblock is anonymous too, so a btrfs line also matches
+# when its source is exactly /dev/<name> (fstype exactly "btrfs", never
+# "fuse.*"). The table is streamed in 64 KiB chunks with no total cap; a
+# line longer than 128 KiB (escaped paths reach ~32 KiB) is skipped.
+# Nothing is allocated per line, only for a match.
+
+enum MountinfoConst {
+    _YK_MI_CHUNK = 65536;
+    _YK_MI_LINE_MAX = 131072;
+    _YK_MI_BUF = 196608;      # _YK_MI_LINE_MAX + _YK_MI_CHUNK
+}
+
+fn _yk_bytes_eq_cstr(p, n, cstr): bool {
+    if (cstr == 0) { return false; }
+    if (strlen(cstr) != n) { return false; }
+    if (memeq(p, cstr, n)) { return true; }
+    return false;
+}
+
+fn _yk_bytes_eq_str(p, n, s): bool {
+    if (s == 0) { return false; }
+    if (str_len(s) != n) { return false; }
+    if (memeq(p, str_data(s), n)) { return true; }
+    return false;
+}
+
+# One mountinfo line: "ID PARENT MAJ:MIN ROOT MOUNTPOINT OPTS [OPTIONAL...] -
+# FSTYPE SOURCE SUPEROPTS". Returns the unescaped mount point when the line
+# is a mount of majmin (or a btrfs mount of src_cstr), else 0.
+fn _mountinfo_line(p, len, majmin, src_cstr): i64 {
+    var f = 0;
+    var fs = 0;
+    var mm_s = 0 - 1;
+    var mm_e = 0;
+    var mp_s = 0 - 1;
+    var mp_e = 0;
+    var dash = 0;
+    var after = 0;
+    var ty_s = 0 - 1;
+    var ty_e = 0;
+    var so_s = 0 - 1;
+    var so_e = 0;
+    for (var i = 0; i <= len; i = i + 1) {
+        var c = 32;
+        if (i < len) { c = load8(p + i); }
+        if (c == 32) {
+            if (dash == 0) {
+                if (f == 2) { mm_s = fs; mm_e = i; }
+                if (f == 4) { mp_s = fs; mp_e = i; }
+                if (f >= 6) {
+                    if (i - fs == 1) {
+                        if (load8(p + fs) == 45) { dash = 1; }
+                    }
+                }
+            } else {
+                if (after == 0) { ty_s = fs; ty_e = i; }
+                if (after == 1) { so_s = fs; so_e = i; }
+                after = after + 1;
+            }
+            f = f + 1;
+            fs = i + 1;
+        }
+    }
+    if (mm_s < 0) { return 0; }
+    if (mp_s < 0) { return 0; }
+    var hit = false;
+    if (majmin != 0) {
+        if (_yk_bytes_eq_str(p + mm_s, mm_e - mm_s, majmin)) { hit = true; }
+    }
+    if (hit == false) {
+        if (src_cstr != 0) {
+            if (ty_s >= 0) {
+                if (so_s >= 0) {
+                    if (_yk_bytes_eq_cstr(p + ty_s, ty_e - ty_s, "btrfs")) {
+                        if (_yk_bytes_eq_cstr(p + so_s, so_e - so_s, src_cstr)) { hit = true; }
+                    }
+                }
+            }
+        }
+    }
+    if (hit == false) { return 0; }
+    return unescape_mount_path(p + mp_s, mp_e - mp_s);
+}
+
+# Stream a mountinfo file. With `all` = 0, returns the first matching mount
+# point (a Str) or 0. With `all` = 1, returns a vec of every match in table
+# order (empty when the file cannot be read).
+fn _mountinfo_scan(path_cstr, majmin, src_cstr, all): i64 {
+    return _mount_stream(path_cstr, 0, majmin, src_cstr, all);
+}
+
+# One line, by table kind: 0 = mountinfo (k1 MAJ:MIN Str, k2 source cstr),
+# 1 = /proc/mounts (k1 device path cstr), 2 = /proc/mounts network shares.
+fn _mount_stream_line(kind, p, len, k1, k2): i64 {
+    if (kind == 0) { return _mountinfo_line(p, len, k1, k2); }
+    if (kind == 1) { return _mounts_line(p, len, k1); }
+    return _network_share_line(p, len);
+}
+
+# Stream a mount table line by line in 64 KiB chunks, with no total cap.
+# With `all` = 0, returns the first non-zero line result or 0; with
+# `all` = 1, a vec of every one (empty when the file cannot be read).
+fn _mount_stream(path_cstr, kind, k1, k2, all): i64 {
+    var found = 0;
+    if (all == 1) { found = vec_new(); }
+    var fd = xopen(path_cstr, _YK_O_RDONLY);
+    if (fd < 0) { return found; }
+    # One mapping per scan from the freelist's large path (mmap / munmap), so
+    # nothing is retained per call; the bump heap would keep 192 KiB each time.
+    var buf = fl_alloc(_YK_MI_BUF);
+    if (buf == 0) {
+        sys_close(fd);
+        return found;
+    }
+    var have = 0;
+    var eof = 0;
+    var skipping = 0;
+    while (eof == 0) {
+        var n = sys_read(fd, buf + have, _YK_MI_CHUNK);
+        if (n <= 0) {
+            eof = 1;
+        } else {
+            have = have + n;
+        }
+        var start = 0;
+        for (var i = 0; i < have; i = i + 1) {
+            if (load8(buf + i) == 10) {
+                if (skipping == 0) {
+                    var mp = _mount_stream_line(kind, buf + start, i - start, k1, k2);
+                    if (mp != 0) {
+                        if (all == 0) {
+                            fl_free(buf);
+                            sys_close(fd);
+                            return mp;
+                        }
+                        vec_push(found, mp);
+                    }
+                }
+                skipping = 0;
+                start = i + 1;
+            }
+        }
+        if (eof == 1) {
+            if (start < have) {
+                if (skipping == 0) {
+                    var last = _mount_stream_line(kind, buf + start, have - start, k1, k2);
+                    if (last != 0) {
+                        if (all == 0) {
+                            fl_free(buf);
+                            sys_close(fd);
+                            return last;
+                        }
+                        vec_push(found, last);
+                    }
+                }
+            }
+        } else {
+            var rest = have - start;
+            if (rest > _YK_MI_LINE_MAX) {
+                skipping = 1;
+                rest = 0;
+            }
+            for (var k = 0; k < rest; k = k + 1) {
+                store8(buf + k, load8(buf + start + k));
+            }
+            have = rest;
+        }
+    }
+    fl_free(buf);
+    sys_close(fd);
+    return found;
+}
+
+# The kernel block-device name a /dev path names, or 0. A symlink (a
+# /dev/disk/by-* or /dev/mapper link, /dev/cdrom) is followed, up to 4
+# hops, and the result must be exactly /dev/<name> with name in
+# [a-zA-Z0-9_-]{1,32}. 2.4.1 (audit I173): storage_eject took the BASENAME
+# OF THE CALLER'S PATH, so a stick labelled "sda" ejected through
+# /dev/disk/by-label/sda deleted /dev/sda, the internal disk.
+fn _blk_resolve_name(dev_path_cstr): i64 {
+    if (dev_path_cstr == 0) { return 0; }
+    var path = str_from(dev_path_cstr);
+    var lb[512];
+    var hops = 0;
+    var more = 1;
+    while (more == 1) {
+        var n = xreadlink(str_cstr(path), &lb, 512);
+        if (n <= 0) {
+            more = 0;
+        } elif (n >= 512) {
+            return 0;
+        } else {
+            var target = str_from_buf(&lb, n);
+            if (load8(str_data(target)) == 47) {
+                path = target;
+            } else {
+                var slash = str_last_index_of(path, "/");
+                var dir = str_from("/");
+                if (slash > 0) { dir = str_substr(path, 0, slash); }
+                path = _yk_join_norm(dir, target);
+            }
+            hops = hops + 1;
+            if (hops >= 4) { more = 0; }
+        }
+    }
+    return _blk_name_from_path(path);
+}
+
+# "/dev/<name>" -> name (allowlisted), anything else -> 0.
+fn _blk_name_from_path(path): i64 {
+    if (path == 0) { return 0; }
+    if (_yk_starts_with_cstr(path, "/dev/") == false) { return 0; }
+    var name = str_substr(path, 5, str_len(path));
+    if (_blk_name_ok(name) == false) { return 0; }
+    return name;
+}
+
+fn _blk_name_ok(name): bool {
+    if (name == 0) { return false; }
+    var d = str_data(name);
+    var n = str_len(name);
+    if (n == 0) { return false; }
+    if (n > 32) { return false; }
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        var good = 0;
+        if (c >= 48) { if (c <= 57) { good = 1; } }
+        if (c >= 65) { if (c <= 90) { good = 1; } }
+        if (c >= 97) { if (c <= 122) { good = 1; } }
+        if (c == 45) { good = 1; }
+        if (c == 95) { good = 1; }
+        if (good == 0) { return false; }
+    }
+    return true;
+}
+
+# dir + "/" + rel with "." and ".." components resolved, always absolute.
+fn _yk_join_norm(dir, rel): Str {
+    var sb = str_builder_new();
+    str_builder_add_str(sb, dir);
+    str_builder_add_cstr(sb, "/");
+    str_builder_add_str(sb, rel);
+    var parts = str_split(str_builder_build(sb), 47);
+    var keep = vec_new();
+    var np = vec_len(parts);
+    for (var i = 0; i < np; i = i + 1) {
+        var c = vec_get(parts, i);
+        var skip = 0;
+        if (str_len(c) == 0) { skip = 1; }
+        if (str_eq_cstr(c, ".")) { skip = 1; }
+        if (str_eq_cstr(c, "..")) {
+            skip = 1;
+            if (vec_len(keep) > 0) { vec_pop(keep); }
+        }
+        if (skip == 0) { vec_push(keep, c); }
+    }
+    var out = str_builder_new();
+    var nk = vec_len(keep);
+    if (nk == 0) { str_builder_add_cstr(out, "/"); }
+    for (var j = 0; j < nk; j = j + 1) {
+        str_builder_add_cstr(out, "/");
+        str_builder_add_str(out, vec_get(keep, j));
+    }
+    return str_builder_build(out);
+}
+
+# "MAJ:MIN" of block device `name` from <sysfs_root>/class/block/<name>/dev,
+# or 0. Digits and one ':' only.
+fn _blk_majmin(sysfs_root_cstr, name): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, sysfs_root_cstr);
+    str_builder_add_cstr(sb, "/class/block/");
+    str_builder_add_str(sb, name);
+    var mm = _read_sysfs_attr(str_builder_build(sb), "dev");
+    if (_yk_majmin_ok(mm) == false) { return 0; }
+    return mm;
+}
+
+fn _yk_majmin_ok(mm): bool {
+    if (mm == 0) { return false; }
+    var d = str_data(mm);
+    var n = str_len(mm);
+    var colons = 0;
+    var digits = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(d + i);
+        if (c == 58) {
+            colons = colons + 1;
+        } elif (c >= 48) {
+            if (c <= 57) { digits = digits + 1; } else { return false; }
+        } else {
+            return false;
+        }
+    }
+    if (colons != 1) { return false; }
+    if (digits < 2) { return false; }
+    return true;
+}
+
+fn _yk_dev_cstr(name): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/dev/");
+    str_builder_add_str(sb, name);
+    return str_cstr(str_builder_build(sb));
 }
 
 # ---------------------------------------------------------------------------
@@ -1997,9 +2379,18 @@ pub fn read_procfs_text(path_cstr, cap) {
 }
 
 pub fn find_mount_point(dev_path_cstr) {
-    var table = read_procfs_text("/proc/mounts", PROC_READ_CAP);
-    if (table == 0) { return 0; }
-    return find_mount_in(dev_path_cstr, table);
+    # 2.4.1: a block device is matched by device number in
+    # /proc/self/mountinfo (see _mountinfo_line). Anything else, and any
+    # host without /sys/class/block (agnos, macOS), keeps the /proc/mounts
+    # source-string match.
+    var name = _blk_resolve_name(dev_path_cstr);
+    if (name != 0) {
+        var majmin = _blk_majmin("/sys", name);
+        if (majmin != 0) {
+            return _mountinfo_scan("/proc/self/mountinfo", majmin, _yk_dev_cstr(name), 0);
+        }
+    }
+    return _mount_stream("/proc/mounts", 1, dev_path_cstr, 0, 0);
 }
 
 # ---------------------------------------------------------------------------
@@ -2333,7 +2724,12 @@ pub fn storage_mount(dev_path_cstr, options): Result {
     if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
         xmkdir("/run/media", 493);
     }
-    xmkdir(mount_cstr, 493);
+    # 2.4.1 (audit I165): remember whether THIS call made the directory, so a
+    # failed mount removes it again and never a directory that was there.
+    var mp_created = false;
+    if (_yk_path_exists(mount_cstr) == false) {
+        if (xmkdir(mount_cstr, 493) == 0) { mp_created = true; }
+    }
 
     # TOCTOU guard: the mount target must be a real directory, not a symlink.
     var tg_tag, tg = _mount_target_check(mount_cstr, str_from(dev_path_cstr));
@@ -2370,6 +2766,7 @@ pub fn storage_mount(dev_path_cstr, options): Result {
         }
         if (r < 0) {
             var errno = 0 - r;
+            if (mp_created) { xrmdir(mount_cstr); }
             sakshi_span_exit();
             return map_errno_to_err(errno, "mount", str_from(dev_path_cstr));
         }
@@ -2402,6 +2799,7 @@ pub fn storage_mount(dev_path_cstr, options): Result {
             filesystem_from_str(_get_auto_fs_type(hit)), (flags & _YK_MS_RDONLY) != 0));
     }
 
+    if (mp_created) { xrmdir(mount_cstr); }
     sakshi_span_exit();
     if (_mount_errno_is_wrong_type(0 - hit)) {
         return err_unsupported_fs(str_from("auto-detect: no known filesystem"));
@@ -2430,7 +2828,9 @@ pub fn storage_unmount(mount_point_cstr): Result {
 
     # flags = 0. Routed through _yk_umount2: sys_umount2 does not exist on
     # agnos, and its 0-arity sys_umount stub would fake success. See src/syscalls.cyr.
-    var r = _yk_umount2(mount_point_cstr, 0);
+    # 2.4.1 (audit I171): UMOUNT_NOFOLLOW (8). With flags 0 a symlinked
+    # mount-point path unmounted the link's TARGET.
+    var r = _yk_umount2(mount_point_cstr, 8);
     if (r < 0) {
         var errno = 0 - r;
         sakshi_span_exit();
@@ -2466,31 +2866,192 @@ enum EjectConst {
     CDROMEJECT_IOCTL = 0x5309;
 }
 
-pub fn storage_eject(dev_path_cstr): Result {
-    sakshi_span_enter("eject", 5);
+# True when `path` exists (any file type). lstat, not open: sysfs's
+# device/delete is write-only, so file_exists' read-only open fails on it
+# for anyone but root.
+fn _yk_path_exists(path_cstr): bool {
+    var st[STAT_BUFSZ];
+    if (_yk_lstat(path_cstr, &st) == 0) { return true; }
+    return false;
+}
 
-    # Unmount first if mounted
-    var mp = find_mount_point(dev_path_cstr);
-    if (mp != 0) {
-        var um_r_tag, um_r = storage_unmount(str_cstr(mp));
-        if (is_ok(um_r_tag) == 0) {
-            sakshi_span_exit();
-            return Err(um_r);
+fn _yk_path2(a_cstr, b) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, a_cstr);
+    str_builder_add_str(sb, b);
+    return str_builder_build(sb);
+}
+
+# The whole disk `name` belongs to: `name` itself for a disk, or the parent
+# of a partition's sysfs entry (<root>/class/block/sdb1 links to
+# ../../devices/.../block/sdb/sdb1). 0 when `name` is not a block device.
+fn _blk_disk_of(sysfs_root_cstr, name): i64 {
+    var entry = str_builder_new();
+    str_builder_add_cstr(entry, sysfs_root_cstr);
+    str_builder_add_cstr(entry, "/class/block/");
+    str_builder_add_str(entry, name);
+    var entry_s = str_builder_build(entry);
+    var pf = str_builder_new();
+    str_builder_add_str(pf, entry_s);
+    str_builder_add_cstr(pf, "/partition");
+    if (_yk_path_exists(str_cstr(str_builder_build(pf))) == false) {
+        var bd = str_builder_new();
+        str_builder_add_cstr(bd, sysfs_root_cstr);
+        str_builder_add_cstr(bd, "/block/");
+        str_builder_add_str(bd, name);
+        if (_yk_path_exists(str_cstr(str_builder_build(bd)))) { return name; }
+        return 0;
+    }
+    var lb[1024];
+    var n = xreadlink(str_cstr(entry_s), &lb, 1024);
+    if (n <= 0) { return 0; }
+    if (n >= 1024) { return 0; }
+    var parts = str_split(str_from_buf(&lb, n), 47);
+    var np = vec_len(parts);
+    if (np < 2) { return 0; }
+    if (str_eq(vec_get(parts, np - 1), name) == 0) { return 0; }
+    var disk = vec_get(parts, np - 2);
+    if (_blk_name_ok(disk) == false) { return 0; }
+    return disk;
+}
+
+# Entries of a directory other than "." / "..", or 0 when none.
+fn _yk_first_entry(dir_cstr): i64 {
+    var entries = dir_list(str_from(dir_cstr));
+    if (entries == 0) { return 0; }
+    var n = vec_len(entries);
+    for (var i = 0; i < n; i = i + 1) {
+        var e = vec_get(entries, i);
+        var skip = 0;
+        if (str_eq_cstr(e, ".")) { skip = 1; }
+        if (str_eq_cstr(e, "..")) { skip = 1; }
+        if (skip == 0) { return e; }
+    }
+    return 0;
+}
+
+# Every mount of `disk` and its partitions, in mountinfo order, or Err when
+# the eject must not go ahead. 2.4.1 (audit I172): storage_eject unmounted
+# only a mount whose SOURCE was the exact node it was given, then deleted
+# the whole disk. Ejecting /dev/sdb with /dev/sdb1 mounted unmounted nothing,
+# and sibling partitions, repeat mounts and dm / LUKS holders were torn down
+# under their users while Ok(0) came back. Refused here:
+#   - a holder (dm, LUKS, md) on the disk or a partition: DEVICE_BUSY;
+#   - a mount the system needs (/, /home, /var, ...): DEVICE_BUSY.
+fn _eject_plan(sysfs_root_cstr, mountinfo_cstr, disk): Result {
+    var dir = str_builder_new();
+    str_builder_add_cstr(dir, sysfs_root_cstr);
+    str_builder_add_cstr(dir, "/block/");
+    str_builder_add_str(dir, disk);
+    var dir_s = str_builder_build(dir);
+
+    # Member sysfs dirs: the disk, then each partition (an entry with a
+    # `partition` file, the enumerate_devices rule).
+    var names = vec_new();
+    var dirs = vec_new();
+    vec_push(names, disk);
+    vec_push(dirs, dir_s);
+    var entries = dir_list(dir_s);
+    if (entries != 0) {
+        var ne = vec_len(entries);
+        for (var i = 0; i < ne; i = i + 1) {
+            var e = vec_get(entries, i);
+            var ps = str_builder_new();
+            str_builder_add_str(ps, dir_s);
+            str_builder_add_cstr(ps, "/");
+            str_builder_add_str(ps, e);
+            var pdir = str_builder_build(ps);
+            var pf = str_builder_new();
+            str_builder_add_str(pf, pdir);
+            str_builder_add_cstr(pf, "/partition");
+            if (_blk_name_ok(e)) {
+                if (_yk_path_exists(str_cstr(str_builder_build(pf)))) {
+                    vec_push(names, e);
+                    vec_push(dirs, pdir);
+                }
+            }
         }
     }
 
-    # Get device name from path
-    var dev_s = str_from(dev_path_cstr);
-    var idx = str_last_index_of(dev_s, "/");
-    var dev_name = dev_s;
-    if (idx >= 0) {
-        dev_name = str_substr(dev_s, idx + 1, str_len(dev_s));
+    var mounts = vec_new();
+    var nm = vec_len(names);
+    for (var m = 0; m < nm; m = m + 1) {
+        var mdir = vec_get(dirs, m);
+        var hs = str_builder_new();
+        str_builder_add_str(hs, mdir);
+        str_builder_add_cstr(hs, "/holders");
+        var holder = _yk_first_entry(str_cstr(str_builder_build(hs)));
+        if (holder != 0) {
+            var bs = str_builder_new();
+            str_builder_add_str(bs, vec_get(names, m));
+            str_builder_add_cstr(bs, " is in use by ");
+            str_builder_add_str(bs, holder);
+            return err_device_busy(str_builder_build(bs));
+        }
+        var mm = _read_sysfs_attr(mdir, "dev");
+        if (_yk_majmin_ok(mm)) {
+            var found = _mountinfo_scan(mountinfo_cstr, mm, _yk_dev_cstr(vec_get(names, m)), 1);
+            var nf = vec_len(found);
+            for (var f = 0; f < nf; f = f + 1) { vec_push(mounts, vec_get(found, f)); }
+        }
     }
 
-    # Check if optical drive (starts with "sr")
-    if (_yk_starts_with_cstr(dev_name, "sr")) {
-        # Optical: open device and CDROMEJECT ioctl
-        var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
+    var nmp = vec_len(mounts);
+    for (var k = 0; k < nmp; k = k + 1) {
+        var mp = vec_get(mounts, k);
+        if (_is_forbidden_mount(str_cstr(mp))) {
+            var fs = str_builder_new();
+            str_builder_add_str(fs, disk);
+            str_builder_add_cstr(fs, " holds a system mount: ");
+            str_builder_add_str(fs, mp);
+            return err_device_busy(str_builder_build(fs));
+        }
+    }
+    return Ok(mounts);
+}
+
+# Unmount every mount point in `mounts`, last first (a later mount can sit
+# inside an earlier one). Ok(0), or the first unmount's Err.
+fn _eject_unmount_all(mounts): Result {
+    var n = vec_len(mounts);
+    for (var k = n - 1; k >= 0; k = k - 1) {
+        var um_tag, um = storage_unmount(str_cstr(vec_get(mounts, k)));
+        if (is_ok(um_tag) == 0) { return Err(um); }
+    }
+    return Ok(0);
+}
+
+pub fn storage_eject(dev_path_cstr): Result {
+    sakshi_span_enter("eject", 5);
+    var dev_s = str_from(dev_path_cstr);
+
+    # 2.4.1 (audit I173): the kernel device behind the path, not the
+    # basename of the caller's string. See _blk_resolve_name.
+    var name = _blk_resolve_name(dev_path_cstr);
+    if (name == 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("not a block device node under /dev"));
+    }
+
+    # Optical: the kernel names SCSI CD-ROMs sr<N>; the name is the
+    # resolved kernel name now, so a link called "sr0" cannot steer this.
+    var is_optical = false;
+    if (_yk_starts_with_cstr(name, "sr")) {
+        if (_yk_digits_then_slash(str_data(name), 2, str_len(name))) { is_optical = true; }
+    }
+
+    if (is_optical) {
+        # Every mount of the disc, not only the first (2.4.1).
+        var omm = _blk_majmin("/sys", name);
+        if (omm != 0) {
+            var omounts = _mountinfo_scan("/proc/self/mountinfo", omm, _yk_dev_cstr(name), 1);
+            var ou_tag, ou = _eject_unmount_all(omounts);
+            if (is_ok(ou_tag) == 0) {
+                sakshi_span_exit();
+                return Err(ou);
+            }
+        }
+        var fd = xopen(_yk_dev_cstr(name), _YK_O_RDONLY | _YK_O_NONBLOCK);
         if (fd < 0) {
             sakshi_span_exit();
             return err_eject_failed(dev_s, str_from("failed to open device"));
@@ -2501,88 +3062,53 @@ pub fn storage_eject(dev_path_cstr): Result {
             sakshi_span_exit();
             return err_eject_failed(dev_s, str_from("CDROMEJECT ioctl failed"));
         }
-    } else {
-        # USB/block: strip partition suffix to get base device name
-        var base_name = dev_name;
-        # For nvme/mmcblk: strip p<digits> suffix
-        if (str_contains_cstr(dev_name, "nvme")) {
-            var p_idx = str_last_index_of(dev_name, "p");
-            if (p_idx > 0) {
-                base_name = str_substr(dev_name, 0, p_idx);
-            }
-        } elif (str_contains_cstr(dev_name, "mmcblk")) {
-            var p_idx = str_last_index_of(dev_name, "p");
-            if (p_idx > 0) {
-                base_name = str_substr(dev_name, 0, p_idx);
-            }
-        } else {
-            # sdb1 -> sdb: strip trailing digits
-            var name_data = str_data(dev_name);
-            var name_len = str_len(dev_name);
-            var end = name_len;
-            while (end > 0) {
-                var c = load8(name_data + end - 1);
-                if (c < 48) { break; }
-                if (c > 57) { break; }
-                end = end - 1;
-            }
-            if (end > 0) {
-                base_name = str_substr(dev_name, 0, end);
-            }
-        }
+        sakshi_span_exit();
+        return Ok(0);
+    }
 
-        # Strict allowlist for base_name before building the sysfs path:
-        # [a-zA-Z0-9_-]+, length 1..32. Sysfs legitimately uses
-        # symlinks under /sys/block/, so O_NOFOLLOW on the full path
-        # would break the common case — we validate the untrusted
-        # component instead (audit finding LOW-1).
-        var bn_data = str_data(base_name);
-        var bn_len = str_len(base_name);
-        if (bn_len == 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("empty device name"));
-        }
-        if (bn_len > 32) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("device name too long"));
-        }
-        var bn_ok = 1;
-        for (var ci = 0; ci < bn_len; ci = ci + 1) {
-            var bc = load8(bn_data + ci);
-            var good = 0;
-            if (bc >= 48) { if (bc <= 57) { good = 1; } }    # 0-9
-            if (bc >= 65) { if (bc <= 90) { good = 1; } }    # A-Z
-            if (bc >= 97) { if (bc <= 122) { good = 1; } }   # a-z
-            if (bc == 45) { good = 1; }                      # -
-            if (bc == 95) { good = 1; }                      # _
-            if (good == 0) { bn_ok = 0; }
-        }
-        if (bn_ok == 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("invalid device name chars"));
-        }
+    var disk = _blk_disk_of("/sys", name);
+    if (disk == 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("no such block device in sysfs"));
+    }
 
-        # Write "1" to /sys/block/<base>/device/delete
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "/sys/block/");
-        str_builder_add_str(sb, base_name);
-        str_builder_add_cstr(sb, "/device/delete");
-        var delete_path = str_builder_build(sb);
+    # Pre-flight BEFORE unmounting anything: a disk with no device/delete
+    # (nvme, an mmc card) cannot be hot-removed, and used to be unmounted
+    # and then fail.
+    var delete_path = str_builder_new();
+    str_builder_add_cstr(delete_path, "/sys/block/");
+    str_builder_add_str(delete_path, disk);
+    str_builder_add_cstr(delete_path, "/device/delete");
+    var delete_cstr = str_cstr(str_builder_build(delete_path));
+    if (_yk_path_exists(delete_cstr) == false) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("device is not hot-removable (no sysfs delete)"));
+    }
 
-        var fd = xopen(str_cstr(delete_path), O_WRONLY);
-        if (fd < 0) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("failed to open sysfs delete"));
-        }
-        # 2.3.2: this write previously discarded its return, so a rejected
-        # sysfs delete still returned Ok(0) — the same fabricated-success shape
-        # `_yk_mount` exists to prevent. The caller believed the device was gone.
-        var w = sys_write(fd, "1", 1);
-        sys_close(fd);
-        if (w != 1) {
-            sakshi_span_exit();
-            return err_eject_failed(dev_s, str_from("sysfs delete write rejected"));
-        }
+    var plan_tag, plan = _eject_plan("/sys", "/proc/self/mountinfo", disk);
+    if (is_ok(plan_tag) == 0) {
+        sakshi_span_exit();
+        return Err(plan);
+    }
+    var um_tag, um = _eject_unmount_all(plan);
+    if (is_ok(um_tag) == 0) {
+        sakshi_span_exit();
+        return Err(um);
+    }
+
+    var fd = xopen(delete_cstr, O_WRONLY);
+    if (fd < 0) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("failed to open sysfs delete"));
+    }
+    # 2.3.2: this write previously discarded its return, so a rejected
+    # sysfs delete still returned Ok(0) — the same fabricated-success shape
+    # `_yk_mount` exists to prevent. The caller believed the device was gone.
+    var w = sys_write(fd, "1", 1);
+    sys_close(fd);
+    if (w != 1) {
+        sakshi_span_exit();
+        return err_eject_failed(dev_s, str_from("sysfs delete write rejected"));
     }
 
     sakshi_span_exit();
@@ -2839,12 +3365,15 @@ pub fn toc_total_audio_duration_x100(toc) {
 # as TRAY_FAILED; a missing node read as a generic I/O error. Linux
 # numbering, as map_errno_to_err uses.
 fn _optical_errno_err(errno, what_cstr, dev_path_cstr): Result {
-    if (errno == ENOMEDIUM) { return err_no_media(str_from(dev_path_cstr)); }
-    if (errno == 13) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
-    if (errno == 1) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
-    if (errno == 2) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENOENT
-    if (errno == 6) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENXIO
-    if (errno == 19) { return err_device_not_found(str_from(dev_path_cstr)); }   # ENODEV
+    # str_clone: str_from keeps the CALLER's pointer, so a path built in a
+    # reused buffer would change under the error (2.4.1, audit I112).
+    var dp = str_clone(str_from(dev_path_cstr));
+    if (errno == ENOMEDIUM) { return err_no_media(dp); }
+    if (errno == 13) { return err_permission_denied(str_from(what_cstr), dp); }
+    if (errno == 1) { return err_permission_denied(str_from(what_cstr), dp); }
+    if (errno == 2) { return err_device_not_found(dp); }    # ENOENT
+    if (errno == 6) { return err_device_not_found(dp); }    # ENXIO
+    if (errno == 19) { return err_device_not_found(dp); }   # ENODEV
     var sb = str_builder_new();
     str_builder_add_cstr(sb, what_cstr);
     str_builder_add_cstr(sb, ": errno ");
@@ -2925,7 +3454,9 @@ pub fn drive_status(dev_path_cstr): Result {
     if (is_ok(fd_r_tag) == 0) { return Err(fd_r); }
     var fd = fd_r;
 
-    var ret = sys_ioctl(fd, IOCTL_CDROM_DRIVE_STATUS, 0);
+    # 2.4.1 (audit I114): CDSL_CURRENT (INT_MAX), not slot 0: on a changer
+    # slot 0 reported the first slot's disc, not the loaded one.
+    var ret = sys_ioctl(fd, IOCTL_CDROM_DRIVE_STATUS, 2147483647);
     sys_close(fd);
 
     if (ret < 0) {
@@ -2972,6 +3503,56 @@ fn _toc_ctrl_is_data(adr_ctrl): i64 {
     var ctrl = (adr_ctrl >> 4) & 15;
     if ((ctrl & CDROM_DATA_TRACK) != 0) { return 1; }
     return 0;
+}
+
+# cdte_addr.lba is a signed int: an entry before MSF 00:02:00 (a hidden
+# pregap) is negative, and load32 zero-extends it to ~4 billion. 2.4.1
+# (audit I116).
+fn _toc_lba(raw): i64 {
+    if (raw >= 2147483648) { return raw - 4294967296; }
+    return raw;
+}
+
+# 2.4.1 (audit I118). Private names, so the stdlib-name gate stays quiet.
+enum CdSessionConst {
+    _YK_CDROMMULTISESSION = 0x5310;
+    # Blue Book (Enhanced CD): between the audio session and the data
+    # session sit the first session's lead-out (6,750 sectors), the second
+    # session's lead-in (4,500) and the data track's pregap (150).
+    _YK_CD_SESSION_GAP = 11400;
+}
+
+# Length in sectors of a track from start_lba to next_lba. On an Enhanced
+# CD (CD-Extra) the last audio track is followed by the data session, and
+# the 11,400-sector gap between the sessions is not audio: the old length
+# ran to the data track's start, so the last song came out ~152 s long and
+# read_audio_track could not rip it. With the last session's start ms_lba
+# (CDROMMULTISESSION; 0 on a single-session disc), an audio track followed
+# by a data track at or after ms_lba ends at ms_lba - 11,400 — cdparanoia's
+# rule, applied only when that point falls inside the track.
+#
+# Largest plausible track length: a full Red Book CD holds ~333k sectors
+# (~74 min at 75 frames/sec), a triple-layer BD ~50 M. 128 M sectors
+# (256 GB) is beyond any real disc; bigger values imply a crafted TOC.
+# Clamp instead of trusting the drive (audit finding LOW-2).
+fn _toc_track_length(start_lba, next_lba, this_is_data, next_is_data, ms_lba): i64 {
+    var end = next_lba;
+    if (this_is_data == 0) {
+        if (next_is_data != 0) {
+            if (ms_lba > 0) {
+                if (next_lba >= ms_lba) {
+                    var cut = ms_lba - _YK_CD_SESSION_GAP;
+                    if (cut > start_lba) {
+                        if (cut < next_lba) { end = cut; }
+                    }
+                }
+            }
+        }
+    }
+    var length = end - start_lba;
+    if (length < 0) { length = 0; }
+    if (length > 134217728) { length = 134217728; }   # 128M-sector cap
+    return length;
 }
 
 pub fn read_toc(dev_path_cstr): Result {
@@ -3028,7 +3609,7 @@ pub fn read_toc(dev_path_cstr): Result {
             return _optical_errno_err(0 - ret, "read TOC entry", dev_path_cstr);
         }
 
-        var lba = load32(&entry + 4);
+        var lba = _toc_lba(load32(&entry + 4));
         var adr_ctrl = load8(&entry + 1);
         vec_push(lba_vec, lba);
         vec_push(ctrl_vec, adr_ctrl);
@@ -3049,8 +3630,20 @@ pub fn read_toc(dev_path_cstr): Result {
         sakshi_span_exit();
         return _optical_errno_err(0 - ret, "read lead-out", dev_path_cstr);
     }
-    var leadout_lba = load32(&leadout + 4);
+    var leadout_lba = _toc_lba(load32(&leadout + 4));
     vec_push(lba_vec, leadout_lba);
+
+    # The last session's start (2.4.1, audit I118). Any failure means "no
+    # session info", never a read_toc failure: -ENOSYS without multisession
+    # support, the -38 stubs on agnos and Windows, ENOTTY on Darwin.
+    var ms[8];
+    store64(&ms, 0);
+    store8(&ms + 5, CDROM_LBA);
+    var ms_lba = 0;
+    if (sys_ioctl(fd, _YK_CDROMMULTISESSION, &ms) == 0) {
+        ms_lba = load32(&ms);
+        if (ms_lba > 134217728) { ms_lba = 0; }
+    }
 
     sys_close(fd);
 
@@ -3060,17 +3653,13 @@ pub fn read_toc(dev_path_cstr): Result {
     var has_data = 0;
     var num_tracks = vec_len(lba_vec) - 1;
 
-    # Largest plausible track length. A full Red Book CD holds ~333k
-    # sectors (~74 min at 75 frames/sec). Triple-layer BD holds
-    # ~50 M sectors. 128 M sectors (256 GB) is comfortably beyond the
-    # largest real disc — bigger values imply a crafted TOC.
-    # Clamp instead of trusting the drive (audit finding LOW-2).
     for (var i = 0; i < num_tracks; i = i + 1) {
         var start_lba = vec_get(lba_vec, i);
         var next_lba = vec_get(lba_vec, i + 1);
-        var length = next_lba - start_lba;
-        if (length < 0) { length = 0; }
-        if (length > 134217728) { length = 134217728; }   # 128M-sector cap
+        var next_is_data = 0;
+        if (i + 1 < num_tracks) { next_is_data = _toc_ctrl_is_data(vec_get(ctrl_vec, i + 1)); }
+        var length = _toc_track_length(start_lba, next_lba,
+          _toc_ctrl_is_data(vec_get(ctrl_vec, i)), next_is_data, ms_lba);
 
         var adr_ctrl = vec_get(ctrl_vec, i);
         var is_data_track = _toc_ctrl_is_data(adr_ctrl);
@@ -3129,6 +3718,10 @@ pub fn read_toc(dev_path_cstr): Result {
 
 pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Result {
     if (nframes <= 0) { return err_tray_failed(str_from("nframes must be > 0")); }
+    # 2.4.1 (audit I120): the request carries a 32-bit LBA; 2^32 + 16 read
+    # LBA 16 and returned Ok.
+    if (start_lba < 0) { return err_tray_failed(str_from("read_audio_sectors: negative LBA")); }
+    if (start_lba > 2147483647) { return err_tray_failed(str_from("read_audio_sectors: LBA out of range")); }
     if (nframes > CDDA_MAX_FRAMES_PER_READ) { nframes = CDDA_MAX_FRAMES_PER_READ; }
     var need = nframes * CDDA_FRAME_SIZE;
     if (buflen < need) {
@@ -3212,6 +3805,8 @@ pub fn classify_toc_tracks(has_audio, has_data) {
 # ---------------------------------------------------------------------------
 
 pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
+    # 2.4.1 (audit I122): a NULL media type crashed the process (strlen(0)).
+    if (media_type_cstr == 0) { return DT_UNKNOWN; }
     if (_str_eq_ci(media_type_cstr, "cd")) {
         return classify_toc_tracks(has_audio, has_data);
     }
@@ -3253,6 +3848,7 @@ pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
 # ---------------------------------------------------------------------------
 
 pub fn is_dvd_video(mount_point_cstr) {
+    if (mount_point_cstr == 0) { return 0; }   # 2.4.1 (audit I122)
     var sb1 = str_builder_new();
     str_builder_add_cstr(sb1, mount_point_cstr);
     str_builder_add_cstr(sb1, "/VIDEO_TS");
@@ -3455,16 +4051,18 @@ pub fn classify_device(event) {
         if (kernel_class != DC_UNKNOWN) { return kernel_class; }
     }
 
+    # Optical drive. 2.4.1 (audit I180): checked BEFORE the USB branch, or a
+    # USB DVD writer (ID_BUS=usb and ID_CDROM=1) was usb-storage and lost
+    # its tray-control and media-change caps.
+    if (str_eq_cstr(subsystem, "block")) {
+        var cdrom = udev_event_property(event, "ID_CDROM");
+        if (cdrom != 0) { return DC_OPTICAL; }
+    }
+
     # USB storage
     if (str_eq_cstr(bus, "usb")) {
         if (str_eq_cstr(dev_type, "disk")) { return DC_USB_STORAGE; }
         if (str_eq_cstr(dev_type, "partition")) { return DC_USB_STORAGE; }
-    }
-
-    # Optical drive
-    if (str_eq_cstr(subsystem, "block")) {
-        var cdrom = udev_event_property(event, "ID_CDROM");
-        if (cdrom != 0) { return DC_OPTICAL; }
     }
 
     # SD card
@@ -3613,8 +4211,12 @@ pub fn device_info_from_udev(event): Result {
     var size_str = udev_event_property(event, "ID_PART_ENTRY_SIZE");
     if (size_str != 0) {
         var sectors = str_to_int(size_str);
+        # 2.4.1 (audit I183): bounded before scaling; 2^54 + 1 sectors
+        # wrapped to a negative size. 2^48 sectors is 128 PiB.
         if (sectors > 0) {
-            di_set_size_bytes(info, sectors * 512);
+            if (sectors < 281474976710656) {
+                di_set_size_bytes(info, sectors * 512);
+            }
         }
     }
 
@@ -3656,7 +4258,12 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
     var attr_buf[256];
     var attr_n = file_read_all(str_cstr(path), &attr_buf, 256);
     if (attr_n <= 0) { return 0; }
-    return str_trim(str_from_buf(&attr_buf, attr_n));
+    # 2.4.1 (audit I059): a blank attribute is no value. A model of spaces
+    # trimmed to "" became the device's display name, so it showed nothing
+    # instead of falling back to the device path.
+    var v = str_trim(str_from_buf(&attr_buf, attr_n));
+    if (str_len(v) == 0) { return 0; }
+    return v;
 }
 
 # ---------------------------------------------------------------------------
@@ -3766,8 +4373,18 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i6
         di_set_mode(info, perms_mode(perms));
     }
 
-    # Check mount status
-    var mp = find_mount_point(str_cstr(dev_path));
+    # Check mount status. 2.4.1: by this entry's own device number (its
+    # `dev` attribute; this also works under a mock sysfs root), streamed
+    # from /proc/self/mountinfo. It used to read and split all of
+    # /proc/mounts once per disk and partition and keep it on the bump heap
+    # (audit I188).
+    var mp = 0;
+    var majmin = _read_sysfs_attr(sys_path, "dev");
+    if (_yk_majmin_ok(majmin)) {
+        mp = _mountinfo_scan("/proc/self/mountinfo", majmin, str_cstr(dev_path), 0);
+    } else {
+        mp = find_mount_point(str_cstr(dev_path));
+    }
     if (mp != 0) {
         di_set_mount_point(info, mp);
         di_set_state(info, DS_MOUNTED);
@@ -4200,7 +4817,11 @@ pub fn udev_monitor_stop(mon) {
 pub fn udev_monitor_close(mon) {
     udev_monitor_stop(mon);
     var fd = load64(mon);
-    sys_close(fd);
+    # 2.4.1 (audit I201): the closed number stayed in mon+0, so a second
+    # close (udev_monitor_close, then linux_dm_stop_monitor) closed whatever
+    # descriptor the process had reused that number for.
+    store64(mon, 0 - 1);
+    if (fd >= 0) { sys_close(fd); }
     return 0;
 }
 
@@ -4477,8 +5098,10 @@ pub fn linux_dm_eject(mgr, device_id): Result {
     var r_tag, r = storage_eject(str_cstr(dev_path));
     if (is_ok(r_tag) == 0) { return Err(r); }
 
-    # Update cached state
+    # Update cached state. 2.4.1 (audit I095): storage_eject unmounted it,
+    # so the cached mount point goes too; device_info_is_mounted() stayed 1.
     di_set_state(info, DS_EJECTING);
+    di_set_mount_point(info, 0);
 
     return Ok(0);
 }
@@ -4830,7 +5453,29 @@ fn _is_sysfs_path(p): i64 {
     if (load8(p + 2) != 121) { return 0; }     # 'y'
     if (load8(p + 3) != 115) { return 0; }     # 's'
     if (load8(p + 4) != 47) { return 0; }      # '/'
+    # 2.4.1 (audit I207): "/sys/devices/../../dev/null" passed the prefix
+    # test, and udevadm resolved it to the /dev node.
+    if (_yk_has_dotdot(p)) { return 0; }
     return 1;
+}
+
+# A ".." component in the cstr path p ("/../" or a trailing "/..").
+fn _yk_has_dotdot(p): bool {
+    var n = strlen(p);
+    for (var i = 0; i + 1 < n; i = i + 1) {
+        if (load8(p + i) == 46) {
+            if (load8(p + i + 1) == 46) {
+                var before = 47;
+                if (i > 0) { before = load8(p + i - 1); }
+                var after = load8(p + i + 2);
+                if (before == 47) {
+                    if (after == 47) { return true; }
+                    if (after == 0) { return true; }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 # ---------------------------------------------------------------------------
@@ -5201,12 +5846,273 @@ fn _read_at(fd, byte_offset, buf, count): i64 {
     return sys_read(fd, buf, count);
 }
 
+# Read exactly `count` bytes at `byte_offset`, looping on short reads.
+# Returns the bytes read (< count on EOF or error).
+fn _read_full_at(fd, byte_offset, buf, count): i64 {
+    var r = xlseek(fd, byte_offset, 0);
+    if (r < 0) { return 0; }
+    var got = 0;
+    var going = 1;
+    while (going == 1) {
+        if (got >= count) {
+            going = 0;
+        } else {
+            var n = sys_read(fd, buf + got, count - got);
+            if (n <= 0) { going = 0; } else { got = got + n; }
+        }
+    }
+    return got;
+}
+
+# ---------------------------------------------------------------------------
+# 2.4.1 — sector size, CRC32 and GPT integrity (audit I124 / I137 / I139)
+# ---------------------------------------------------------------------------
+
+enum PartCheck {
+    _YK_BLKSSZGET = 0x1268;               # _IO(0x12, 104), x86_64 = aarch64
+    _YK_GPT_SIG = 0x5452415020494645;     # "EFI PART", little-endian u64
+    _YK_GPT_ARRAY_MAX = 1048576;          # largest entry array read (bytes)
+    _YK_EBR_MAX_HOPS = 128;
+}
+
+# CRC32 (IEEE 802.3, reflected, as UEFI uses). Bitwise: the inputs are at
+# most a header and a 1 MiB entry array, read once per call.
+fn _yk_crc32(p, n): i64 {
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < n; i = i + 1) {
+        crc = crc ^ load8(p + i);
+        for (var k = 0; k < 8; k = k + 1) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn _pt_ssz_ok(v): bool {
+    if (v == 512) { return true; }
+    if (v == 1024) { return true; }
+    if (v == 2048) { return true; }
+    if (v == 4096) { return true; }
+    return false;
+}
+
+# The logical sector size of a block device (BLKSSZGET), or 0 when it is
+# not one or the size is outside 512..4096: a regular file's -ENOTTY, the
+# -38 stub on agnos and Windows. Partition tables count in LOGICAL sectors,
+# and a 4Kn disk's GPT header sits at byte 4096, not 512.
+fn _pt_blkssz(fd): i64 {
+    var out[8];
+    store64(&out, 0);
+    if (sys_ioctl(fd, _YK_BLKSSZGET, &out) != 0) { return 0; }
+    var v = load32(&out);
+    if (_pt_ssz_ok(v)) { return v; }
+    return 0;
+}
+
+# An image's sector size from where its GPT header is: the first of 512,
+# 1024, 2048, 4096 holding "EFI PART" with MyLBA 1. 512 when none does.
+fn _pt_gpt_probe_ssz(fd): i64 {
+    var probe[512];
+    for (var ssz = 512; ssz <= 4096; ssz = ssz * 2) {
+        if (_read_at(fd, ssz, &probe, 512) == 512) {
+            if (load64(&probe) == _YK_GPT_SIG) {
+                if (load64(&probe + 24) == 1) { return ssz; }
+            }
+        }
+    }
+    return 512;
+}
+
+# The device's last LBA in `ssz` units, or -1 when its size is unknown.
+fn _pt_last_lba(fd, ssz): i64 {
+    var size = xlseek(fd, 0, 2);   # SEEK_END: block devices and files alike
+    if (size < ssz) { return 0 - 1; }
+    return size / ssz - 1;
+}
+
+# A GPT header read from LBA `lba` into hdr (512 bytes) passes the UEFI
+# checks: all 8 signature bytes, 92 <= HeaderSize <= 512, the header CRC32
+# over HeaderSize bytes with its own field zeroed, MyLBA == lba, and
+# FirstUsable <= LastUsable <= the device's last LBA.
+fn _gpt_header_ok(hdr, lba, last_lba): bool {
+    if (load64(hdr) != _YK_GPT_SIG) { return false; }
+    var hsz = load32(hdr + 12);
+    if (hsz < 92) { return false; }
+    if (hsz > 512) { return false; }
+    var want = load32(hdr + 16);
+    store32(hdr + 16, 0);
+    var got = _yk_crc32(hdr, hsz);
+    store32(hdr + 16, want);
+    if (got != want) { return false; }
+    if (load64(hdr + 24) != lba) { return false; }
+    var first = load64(hdr + 40);
+    var last = load64(hdr + 48);
+    if (first < 0) { return false; }
+    if (last < first) { return false; }
+    if (last_lba >= 0) {
+        if (last > last_lba) { return false; }
+    }
+    return true;
+}
+
+# Read and check the GPT header at `lba` and its entry array. Ok(array)
+# (an fl_alloc buffer the caller fl_frees; 0 for an empty array), or Err:
+# PARSE for a bad header or array CRC, IO for an unreadable array.
+fn _gpt_load(fd, ssz, lba, last_lba, hdr): Result {
+    if (_read_at(fd, lba * ssz, hdr, 512) != 512) {
+        return err_parse(str_from("GPT header unreadable"));
+    }
+    if (_gpt_header_ok(hdr, lba, last_lba) == false) {
+        return err_parse(str_from("invalid GPT header (signature, size, CRC32 or LBA)"));
+    }
+    var entry_start_lba = load64(hdr + 72);
+    var num_entries = load32(hdr + 80);
+    var entry_size = load32(hdr + 84);
+    # GPT spec permits entry_size multiples of 128, but every real-world
+    # producer writes exactly 128 and the entry parser assumes it. A crafted
+    # disk with entry_size > 128 overflowed the old per-entry stack buffer
+    # (docs/audit/2026-04-19-audit.md finding HIGH-2) — reject instead.
+    if (entry_size != GPT_ENTRY_SIZE) {
+        return err_parse(str_from("GPT entry_size must be 128"));
+    }
+    # 2.4.1 (audit I131): the entry array starts at LBA 2 or later (LBA 0
+    # is the protective MBR, LBA 1 the header).
+    if (entry_start_lba < 2) {
+        return err_parse(str_from("GPT entry array starts before LBA 2"));
+    }
+    if (entry_start_lba >= GPT_MAX_LBA) {
+        return err_parse(str_from("GPT entry array LBA out of range"));
+    }
+    var bytes = num_entries * GPT_ENTRY_SIZE;
+    if (bytes > _YK_GPT_ARRAY_MAX) {
+        return err_parse(str_from("GPT entry array larger than 1 MiB"));
+    }
+    if (bytes == 0) {
+        if (load32(hdr + 88) != _yk_crc32(hdr, 0)) {
+            return err_parse(str_from("GPT entry array CRC32 mismatch"));
+        }
+        return Ok(0);
+    }
+    var arr = fl_alloc(bytes);
+    if (arr == 0) { return err_io(str_from("GPT entry array: out of memory")); }
+    if (_read_full_at(fd, entry_start_lba * ssz, arr, bytes) < bytes) {
+        fl_free(arr);
+        return err_io(str_from("GPT entry array truncated or unreadable"));
+    }
+    if (_yk_crc32(arr, bytes) != load32(hdr + 88)) {
+        fl_free(arr);
+        return err_parse(str_from("GPT entry array CRC32 mismatch"));
+    }
+    return Ok(arr);
+}
+
+# Any of the four MBR slots marks a protective MBR (the kernel's
+# is_pmbr_valid scans all four; slot 0 alone missed hybrid layouts).
+fn _mbr_has_pmbr(sector0): bool {
+    for (var i = 0; i < 4; i = i + 1) {
+        if (load8(sector0 + MBR_PART_OFFSET + i * 16 + 4) == MBR_TYPE_GPT_PROTECTIVE) { return true; }
+    }
+    return false;
+}
+
+fn _mbr_is_extended(t): bool {
+    if (t == 0x05) { return true; }
+    if (t == 0x0F) { return true; }
+    if (t == 0x85) { return true; }
+    return false;
+}
+
+fn _vec_has_i64(v, x): bool {
+    var n = vec_len(v);
+    for (var i = 0; i < n; i = i + 1) {
+        if (vec_get(v, i) == x) { return true; }
+    }
+    return false;
+}
+
+# Logical partitions in the extended partition at ext_start (ext_count
+# sectors): each EBR holds one logical (its start relative to THIS EBR)
+# and a link to the next EBR (relative to the FIRST one). Appended with
+# Linux numbering, index 4 = sda5. 2.4.1 (audit I127): the chain was never
+# followed, so no logical partition was reported. Bounded for hostile
+# disks the way the kernel bounds it: every EBR inside the container, no
+# EBR visited twice, at most _YK_EBR_MAX_HOPS hops and GPT_MAX_ENTRIES
+# logicals.
+fn _parse_ebr_chain(fd, ext_start, ext_count, ssz, entries): i64 {
+    var ebr[512];
+    var visited = vec_new();
+    var scale = ssz / SECTOR_SIZE;
+    var link = 0;
+    var idx = MBR_MAX_PARTS;
+    var hops = 0;
+    var go = 1;
+    while (go == 1) {
+        hops = hops + 1;
+        if (hops > _YK_EBR_MAX_HOPS) { go = 0; }
+        if (link >= ext_count) { go = 0; }
+        var this_lba = ext_start + link;
+        if (go == 1) {
+            if (_vec_has_i64(visited, this_lba)) { go = 0; }
+        }
+        if (go == 1) {
+            vec_push(visited, this_lba);
+            var ok = 1;
+            if (_read_at(fd, this_lba * ssz, &ebr, 512) != 512) { ok = 0; }
+            if (ok == 1) {
+                if (load8(&ebr + MBR_SIG_OFFSET) != MBR_SIG_LO) { ok = 0; }
+                if (load8(&ebr + MBR_SIG_OFFSET + 1) != MBR_SIG_HI) { ok = 0; }
+            }
+            if (ok == 0) { go = 0; }
+            if (go == 1) {
+                var next_link = 0 - 1;
+                for (var sl = 0; sl < MBR_MAX_PARTS; sl = sl + 1) {
+                    var off = MBR_PART_OFFSET + sl * MBR_PART_ENTRY_SIZE;
+                    var t = load8(&ebr + off + 4);
+                    var rel = load32(&ebr + off + 8);
+                    var cnt = load32(&ebr + off + 12);
+                    if (t != MBR_TYPE_EMPTY) {
+                        if (_mbr_is_extended(t)) {
+                            if (next_link < 0) { next_link = rel; }
+                        } else {
+                            var inside = 1;
+                            if (cnt == 0) { inside = 0; }
+                            if (rel == 0) { inside = 0; }
+                            if (this_lba + rel + cnt > ext_start + ext_count) { inside = 0; }
+                            if (idx >= MBR_MAX_PARTS + GPT_MAX_ENTRIES) { inside = 0; }
+                            if (inside == 1) {
+                                var pe = partition_entry_new();
+                                store64(pe + PE_INDEX, idx);
+                                store64(pe + PE_TYPE_ID, t);
+                                store64(pe + PE_START_LBA, (this_lba + rel) * scale);
+                                store64(pe + PE_SIZE_SECTORS, cnt * scale);
+                                store64(pe + PE_SIZE_BYTES, cnt * ssz);
+                                if (load8(&ebr + off) == 0x80) { store64(pe + PE_BOOTABLE, 1); }
+                                store64(pe + PE_NAME, str_from(mbr_type_to_str(t)));
+                                if (t == MBR_TYPE_EFI) { store64(pe + PE_IS_EFI, 1); }
+                                vec_push(entries, pe);
+                                idx = idx + 1;
+                            }
+                        }
+                    }
+                }
+                if (next_link <= 0) { go = 0; } else { link = next_link; }
+            }
+        }
+    }
+    return 0;
+}
+
 # ---------------------------------------------------------------------------
 # Parse MBR partition table from sector 0 buffer
 # ---------------------------------------------------------------------------
 
-fn _parse_mbr_entries(buf): i64 {
+fn _parse_mbr_entries(buf, fd, ssz): i64 {
     var entries = vec_new();
+    var scale = ssz / SECTOR_SIZE;
 
     for (var i = 0; i < MBR_MAX_PARTS; i = i + 1) {
         var offset = MBR_PART_OFFSET + i * MBR_PART_ENTRY_SIZE;
@@ -5232,17 +6138,30 @@ fn _parse_mbr_entries(buf): i64 {
         (load8(buf + offset + 14) << 16) |
         (load8(buf + offset + 15) << 24);
 
+        # 2.4.1 (audit I124 / I137): LBAs count LOGICAL sectors. The entry
+        # reports them in 512-byte units, as the kernel's sysfs start / size
+        # do, so the fields mean the same on a 4Kn disk; size_bytes is exact.
         var pe = partition_entry_new();
         store64(pe + PE_INDEX, i);
         store64(pe + PE_TYPE_ID, type_id);
-        store64(pe + PE_START_LBA, lba_start);
-        store64(pe + PE_SIZE_SECTORS, sector_count);
-        store64(pe + PE_SIZE_BYTES, sector_count * SECTOR_SIZE);
+        store64(pe + PE_START_LBA, lba_start * scale);
+        store64(pe + PE_SIZE_SECTORS, sector_count * scale);
+        store64(pe + PE_SIZE_BYTES, sector_count * ssz);
         if (status == 0x80) { store64(pe + PE_BOOTABLE, 1); }
         store64(pe + PE_NAME, str_from(mbr_type_to_str(type_id)));
         if (type_id == MBR_TYPE_EFI) { store64(pe + PE_IS_EFI, 1); }
 
         vec_push(entries, pe);
+    }
+
+    # Logical partitions behind each extended primary (2.4.1, audit I127).
+    var nprim = vec_len(entries);
+    for (var x = 0; x < nprim; x = x + 1) {
+        var xpe = vec_get(entries, x);
+        if (_mbr_is_extended(pe_type_id(xpe))) {
+            var xoff = MBR_PART_OFFSET + pe_index(xpe) * MBR_PART_ENTRY_SIZE;
+            _parse_ebr_chain(fd, load32(buf + xoff + 8), load32(buf + xoff + 12), ssz, entries);
+        }
     }
 
     return entries;
@@ -5395,25 +6314,12 @@ fn _parse_gpt_name(buf): i64 {
 # Parse GPT partition entries
 # ---------------------------------------------------------------------------
 
-fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
+fn _parse_gpt_entries(arr, num_entries, ssz): i64 {
     var entries = vec_new();
-    var buf[128];
-
-    # entry_start_lba is read straight out of the GPT header and was used
-    # unvalidated (2.3.8). `entry_start_lba * SECTOR_SIZE` on a crafted value
-    # overflows i64 and wraps — a negative or aliased byte offset, then fed to
-    # _read_at as a seek target.
-    if (entry_start_lba <= 0) { return entries; }
-    if (entry_start_lba >= GPT_MAX_LBA) { return entries; }
-    var byte_offset = entry_start_lba * SECTOR_SIZE;
+    var scale = ssz / SECTOR_SIZE;
 
     for (var i = 0; i < num_entries; i = i + 1) {
-        var n = _read_at(fd, byte_offset + i * entry_size, &buf, entry_size);
-        # 2.4.1 (audit I131): a short read used to `break` and return the
-        # entries read so far, so an unreadable or truncated entry array
-        # came back Ok(PT_GPT) with fewer (or zero) partitions. 0 tells
-        # read_partition_table to report it.
-        if (n < entry_size) { return 0; }
+        var ent = arr + i * GPT_ENTRY_SIZE;
 
         # GPT partition entry layout (128 bytes):
         #  0-15: Partition type GUID (16 bytes)
@@ -5432,17 +6338,12 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
         # produced negative or wrapped partition sizes that flowed straight
         # into pe_size_bytes and out to callers. A u64 LBA above 2^63 also
         # reads as negative here, which the `< 0` checks catch.
-        #
-        # `keep` rather than `continue`: 2.3.5 measured a `continue` aborting a
-        # loop in src/udev.cyr after one iteration and the trigger was never
-        # isolated. A partition scan that silently stops is worse than a slow
-        # one.
         var keep = 1;
-        if (_is_zero_guid(&buf)) { keep = 0; }
+        if (_is_zero_guid(ent)) { keep = 0; }
 
-        var start_lba = load64(&buf + 32);
-        var end_lba = load64(&buf + 40);
-        var attrs = load64(&buf + 48);
+        var start_lba = load64(ent + 32);
+        var end_lba = load64(ent + 40);
+        var attrs = load64(ent + 48);
 
         if (start_lba < 0) { keep = 0; }
         if (start_lba >= GPT_MAX_LBA) { keep = 0; }
@@ -5453,29 +6354,30 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
         if (keep == 1) {
             var sector_count = end_lba - start_lba + 1;
 
+            # 2.4.1: LBAs in 512-byte units, bytes exact (see the MBR parser).
             var pe = partition_entry_new();
             store64(pe + PE_INDEX, i);
             store64(pe + PE_TYPE_ID, 0);
-            store64(pe + PE_START_LBA, start_lba);
-            store64(pe + PE_SIZE_SECTORS, sector_count);
-            store64(pe + PE_SIZE_BYTES, sector_count * SECTOR_SIZE);
+            store64(pe + PE_START_LBA, start_lba * scale);
+            store64(pe + PE_SIZE_SECTORS, sector_count * scale);
+            store64(pe + PE_SIZE_BYTES, sector_count * ssz);
 
             # GPT legacy BIOS bootable: attribute bit 2
             store64(pe + PE_BOOTABLE, (attrs >> 2) & 1);
 
             # Name
-            var name = _parse_gpt_name(&buf + 56);
+            var name = _parse_gpt_name(ent + 56);
             if (str_len(name) == 0) {
-                name = _gpt_type_guid_to_str(&buf);
+                name = _gpt_type_guid_to_str(ent);
             }
             store64(pe + PE_NAME, name);
 
             # Type GUID
-            store64(pe + PE_TYPE_GUID_HI, load64(&buf));
-            store64(pe + PE_TYPE_GUID_LO, load64(&buf + 8));
+            store64(pe + PE_TYPE_GUID_HI, load64(ent));
+            store64(pe + PE_TYPE_GUID_LO, load64(ent + 8));
 
             # EFI detection
-            store64(pe + PE_IS_EFI, _is_efi_type_guid(&buf));
+            store64(pe + PE_IS_EFI, _is_efi_type_guid(ent));
 
             vec_push(entries, pe);
         }
@@ -5538,89 +6440,58 @@ pub fn read_partition_table(dev_path_cstr): Result {
         return Ok(partition_table_new(PT_NONE, vec_new(), 0));
     }
 
-    # Check if this is a GPT protective MBR
-    var mbr_type0 = load8(&sector0 + MBR_PART_OFFSET + 4);
-    if (mbr_type0 == MBR_TYPE_GPT_PROTECTIVE) {
-        # Read GPT header at LBA 1
+    # 2.4.1: the logical sector size, from the device (BLKSSZGET); an image
+    # is probed for its GPT header below. 0 = not known yet.
+    var ssz = _pt_blkssz(fd);
+
+    # A protective MBR in any slot means GPT (2.4.1, audit I139).
+    if (_mbr_has_pmbr(&sector0)) {
+        if (ssz == 0) { ssz = _pt_gpt_probe_ssz(fd); }
+        var last_lba = _pt_last_lba(fd, ssz);
+
+        # 2.4.1 (audit I139): the header and the entry array are checked
+        # the way the kernel's efi.c checks them, and the backup header at
+        # the device's last LBA is used when the primary fails. Before,
+        # two of the eight signature bytes were compared and nothing else:
+        # no CRC32, no HeaderSize / MyLBA / usable-range check.
         var gpt_hdr[512];
-        n = _read_sector(fd, GPT_HEADER_LBA, &gpt_hdr);
-        if (n < SECTOR_SIZE) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_io(str_from("failed to read GPT header"));
+        var arr_tag, arr = _gpt_load(fd, ssz, GPT_HEADER_LBA, last_lba, &gpt_hdr);
+        if (is_ok(arr_tag) == 0) {
+            var primary_err = arr;
+            var used_backup = 0;
+            if (last_lba > GPT_HEADER_LBA) {
+                var b_tag, b = _gpt_load(fd, ssz, last_lba, last_lba, &gpt_hdr);
+                if (is_ok(b_tag)) {
+                    arr_tag = b_tag;
+                    arr = b;
+                    used_backup = 1;
+                    sakshi_warn("read_pt: primary GPT invalid, using the backup", 46);
+                }
+            }
+            if (used_backup == 0) {
+                sys_close(fd);
+                sakshi_span_exit();
+                return Err(primary_err);
+            }
         }
 
-        # GPT header layout:
-        #  0-7: Signature "EFI PART" (45 46 49 20 50 41 52 54)
-        #  8-11: Revision (usually 00 00 01 00)
-        # 12-15: Header size (usually 92)
-        # 16-19: CRC32 of header
-        # 20-23: Reserved
-        # 24-31: My LBA
-        # 32-39: Alternate LBA
-        # 40-47: First usable LBA
-        # 48-55: Last usable LBA
-        # 56-71: Disk GUID (16 bytes)
-        # 72-79: Partition entry start LBA
-        # 80-83: Number of partition entries
-        # 84-87: Size of partition entry
-        # 88-91: CRC32 of partition entries
-
-        # Validate signature: "EFI PART"
-        if (load8(&gpt_hdr) != 0x45) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("invalid GPT signature"));
-        }
-        if (load8(&gpt_hdr + 1) != 0x46) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("invalid GPT signature"));
-        }
-
-        var entry_start_lba = load64(&gpt_hdr + 72);
         var num_entries = load32(&gpt_hdr + 80);
-        var entry_size = load32(&gpt_hdr + 84);
-        # GPT spec permits entry_size multiples of 128, but every real-world
-        # producer writes exactly 128 and our stack buffer in
-        # _parse_gpt_entries is sized for 128. A crafted disk with
-        # entry_size > 128 would overflow that buffer (see
-        # docs/audit/2026-04-19-audit.md finding HIGH-2) — reject instead.
-        if (entry_size != GPT_ENTRY_SIZE) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry_size must be 128"));
-        }
         if (num_entries > GPT_MAX_ENTRIES) { num_entries = GPT_MAX_ENTRIES; }
-
-        # 2.4.1 (audit I131): the entry array starts at LBA 2 or later (LBA 0
-        # is the protective MBR, LBA 1 the header). An out-of-range start
-        # was returned as Ok(PT_GPT) with no partitions; it is a parse error.
-        if (entry_start_lba < 2) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry array starts before LBA 2"));
-        }
-        if (entry_start_lba >= GPT_MAX_LBA) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_parse(str_from("GPT entry array LBA out of range"));
-        }
 
         # Disk GUID
         var disk_guid = _format_guid(&gpt_hdr + 56);
 
-        var entries = _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size);
-        if (entries == 0) {
-            sys_close(fd);
-            sakshi_span_exit();
-            return err_io(str_from("GPT entry array truncated or unreadable"));
+        var entries = vec_new();
+        if (arr != 0) {
+            entries = _parse_gpt_entries(arr, num_entries, ssz);
+            fl_free(arr);
         }
 
         sys_close(fd);
         sakshi_span_exit();
         return Ok(partition_table_new(PT_GPT, entries, disk_guid));
     }
+    if (ssz == 0) { ssz = SECTOR_SIZE; }
 
     # 2.4.1 (audit I129 / I136): a filesystem boot sector (a whole-device
     # FAT / exFAT / NTFS volume) also ends in 0x55AA, and its boot code
@@ -5641,7 +6512,7 @@ pub fn read_partition_table(dev_path_cstr): Result {
     }
 
     # Plain MBR
-    var entries = _parse_mbr_entries(&sector0);
+    var entries = _parse_mbr_entries(&sector0, fd, ssz);
     sys_close(fd);
     sakshi_span_exit();
     return Ok(partition_table_new(PT_MBR, entries, 0));
@@ -5686,6 +6557,11 @@ pub fn has_efi_partition(pt) {
 
 # Read partition table from sysfs device name (e.g. "sda", "nvme0n1")
 pub fn read_partition_table_by_name(dev_name): Result {
+    # 2.4.1 (audit I141): the name was joined onto "/dev/" unchecked, so
+    # "../etc/passwd" or "a/b" escaped /dev. Kernel block names only.
+    if (_blk_name_ok(dev_name) == false) {
+        return err_parse(str_from("not a block device name"));
+    }
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "/dev/");
     str_builder_add_str(sb, dev_name);
@@ -6704,6 +7580,17 @@ pub fn network_mount(share, mount_point_cstr): Result {
         sakshi_span_exit();
         return err_mount_failed(source, str_from("unsupported network filesystem type"));
     }
+    # 2.4.1 (audit I109): a port outside 1..65535 was truncated by cifs.
+    var nport = ns_port(share);
+    if (nport != 0) {
+        var port_ok = 1;
+        if (nport < 1) { port_ok = 0; }
+        if (nport > 65535) { port_ok = 0; }
+        if (port_ok == 0) {
+            sakshi_span_exit();
+            return err_mount_failed(source, str_from("port outside 1..65535"));
+        }
+    }
     # yukti has no resolver (network_probe_host's rule since 2.3.5). NFS
     # needs an IPv4 literal: an unbracketed IPv6 source mis-parses at the
     # first ':'. SMB also takes an IPv6 literal, which the kernel parses
@@ -6727,7 +7614,11 @@ pub fn network_mount(share, mount_point_cstr): Result {
 
     # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
     # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
-    xmkdir(mount_point_cstr, 493);
+    # 2.4.1 (audit I102): remembered, so a failed mount removes it again.
+    var mp_created = false;
+    if (_yk_path_exists(mount_point_cstr) == false) {
+        if (xmkdir(mount_point_cstr, 493) == 0) { mp_created = true; }
+    }
 
     # TOCTOU guard: storage_mount's lstat check, shared (2.3.16). Before it,
     # a symlinked target was followed by mount(2).
@@ -6744,24 +7635,16 @@ pub fn network_mount(share, mount_point_cstr): Result {
 
     if (r < 0) {
         var errno = 0 - r;
+        if (mp_created) { xrmdir(mount_point_cstr); }
         sakshi_span_exit();
         return map_errno_to_err(errno, "network mount", source);
     }
 
     sakshi_span_exit();
 
-    # Build a DeviceInfo for the network mount
+    # 2.4.1 (audit I103): a DeviceInfo was built here and never returned,
+    # stored or freed — 200 B retained per successful mount.
     var id = device_id_new(source);
-    var info = device_info_new(id, source, DC_NETWORK);
-    di_set_state(info, DS_MOUNTED);
-    di_set_mount_point(info, str_from(mount_point_cstr));
-    if (fs_type == NET_FS_SMB) {
-        di_set_fs_type(info, str_from("cifs"));
-    } elif (fs_type == NET_FS_NFS4) {
-        di_set_fs_type(info, str_from("nfs4"));
-    } else {
-        di_set_fs_type(info, str_from("nfs"));
-    }
 
     var mr = mount_result_new(id, source, str_from(mount_point_cstr),
       filesystem_from_str(kernel_type), 0);
@@ -6787,10 +7670,10 @@ pub fn network_list_mounted() {
     # here because that fix was inline rather than shared. On a container /
     # btrfs / snap-heavy host /proc/mounts clears 8 KB easily and every
     # network share past the cut vanished from the returned list, so an
-    # already-mounted share read as not-mounted. Now shares the bounded,
-    # truncation-reporting reader (2.3.4 audit).
-    var table = read_procfs_text("/proc/mounts", PROC_READ_CAP);
-    return _network_shares_from(table);
+    # already-mounted share read as not-mounted. 2.3.4 moved it to the
+    # shared 1 MiB reader; 2.4.1 streams the table with no cap and
+    # allocates only for a network share (audit I104 / I155).
+    return _mount_stream("/proc/mounts", 2, 0, 0, 1);
 }
 
 # The parse half of network_list_mounted, split out in 2.4.1 so it can be
@@ -6798,69 +7681,82 @@ pub fn network_list_mounted() {
 # I105 / I106): the source field is octal-unescaped first, as find_mount_in
 # does, so an SMB share named "My Share" no longer comes back as
 # "My\040Share"; the kernel's "smb3" fstype is SMB too; '#' lines are
-# skipped. No `continue` in this loop (see enumerate_devices, 2.3.5).
+# skipped. Lines are matched in place by _network_share_line, the same
+# parser network_list_mounted streams /proc/mounts through.
 fn _network_shares_from(table): i64 {
     var shares = vec_new();
     if (table == 0) { return shares; }
-    var lines = str_split(table, 10);
-    var nlines = vec_len(lines);
-
-    for (var i = 0; i < nlines; i = i + 1) {
-        var line = str_trim(vec_get(lines, i));
-        var fields = 0;
-        if (str_len(line) > 0) {
-            if (_yk_starts_with_cstr(line, "#") == false) {
-                fields = str_split(line, 32);
+    var d = str_data(table);
+    var n = str_len(table);
+    var start = 0;
+    for (var i = 0; i <= n; i = i + 1) {
+        var eol = 0;
+        if (i == n) { eol = 1; } else { if (load8(d + i) == 10) { eol = 1; } }
+        if (eol == 1) {
+            if (i > start) {
+                var share = _network_share_line(d + start, i - start);
+                if (share != 0) { vec_push(shares, share); }
             }
+            start = i + 1;
         }
+    }
+    return shares;
+}
 
-        # Check for network filesystem types
-        var fs = 0 - 1;
-        if (fields != 0) {
-            if (vec_len(fields) >= 3) {
-                var fstype = vec_get(fields, 2);
-                if (str_eq_cstr(fstype, "cifs")) { fs = NET_FS_SMB; }
-                elif (str_eq_cstr(fstype, "smb3")) { fs = NET_FS_SMB; }
-                elif (str_eq_cstr(fstype, "nfs")) { fs = NET_FS_NFS; }
-                elif (str_eq_cstr(fstype, "nfs4")) { fs = NET_FS_NFS4; }
-            }
-        }
+# One /proc/mounts line: a NetworkShare for a cifs / smb3 / nfs / nfs4
+# mount, else 0. Nothing is allocated for any other line (2.4.1, audit
+# I104: network_list_mounted kept ~19 KB per call, ~7x /proc/mounts).
+fn _network_share_line(p, len): i64 {
+    var i = _yk_skip_blanks(p, 0, len);
+    if (i >= len) { return 0; }
+    if (load8(p + i) == 35) { return 0; }
+    var s0 = i;
+    i = _yk_field_end(p, i, len);
+    var e0 = i;
+    i = _yk_skip_blanks(p, i, len);
+    i = _yk_field_end(p, i, len);           # the mount point
+    i = _yk_skip_blanks(p, i, len);
+    var s2 = i;
+    i = _yk_field_end(p, i, len);
+    var e2 = i;
+    if (e2 == s2) { return 0; }
 
-        if (fs >= 0) {
-            var raw = vec_get(fields, 0);
-            var device = unescape_mount_path(str_data(raw), str_len(raw));
+    # Check for network filesystem types
+    var fs = 0 - 1;
+    if (_yk_bytes_eq_cstr(p + s2, e2 - s2, "cifs")) { fs = NET_FS_SMB; }
+    elif (_yk_bytes_eq_cstr(p + s2, e2 - s2, "smb3")) { fs = NET_FS_SMB; }
+    elif (_yk_bytes_eq_cstr(p + s2, e2 - s2, "nfs")) { fs = NET_FS_NFS; }
+    elif (_yk_bytes_eq_cstr(p + s2, e2 - s2, "nfs4")) { fs = NET_FS_NFS4; }
+    if (fs < 0) { return 0; }
 
-            # Parse source: //host/path (SMB) or host:/path (NFS)
-            var host = str_from("");
-            var path = str_from("");
+    var device = unescape_mount_path(p + s0, e0 - s0);
 
-            if (fs == NET_FS_SMB) {
-                # //host/share → strip //, split on first /
-                if (_yk_starts_with_cstr(device, "//")) {
-                    var rest = str_substr(device, 2, str_len(device));
-                    var slash = str_index_of(rest, 47);
-                    if (slash >= 0) {
-                        host = str_substr(rest, 0, slash);
-                        path = str_substr(rest, slash, str_len(rest));
-                    } else {
-                        host = rest;
-                    }
-                }
+    # Parse source: //host/path (SMB) or host:/path (NFS)
+    var host = str_from("");
+    var path = str_from("");
+
+    if (fs == NET_FS_SMB) {
+        # //host/share → strip //, split on first /
+        if (_yk_starts_with_cstr(device, "//")) {
+            var rest = str_substr(device, 2, str_len(device));
+            var slash = str_index_of(rest, 47);
+            if (slash >= 0) {
+                host = str_substr(rest, 0, slash);
+                path = str_substr(rest, slash, str_len(rest));
             } else {
-                # host:/path → split on :
-                var colon = str_index_of(device, 58);
-                if (colon >= 0) {
-                    host = str_substr(device, 0, colon);
-                    path = str_substr(device, colon + 1, str_len(device));
-                }
+                host = rest;
             }
-
-            var share = network_share_new(host, path, fs);
-            vec_push(shares, share);
+        }
+    } else {
+        # host:/path → split on :
+        var colon = str_index_of(device, 58);
+        if (colon >= 0) {
+            host = str_substr(device, 0, colon);
+            path = str_substr(device, colon + 1, str_len(device));
         }
     }
 
-    return shares;
+    return network_share_new(host, path, fs);
 }
 
 # ---------------------------------------------------------------------------
@@ -7202,10 +8098,14 @@ pub fn enumerate_gpus_sysfs(sysfs_root) {
         # Ensure no more chars after digit(s) — reject "card0-DP-1"
         var j = 5;
         var valid = 1;
-        while (load8(name_cstr + j) != 0) {
+        # 2.4.1 (audit I087): this set j = 100 to leave the loop, so the next
+        # test read the byte at offset 101, past the end of the name.
+        var scanning = 1;
+        while (scanning == 1) {
             var ch = load8(name_cstr + j);
-            if (ch < 0x30) { valid = 0; j = 100; }
-            elif (ch > 0x39) { valid = 0; j = 100; }
+            if (ch == 0) { scanning = 0; }
+            elif (ch < 0x30) { valid = 0; scanning = 0; }
+            elif (ch > 0x39) { valid = 0; scanning = 0; }
             j = j + 1;
         }
         if (valid == 0) { continue; }
@@ -7478,6 +8378,10 @@ fn _audio_parse_pcm_name(name_cstr): i64 {
     # Trailing must be NUL
     if (load8(name_cstr + i + 1) != 0) { return 0 - 1; }
 
+    # 2.4.1 (audit I046): three digits allow 999, but card and device are
+    # packed into 8-bit fields, so pcmC0D256p decoded as device 0.
+    if (card > 255) { return 0 - 1; }
+    if (device > 255) { return 0 - 1; }
     return (card * 65536) + (device * 256) + direction;
 }
 

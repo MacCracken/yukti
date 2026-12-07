@@ -246,12 +246,15 @@ pub fn toc_total_audio_duration_x100(toc) {
 # as TRAY_FAILED; a missing node read as a generic I/O error. Linux
 # numbering, as map_errno_to_err uses.
 fn _optical_errno_err(errno, what_cstr, dev_path_cstr): Result {
-    if (errno == ENOMEDIUM) { return err_no_media(str_from(dev_path_cstr)); }
-    if (errno == 13) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
-    if (errno == 1) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
-    if (errno == 2) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENOENT
-    if (errno == 6) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENXIO
-    if (errno == 19) { return err_device_not_found(str_from(dev_path_cstr)); }   # ENODEV
+    # str_clone: str_from keeps the CALLER's pointer, so a path built in a
+    # reused buffer would change under the error (2.4.1, audit I112).
+    var dp = str_clone(str_from(dev_path_cstr));
+    if (errno == ENOMEDIUM) { return err_no_media(dp); }
+    if (errno == 13) { return err_permission_denied(str_from(what_cstr), dp); }
+    if (errno == 1) { return err_permission_denied(str_from(what_cstr), dp); }
+    if (errno == 2) { return err_device_not_found(dp); }    # ENOENT
+    if (errno == 6) { return err_device_not_found(dp); }    # ENXIO
+    if (errno == 19) { return err_device_not_found(dp); }   # ENODEV
     var sb = str_builder_new();
     str_builder_add_cstr(sb, what_cstr);
     str_builder_add_cstr(sb, ": errno ");
@@ -332,7 +335,9 @@ pub fn drive_status(dev_path_cstr): Result {
     if (is_ok(fd_r_tag) == 0) { return Err(fd_r); }
     var fd = fd_r;
 
-    var ret = sys_ioctl(fd, IOCTL_CDROM_DRIVE_STATUS, 0);
+    # 2.4.1 (audit I114): CDSL_CURRENT (INT_MAX), not slot 0: on a changer
+    # slot 0 reported the first slot's disc, not the loaded one.
+    var ret = sys_ioctl(fd, IOCTL_CDROM_DRIVE_STATUS, 2147483647);
     sys_close(fd);
 
     if (ret < 0) {
@@ -379,6 +384,56 @@ fn _toc_ctrl_is_data(adr_ctrl): i64 {
     var ctrl = (adr_ctrl >> 4) & 15;
     if ((ctrl & CDROM_DATA_TRACK) != 0) { return 1; }
     return 0;
+}
+
+# cdte_addr.lba is a signed int: an entry before MSF 00:02:00 (a hidden
+# pregap) is negative, and load32 zero-extends it to ~4 billion. 2.4.1
+# (audit I116).
+fn _toc_lba(raw): i64 {
+    if (raw >= 2147483648) { return raw - 4294967296; }
+    return raw;
+}
+
+# 2.4.1 (audit I118). Private names, so the stdlib-name gate stays quiet.
+enum CdSessionConst {
+    _YK_CDROMMULTISESSION = 0x5310;
+    # Blue Book (Enhanced CD): between the audio session and the data
+    # session sit the first session's lead-out (6,750 sectors), the second
+    # session's lead-in (4,500) and the data track's pregap (150).
+    _YK_CD_SESSION_GAP = 11400;
+}
+
+# Length in sectors of a track from start_lba to next_lba. On an Enhanced
+# CD (CD-Extra) the last audio track is followed by the data session, and
+# the 11,400-sector gap between the sessions is not audio: the old length
+# ran to the data track's start, so the last song came out ~152 s long and
+# read_audio_track could not rip it. With the last session's start ms_lba
+# (CDROMMULTISESSION; 0 on a single-session disc), an audio track followed
+# by a data track at or after ms_lba ends at ms_lba - 11,400 — cdparanoia's
+# rule, applied only when that point falls inside the track.
+#
+# Largest plausible track length: a full Red Book CD holds ~333k sectors
+# (~74 min at 75 frames/sec), a triple-layer BD ~50 M. 128 M sectors
+# (256 GB) is beyond any real disc; bigger values imply a crafted TOC.
+# Clamp instead of trusting the drive (audit finding LOW-2).
+fn _toc_track_length(start_lba, next_lba, this_is_data, next_is_data, ms_lba): i64 {
+    var end = next_lba;
+    if (this_is_data == 0) {
+        if (next_is_data != 0) {
+            if (ms_lba > 0) {
+                if (next_lba >= ms_lba) {
+                    var cut = ms_lba - _YK_CD_SESSION_GAP;
+                    if (cut > start_lba) {
+                        if (cut < next_lba) { end = cut; }
+                    }
+                }
+            }
+        }
+    }
+    var length = end - start_lba;
+    if (length < 0) { length = 0; }
+    if (length > 134217728) { length = 134217728; }   # 128M-sector cap
+    return length;
 }
 
 pub fn read_toc(dev_path_cstr): Result {
@@ -435,7 +490,7 @@ pub fn read_toc(dev_path_cstr): Result {
             return _optical_errno_err(0 - ret, "read TOC entry", dev_path_cstr);
         }
 
-        var lba = load32(&entry + 4);
+        var lba = _toc_lba(load32(&entry + 4));
         var adr_ctrl = load8(&entry + 1);
         vec_push(lba_vec, lba);
         vec_push(ctrl_vec, adr_ctrl);
@@ -456,8 +511,20 @@ pub fn read_toc(dev_path_cstr): Result {
         sakshi_span_exit();
         return _optical_errno_err(0 - ret, "read lead-out", dev_path_cstr);
     }
-    var leadout_lba = load32(&leadout + 4);
+    var leadout_lba = _toc_lba(load32(&leadout + 4));
     vec_push(lba_vec, leadout_lba);
+
+    # The last session's start (2.4.1, audit I118). Any failure means "no
+    # session info", never a read_toc failure: -ENOSYS without multisession
+    # support, the -38 stubs on agnos and Windows, ENOTTY on Darwin.
+    var ms[8];
+    store64(&ms, 0);
+    store8(&ms + 5, CDROM_LBA);
+    var ms_lba = 0;
+    if (sys_ioctl(fd, _YK_CDROMMULTISESSION, &ms) == 0) {
+        ms_lba = load32(&ms);
+        if (ms_lba > 134217728) { ms_lba = 0; }
+    }
 
     sys_close(fd);
 
@@ -467,17 +534,13 @@ pub fn read_toc(dev_path_cstr): Result {
     var has_data = 0;
     var num_tracks = vec_len(lba_vec) - 1;
 
-    # Largest plausible track length. A full Red Book CD holds ~333k
-    # sectors (~74 min at 75 frames/sec). Triple-layer BD holds
-    # ~50 M sectors. 128 M sectors (256 GB) is comfortably beyond the
-    # largest real disc — bigger values imply a crafted TOC.
-    # Clamp instead of trusting the drive (audit finding LOW-2).
     for (var i = 0; i < num_tracks; i = i + 1) {
         var start_lba = vec_get(lba_vec, i);
         var next_lba = vec_get(lba_vec, i + 1);
-        var length = next_lba - start_lba;
-        if (length < 0) { length = 0; }
-        if (length > 134217728) { length = 134217728; }   # 128M-sector cap
+        var next_is_data = 0;
+        if (i + 1 < num_tracks) { next_is_data = _toc_ctrl_is_data(vec_get(ctrl_vec, i + 1)); }
+        var length = _toc_track_length(start_lba, next_lba,
+          _toc_ctrl_is_data(vec_get(ctrl_vec, i)), next_is_data, ms_lba);
 
         var adr_ctrl = vec_get(ctrl_vec, i);
         var is_data_track = _toc_ctrl_is_data(adr_ctrl);
@@ -536,6 +599,10 @@ pub fn read_toc(dev_path_cstr): Result {
 
 pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Result {
     if (nframes <= 0) { return err_tray_failed(str_from("nframes must be > 0")); }
+    # 2.4.1 (audit I120): the request carries a 32-bit LBA; 2^32 + 16 read
+    # LBA 16 and returned Ok.
+    if (start_lba < 0) { return err_tray_failed(str_from("read_audio_sectors: negative LBA")); }
+    if (start_lba > 2147483647) { return err_tray_failed(str_from("read_audio_sectors: LBA out of range")); }
     if (nframes > CDDA_MAX_FRAMES_PER_READ) { nframes = CDDA_MAX_FRAMES_PER_READ; }
     var need = nframes * CDDA_FRAME_SIZE;
     if (buflen < need) {
@@ -619,6 +686,8 @@ pub fn classify_toc_tracks(has_audio, has_data) {
 # ---------------------------------------------------------------------------
 
 pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
+    # 2.4.1 (audit I122): a NULL media type crashed the process (strlen(0)).
+    if (media_type_cstr == 0) { return DT_UNKNOWN; }
     if (_str_eq_ci(media_type_cstr, "cd")) {
         return classify_toc_tracks(has_audio, has_data);
     }
@@ -660,6 +729,7 @@ pub fn detect_disc_type(media_type_cstr, has_audio, has_data) {
 # ---------------------------------------------------------------------------
 
 pub fn is_dvd_video(mount_point_cstr) {
+    if (mount_point_cstr == 0) { return 0; }   # 2.4.1 (audit I122)
     var sb1 = str_builder_new();
     str_builder_add_cstr(sb1, mount_point_cstr);
     str_builder_add_cstr(sb1, "/VIDEO_TS");

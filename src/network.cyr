@@ -170,6 +170,31 @@ fn _smb_credentials_refusal(share): i64 {
 
 # 0 when a credential is refused (see _smb_credentials_refusal) — never a
 # list a credential has rewritten.
+# The share's host as an IPv4 address (first octet in the low byte), or -1.
+# The whole Str must parse: str_cstr stops at an embedded NUL, so a host of
+# "10.0.0.1\0x" would otherwise pass as 10.0.0.1 while the mount source
+# carried all of it.
+fn _share_ipv4(share): i64 {
+    var host = ns_host(share);
+    if (host == 0) { return 0 - 1; }
+    var host_cstr = str_cstr(host);
+    if (strlen(host_cstr) != str_len(host)) { return 0 - 1; }
+    return _parse_dotted_quad(host_cstr);
+}
+
+# a.b.c.d from _parse_dotted_quad's integer. Rendered from the parsed value,
+# never the caller's text, so no caller byte reaches the option list.
+fn _add_ipv4(sb, ip): i64 {
+    str_builder_add_int(sb, ip & 255);
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_int(sb, (ip >> 8) & 255);
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_int(sb, (ip >> 16) & 255);
+    str_builder_add_cstr(sb, ".");
+    str_builder_add_int(sb, (ip >> 24) & 255);
+    return 0;
+}
+
 fn _build_smb_options(share): i64 {
     if (_smb_credentials_refusal(share) != 0) { return 0; }
     var sb = str_builder_new();
@@ -187,6 +212,13 @@ fn _build_smb_options(share): i64 {
         str_builder_add_cstr(sb, "guest");
     }
 
+    # 2.4.1 (audit I101): the server address, as mount.cifs passes it.
+    var smb_ip = _share_ipv4(share);
+    if (smb_ip >= 0) {
+        str_builder_add_cstr(sb, ",ip=");
+        _add_ipv4(sb, smb_ip);
+    }
+
     var port = ns_port(share);
     if (port != 0) {
         if (port != 445) {
@@ -200,7 +232,18 @@ fn _build_smb_options(share): i64 {
 
 fn _build_nfs_options(share): i64 {
     var sb = str_builder_new();
+    # nolock: without mount.nfs, rpc.statd may not be running, and NFSv3 NLM
+    # locks would then fail; with it they stay client-local. nfs4 ignores it.
     str_builder_add_cstr(sb, "nolock");
+
+    # 2.4.1 (audit I101): the kernel NFS client does not resolve the source
+    # host; mount.nfs passes the server as addr=. Without it every NFS and
+    # NFS4 mount failed with EINVAL, IP literal or not.
+    var nfs_ip = _share_ipv4(share);
+    if (nfs_ip >= 0) {
+        str_builder_add_cstr(sb, ",addr=");
+        _add_ipv4(sb, nfs_ip);
+    }
 
     var port = ns_port(share);
     if (port != 0) {
@@ -217,7 +260,7 @@ fn _build_nfs_options(share): i64 {
 # Mount a network share
 # ---------------------------------------------------------------------------
 
-pub fn network_mount(share, mount_point_cstr) {
+pub fn network_mount(share, mount_point_cstr): Result {
     sakshi_span_enter("net_mount", 9);
 
     var source = network_mount_source(share);
@@ -246,6 +289,37 @@ pub fn network_mount(share, mount_point_cstr) {
         options = _build_nfs_options(share);
     }
     var options_cstr = str_cstr(options);
+
+    # 2.4.1 (audit I101). Refused here, before the mount-point directory is
+    # created, instead of failing late in mount(2) and leaving it behind.
+    var known_fs = 0;
+    if (fs_type == NET_FS_SMB) { known_fs = 1; }
+    if (fs_type == NET_FS_NFS) { known_fs = 1; }
+    if (fs_type == NET_FS_NFS4) { known_fs = 1; }
+    if (known_fs == 0) {
+        sakshi_span_exit();
+        return err_mount_failed(source, str_from("unsupported network filesystem type"));
+    }
+    # yukti has no resolver (network_probe_host's rule since 2.3.5). NFS
+    # needs an IPv4 literal: an unbracketed IPv6 source mis-parses at the
+    # first ':'. SMB also takes an IPv6 literal, which the kernel parses
+    # itself (in6_pton), so only a host name is refused there.
+    if (_share_ipv4(share) < 0) {
+        var host_ok = 0;
+        if (fs_type == NET_FS_SMB) {
+            var smb_host = ns_host(share);
+            if (smb_host != 0) {
+                if (str_contains_cstr(smb_host, ":")) { host_ok = 1; }
+            }
+        }
+        if (host_ok == 0) {
+            var hb = str_builder_new();
+            str_builder_add_cstr(hb, "host must be an IP literal (yukti has no resolver): ");
+            if (ns_host(share) != 0) { str_builder_add_str(hb, ns_host(share)); }
+            sakshi_span_exit();
+            return err_mount_failed(source, str_builder_build(hb));
+        }
+    }
 
     # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
     # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
@@ -294,7 +368,7 @@ pub fn network_mount(share, mount_point_cstr) {
 # Unmount a network share (delegates to storage_unmount)
 # ---------------------------------------------------------------------------
 
-pub fn network_unmount(mount_point_cstr) {
+pub fn network_unmount(mount_point_cstr): Result {
     return storage_unmount(mount_point_cstr);
 }
 
@@ -312,29 +386,46 @@ pub fn network_list_mounted() {
     # already-mounted share read as not-mounted. Now shares the bounded,
     # truncation-reporting reader (2.3.4 audit).
     var table = read_procfs_text("/proc/mounts", PROC_READ_CAP);
-    if (table == 0) { return vec_new(); }
-    var lines = str_split(table, 10);
+    return _network_shares_from(table);
+}
+
+# The parse half of network_list_mounted, split out in 2.4.1 so it can be
+# tested on a fixed table (the find_mount_in seam shape). 2.4.1 (audit
+# I105 / I106): the source field is octal-unescaped first, as find_mount_in
+# does, so an SMB share named "My Share" no longer comes back as
+# "My\040Share"; the kernel's "smb3" fstype is SMB too; '#' lines are
+# skipped. No `continue` in this loop (see enumerate_devices, 2.3.5).
+fn _network_shares_from(table): i64 {
     var shares = vec_new();
+    if (table == 0) { return shares; }
+    var lines = str_split(table, 10);
     var nlines = vec_len(lines);
 
     for (var i = 0; i < nlines; i = i + 1) {
         var line = str_trim(vec_get(lines, i));
-        if (str_len(line) == 0) { continue; }
-
-        var fields = str_split(line, 32);
-        if (vec_len(fields) < 3) { continue; }
-
-        var device = vec_get(fields, 0);
-        var mountpoint = vec_get(fields, 1);
-        var fstype = vec_get(fields, 2);
+        var fields = 0;
+        if (str_len(line) > 0) {
+            if (_yk_starts_with_cstr(line, "#") == false) {
+                fields = str_split(line, 32);
+            }
+        }
 
         # Check for network filesystem types
         var fs = 0 - 1;
-        if (str_eq_cstr(fstype, "cifs")) { fs = NET_FS_SMB; }
-        elif (str_eq_cstr(fstype, "nfs")) { fs = NET_FS_NFS; }
-        elif (str_eq_cstr(fstype, "nfs4")) { fs = NET_FS_NFS4; }
+        if (fields != 0) {
+            if (vec_len(fields) >= 3) {
+                var fstype = vec_get(fields, 2);
+                if (str_eq_cstr(fstype, "cifs")) { fs = NET_FS_SMB; }
+                elif (str_eq_cstr(fstype, "smb3")) { fs = NET_FS_SMB; }
+                elif (str_eq_cstr(fstype, "nfs")) { fs = NET_FS_NFS; }
+                elif (str_eq_cstr(fstype, "nfs4")) { fs = NET_FS_NFS4; }
+            }
+        }
 
         if (fs >= 0) {
+            var raw = vec_get(fields, 0);
+            var device = unescape_mount_path(str_data(raw), str_len(raw));
+
             # Parse source: //host/path (SMB) or host:/path (NFS)
             var host = str_from("");
             var path = str_from("");
@@ -434,17 +525,10 @@ fn _parse_dotted_quad(host_cstr): i64 {
 }
 
 pub fn network_probe_host(host_cstr, port) {
-    # Create TCP socket: AF_INET = 2, SOCK_STREAM = 1
-    var fd = _yk_socket(2, 1, 0);
-    if (fd < 0) { return 0; }
-
-    # Build sockaddr_in
-    var addr[16];
-    store16(&addr, 2);
-
-    # Port in network byte order (big-endian)
-    store8(&addr + 2, (port >> 8) & 0xFF);
-    store8(&addr + 3, port & 0xFF);
+    # 2.4.1 (audit I110): the arguments are checked before socket(), so a
+    # bad port or host costs no descriptor.
+    if (port < 1) { return 0; }
+    if (port > 65535) { return 0; }
 
     # Parse the host as a strict dotted quad.
     #
@@ -461,18 +545,52 @@ pub fn network_probe_host(host_cstr, port) {
     # than probing a different machine. Name resolution is not in scope —
     # yukti has no resolver and inventing one here would be new surface.
     var ip = _parse_dotted_quad(host_cstr);
-    if (ip < 0) {
+    if (ip < 0) { return 0; }
+
+    # Create TCP socket: AF_INET = 2, SOCK_STREAM = 1
+    var fd = _yk_socket(2, 1, 0);
+    if (fd < 0) { return 0; }
+    sys_fcntl(fd, 2, 1);   # F_SETFD, FD_CLOEXEC: no leak into a child
+
+    # Build sockaddr_in
+    var addr[16];
+    store16(&addr, 2);
+
+    # Port in network byte order (big-endian)
+    store8(&addr + 2, (port >> 8) & 0xFF);
+    store8(&addr + 3, port & 0xFF);
+    store32(&addr + 4, ip);
+
+    # 2.4.1 (audit I110): the connect was blocking, so a host that drops
+    # SYNs held the caller ~133-136 s (the kernel's SYN retries), not the
+    # documented ~2 s. Connect non-blocking and wait at most
+    # _YK_PROBE_TIMEOUT_MS for writability; the host is reachable only when
+    # the connect completed (getpeername succeeds). A refused connect wakes
+    # the wait at once and fails getpeername, so it stays fast.
+    if (fd_set_nonblocking(fd) < 0) {
         sys_close(fd);
         return 0;
     }
-    store32(&addr + 4, ip);
-
-    # Non-blocking connect would be better, but simple blocking test works
     var r = _yk_connect(fd, &addr, 16);
+    var up = 0;
+    if (r == 0) {
+        up = 1;
+    } else {
+        var w = fd_wait_ready(fd, 1, _YK_PROBE_TIMEOUT_MS);
+        if (w == 0 - 4) { w = fd_wait_ready(fd, 1, _YK_PROBE_TIMEOUT_MS); }   # EINTR
+        if (w == 1) {
+            var peer[16];
+            var peer_len[4];
+            store32(&peer_len, 16);
+            if (sys_getpeername(fd, &peer, &peer_len) == 0) { up = 1; }
+        }
+    }
     sys_close(fd);
+    return up;
+}
 
-    if (r == 0) { return 1; }
-    return 0;
+enum ProbeConst {
+    _YK_PROBE_TIMEOUT_MS = 2000;
 }
 
 # ---------------------------------------------------------------------------

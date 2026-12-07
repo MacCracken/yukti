@@ -163,7 +163,7 @@ fn _is_safe_rule_token(s): i64 {
     return ok;
 }
 
-pub fn validate_rule(rule) {
+pub fn validate_rule(rule): Result {
     var name = ur_name(rule);
     if (str_len(name) == 0) {
         return err_udev(str_from("rule name cannot be empty"));
@@ -212,7 +212,7 @@ pub fn validate_rule(rule) {
 # write_rule — write rule file to rules directory
 # ---------------------------------------------------------------------------
 
-pub fn write_rule(rule, rules_dir_cstr) {
+pub fn write_rule(rule, rules_dir_cstr): Result {
     var val_r_tag, val_r = validate_rule(rule);
     if (is_ok(val_r_tag) == 0) { return Err(val_r); }
 
@@ -263,7 +263,7 @@ pub fn write_rule(rule, rules_dir_cstr) {
 # remove_rule — delete rule file
 # ---------------------------------------------------------------------------
 
-pub fn remove_rule(name, rules_dir_cstr) {
+pub fn remove_rule(name, rules_dir_cstr): Result {
     # remove_rule never called validate_rule, so the name reached xunlink
     # unchecked — "../../../etc/passwd" unlinks outside rules_dir entirely.
     if (_is_safe_rule_name(name) == 0) {
@@ -316,7 +316,7 @@ fn _is_sysfs_path(p): i64 {
 # reload_rules — udevadm control --reload-rules
 # ---------------------------------------------------------------------------
 
-pub fn reload_rules() {
+pub fn reload_rules(): Result {
     var args = vec_new();
     vec_push(args, _udevadm_path());
     vec_push(args, "control");
@@ -332,7 +332,7 @@ pub fn reload_rules() {
 # trigger_device — udevadm trigger --action=change <syspath>
 # ---------------------------------------------------------------------------
 
-pub fn trigger_device(syspath_cstr) {
+pub fn trigger_device(syspath_cstr): Result {
     if (_is_sysfs_path(syspath_cstr) == 0) {
         return err_udev(str_from("trigger_device: path must be under /sys/"));
     }
@@ -352,7 +352,7 @@ pub fn trigger_device(syspath_cstr) {
 # query_device — udevadm info --query=property --path=<syspath>
 # ---------------------------------------------------------------------------
 
-pub fn query_device(syspath_cstr) {
+pub fn query_device(syspath_cstr): Result {
     if (_is_sysfs_path(syspath_cstr) == 0) {
         return err_udev(str_from("query_device: path must be under /sys/"));
     }

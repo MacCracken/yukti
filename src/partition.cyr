@@ -385,7 +385,11 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
 
     for (var i = 0; i < num_entries; i = i + 1) {
         var n = _read_at(fd, byte_offset + i * entry_size, &buf, entry_size);
-        if (n < entry_size) { break; }
+        # 2.4.1 (audit I131): a short read used to `break` and return the
+        # entries read so far, so an unreadable or truncated entry array
+        # came back Ok(PT_GPT) with fewer (or zero) partitions. 0 tells
+        # read_partition_table to report it.
+        if (n < entry_size) { return 0; }
 
         # GPT partition entry layout (128 bytes):
         #  0-15: Partition type GUID (16 bytes)
@@ -461,10 +465,29 @@ fn _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size): i64 {
 # Opens a block device and reads its partition table (MBR or GPT)
 # ---------------------------------------------------------------------------
 
-pub fn read_partition_table(dev_path_cstr) {
+pub fn read_partition_table(dev_path_cstr): Result {
     sakshi_span_enter("read_pt", 7);
 
-    var fd = xopen(dev_path_cstr, _YK_O_RDONLY);
+    # 2.4.1 (audit I134): only a block device or a regular file (a disk
+    # image, the fuzz corpus). A FIFO at the path blocked the open forever.
+    # O_NONBLOCK as well: it changes nothing for reads from either, keeps a
+    # FIFO swapped in after the stat from blocking, and stops the cdrom
+    # driver closing an open tray on open. Windows has no xstat.
+    #ifndef CYRIUS_TARGET_WIN
+    var pt_st[STAT_BUFSZ];
+    if (xstat(dev_path_cstr, &pt_st) < 0) {
+        sakshi_span_exit();
+        return err_io(str_from(dev_path_cstr));
+    }
+    var pt_fmt = load32(&pt_st + STAT_MODE) & 61440;   # S_IFMT 0xF000
+    if (pt_fmt != 24576) {                              # S_IFBLK 0x6000
+        if (pt_fmt != 32768) {                          # S_IFREG 0x8000
+            sakshi_span_exit();
+            return err_io(str_from("partition table: not a block device or regular file"));
+        }
+    }
+    #endif
+    var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
         sakshi_span_exit();
         return err_io(str_from(dev_path_cstr));
@@ -546,14 +569,51 @@ pub fn read_partition_table(dev_path_cstr) {
         }
         if (num_entries > GPT_MAX_ENTRIES) { num_entries = GPT_MAX_ENTRIES; }
 
+        # 2.4.1 (audit I131): the entry array starts at LBA 2 or later (LBA 0
+        # is the protective MBR, LBA 1 the header). An out-of-range start
+        # was returned as Ok(PT_GPT) with no partitions; it is a parse error.
+        if (entry_start_lba < 2) {
+            sys_close(fd);
+            sakshi_span_exit();
+            return err_parse(str_from("GPT entry array starts before LBA 2"));
+        }
+        if (entry_start_lba >= GPT_MAX_LBA) {
+            sys_close(fd);
+            sakshi_span_exit();
+            return err_parse(str_from("GPT entry array LBA out of range"));
+        }
+
         # Disk GUID
         var disk_guid = _format_guid(&gpt_hdr + 56);
 
         var entries = _parse_gpt_entries(fd, entry_start_lba, num_entries, entry_size);
+        if (entries == 0) {
+            sys_close(fd);
+            sakshi_span_exit();
+            return err_io(str_from("GPT entry array truncated or unreadable"));
+        }
 
         sys_close(fd);
         sakshi_span_exit();
         return Ok(partition_table_new(PT_GPT, entries, disk_guid));
+    }
+
+    # 2.4.1 (audit I129 / I136): a filesystem boot sector (a whole-device
+    # FAT / exFAT / NTFS volume) also ends in 0x55AA, and its boot code
+    # fills bytes 446-509, so it parsed as an MBR with up to four phantom
+    # partitions of hundreds of GB. Like the kernel (block/partitions/
+    # msdos.c) and libblkid, a sector whose four boot indicators are not
+    # all 0x00 / 0x80 is not a partition table. This runs after the GPT
+    # branch: the UEFI spec says a protective MBR's indicator is ignored.
+    for (var bi = 0; bi < 4; bi = bi + 1) {
+        var boot_ind = load8(&sector0 + MBR_PART_OFFSET + bi * 16);
+        if (boot_ind != 0) {
+            if (boot_ind != 0x80) {
+                sys_close(fd);
+                sakshi_span_exit();
+                return Ok(partition_table_new(PT_NONE, vec_new(), 0));
+            }
+        }
     }
 
     # Plain MBR
@@ -601,7 +661,7 @@ pub fn has_efi_partition(pt) {
 }
 
 # Read partition table from sysfs device name (e.g. "sda", "nvme0n1")
-pub fn read_partition_table_by_name(dev_name) {
+pub fn read_partition_table_by_name(dev_name): Result {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "/dev/");
     str_builder_add_str(sb, dev_name);

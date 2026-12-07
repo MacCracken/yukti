@@ -240,17 +240,34 @@ pub fn toc_total_audio_duration_x100(toc) {
 # Helper: open optical device read-only and non-blocking
 # ---------------------------------------------------------------------------
 
-fn _open_optical_device(dev_path_cstr): i64 {
+# One classifier for every optical failure, open and ioctl alike (2.4.1,
+# audit I115). The ioctls' -ENOMEDIUM was never mapped, and the open's
+# ENOMEDIUM branch cannot fire under O_NONBLOCK, so an EMPTY drive read
+# as TRAY_FAILED; a missing node read as a generic I/O error. Linux
+# numbering, as map_errno_to_err uses.
+fn _optical_errno_err(errno, what_cstr, dev_path_cstr): Result {
+    if (errno == ENOMEDIUM) { return err_no_media(str_from(dev_path_cstr)); }
+    if (errno == 13) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
+    if (errno == 1) { return err_permission_denied(str_from(what_cstr), str_from(dev_path_cstr)); }
+    if (errno == 2) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENOENT
+    if (errno == 6) { return err_device_not_found(str_from(dev_path_cstr)); }    # ENXIO
+    if (errno == 19) { return err_device_not_found(str_from(dev_path_cstr)); }   # ENODEV
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, what_cstr);
+    str_builder_add_cstr(sb, ": errno ");
+    str_builder_add_int(sb, errno);
+    return err_tray_failed(str_builder_build(sb));
+}
+
+fn _open_optical_device(dev_path_cstr): Result {
     var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
-        var errno = 0 - fd;
-        if (errno == 13) {
-            return err_permission_denied(str_from("open"), str_from(dev_path_cstr));
-        }
-        if (errno == 1) {
-            return err_permission_denied(str_from("open"), str_from(dev_path_cstr));
-        }
-        if (errno == ENOMEDIUM) { return err_no_media(str_from(dev_path_cstr)); }
+        if (0 - fd == 13) { return _optical_errno_err(13, "open", dev_path_cstr); }
+        if (0 - fd == 1) { return _optical_errno_err(1, "open", dev_path_cstr); }
+        if (0 - fd == ENOMEDIUM) { return _optical_errno_err(ENOMEDIUM, "open", dev_path_cstr); }
+        if (0 - fd == 2) { return _optical_errno_err(2, "open", dev_path_cstr); }
+        if (0 - fd == 6) { return _optical_errno_err(6, "open", dev_path_cstr); }
+        if (0 - fd == 19) { return _optical_errno_err(19, "open", dev_path_cstr); }
         return err_io(str_from(dev_path_cstr));
     }
     return Ok(fd);
@@ -260,7 +277,7 @@ fn _open_optical_device(dev_path_cstr): i64 {
 # open_tray — eject/open optical drive tray
 # ---------------------------------------------------------------------------
 
-pub fn open_tray(dev_path_cstr) {
+pub fn open_tray(dev_path_cstr): Result {
     sakshi_span_enter("open_tray", 9);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -274,7 +291,7 @@ pub fn open_tray(dev_path_cstr) {
 
     if (ret < 0) {
         sakshi_span_exit();
-        return err_tray_failed(str_from("eject ioctl failed"));
+        return _optical_errno_err(0 - ret, "eject ioctl", dev_path_cstr);
     }
 
     sakshi_span_exit();
@@ -285,7 +302,7 @@ pub fn open_tray(dev_path_cstr) {
 # close_tray — close optical drive tray
 # ---------------------------------------------------------------------------
 
-pub fn close_tray(dev_path_cstr) {
+pub fn close_tray(dev_path_cstr): Result {
     sakshi_span_enter("close_tray", 10);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -299,7 +316,7 @@ pub fn close_tray(dev_path_cstr) {
 
     if (ret < 0) {
         sakshi_span_exit();
-        return err_tray_failed(str_from("close tray ioctl failed"));
+        return _optical_errno_err(0 - ret, "close tray ioctl", dev_path_cstr);
     }
 
     sakshi_span_exit();
@@ -310,7 +327,7 @@ pub fn close_tray(dev_path_cstr) {
 # drive_status — query tray state
 # ---------------------------------------------------------------------------
 
-pub fn drive_status(dev_path_cstr) {
+pub fn drive_status(dev_path_cstr): Result {
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) { return Err(fd_r); }
     var fd = fd_r;
@@ -319,7 +336,7 @@ pub fn drive_status(dev_path_cstr) {
     sys_close(fd);
 
     if (ret < 0) {
-        return err_tray_failed(str_from("drive status ioctl failed"));
+        return _optical_errno_err(0 - ret, "drive status ioctl", dev_path_cstr);
     }
 
     if (ret == CDS_TRAY_OPEN) { return Ok(TS_OPEN); }
@@ -364,7 +381,7 @@ fn _toc_ctrl_is_data(adr_ctrl): i64 {
     return 0;
 }
 
-pub fn read_toc(dev_path_cstr) {
+pub fn read_toc(dev_path_cstr): Result {
     sakshi_span_enter("read_toc", 8);
     var fd_r_tag, fd_r = _open_optical_device(dev_path_cstr);
     if (is_ok(fd_r_tag) == 0) {
@@ -381,7 +398,7 @@ pub fn read_toc(dev_path_cstr) {
     if (ret < 0) {
         sys_close(fd);
         sakshi_span_exit();
-        return err_tray_failed(str_from("read TOC header failed"));
+        return _optical_errno_err(0 - ret, "read TOC header", dev_path_cstr);
     }
 
     var first = load8(&hdr);
@@ -415,7 +432,7 @@ pub fn read_toc(dev_path_cstr) {
         if (ret < 0) {
             sys_close(fd);
             sakshi_span_exit();
-            return err_tray_failed(str_from("read TOC entry failed"));
+            return _optical_errno_err(0 - ret, "read TOC entry", dev_path_cstr);
         }
 
         var lba = load32(&entry + 4);
@@ -437,7 +454,7 @@ pub fn read_toc(dev_path_cstr) {
     if (ret < 0) {
         sys_close(fd);
         sakshi_span_exit();
-        return err_tray_failed(str_from("read lead-out failed"));
+        return _optical_errno_err(0 - ret, "read lead-out", dev_path_cstr);
     }
     var leadout_lba = load32(&leadout + 4);
     vec_push(lba_vec, leadout_lba);
@@ -517,7 +534,7 @@ pub fn read_toc(dev_path_cstr) {
 #   16..23 buf u64 (user pointer)
 # ---------------------------------------------------------------------------
 
-pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen) {
+pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen): Result {
     if (nframes <= 0) { return err_tray_failed(str_from("nframes must be > 0")); }
     if (nframes > CDDA_MAX_FRAMES_PER_READ) { nframes = CDDA_MAX_FRAMES_PER_READ; }
     var need = nframes * CDDA_FRAME_SIZE;
@@ -547,7 +564,7 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen) {
     sys_close(fd);
     if (rc < 0) {
         sakshi_span_exit();
-        return err_tray_failed(str_from("CDROMREADAUDIO ioctl failed"));
+        return _optical_errno_err(0 - rc, "CDROMREADAUDIO ioctl", dev_path_cstr);
     }
     sakshi_span_exit();
     return Ok(need);
@@ -556,7 +573,7 @@ pub fn read_audio_sectors(dev_path_cstr, start_lba, nframes, buf, buflen) {
 # Convenience: read the whole audio track described by a TocEntry
 # into `buf`. Returns Ok(bytes_read) or Err. Loops the single-ioctl
 # cap internally — a 4-minute track is ~18000 sectors ≈ 240 calls.
-pub fn read_audio_track(dev_path_cstr, entry, buf, buflen) {
+pub fn read_audio_track(dev_path_cstr, entry, buf, buflen): Result {
     if (te_track_type(entry) != TT_AUDIO) {
         return err_tray_failed(str_from("read_audio_track: not an audio track"));
     }

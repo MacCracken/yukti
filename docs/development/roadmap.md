@@ -205,6 +205,36 @@ ownership questions it deliberately did NOT settle:
       uid/gid field at all, so `query_permissions` fails closed there
       rather than fabricating 0/0.
 
+## Next patches — 2.4.x: the 2026-12-06 audit residue
+
+Deferred from 2.4.1 (`docs/audit/2026-12-06-audit.md`). Each is patch-safe
+and needs no new public surface.
+
+- [ ] **Bump-heap retention per call.** `find_mount_in` keeps ~550 B per
+      `/proc/mounts` line per lookup (I153). `enumerate_devices` re-reads
+      `/proc/mounts` once per disk and partition (I188). `network_list_mounted`
+      keeps ~19 KB per call (I104). The monitor keeps ~2 KB per uevent,
+      filtered or not (I191 / I192 / I193 / I200). Route the transient
+      parses through a scratch arena or the freelist, and measure each.
+- [ ] **Partition reading.** 4Kn logical sectors: read `BLKSSZGET` instead of
+      assuming 512 (I124 / I137). EBR logical partitions (I127). GPT header
+      and entry-array CRC32, and the header-size / MyLBA / usable-range
+      checks (I139).
+- [ ] **Optical.** CD-Extra's last audio track absorbs the 11,400-sector
+      session gap (I118).
+- [ ] **Mount table and eject.**
+      - `find_mount_in` should match major:minor, not the forgeable source
+        string (I154).
+      - A truncated `/proc/mounts` should be an error (I155).
+      - `storage_eject` deletes the whole disk after unmounting only the exact
+        node (I172), and takes the device from a by-label symlink's name
+        (I173).
+- [ ] **`filesystem_usage` in `f_frsize` units (I148 / I149)**, once the
+      stdlib names `STATFS_FRSIZE`: cyrius
+      `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`.
+- [ ] **The 186 LOW / INFO findings** in the audit's appendix: stale
+      comments and docs, gate gaps, and defence-in-depth items.
+
 ## Next minor — 2.5.0: security hardening + prepared statements
 
 (Planned as 2.4.0 until 2.4.0 became the cyrius 6.7.18 / native aarch64
@@ -216,9 +246,13 @@ surfaces (flagged at 2.1.4 ship time as the next defense-in-depth
 opportunity).
 
 - [ ] **`open_tree(2)` + `move_mount(2)` atomic mount path** —
-      closes the narrow TOCTOU window that `newfstatat` still
-      leaves open (audit MED-2). Replaces the current
-      open-then-mount sequence in `src/storage.cyr`.
+      closes the TOCTOU window that `newfstatat` still leaves open
+      (audit MED-2; 2026-12-06 measured it at 265 / 3,000, so it is not
+      narrow). **Blocked upstream**: cyrius 6.7.18 wraps none of
+      fsopen / fsconfig / fsmount / move_mount / open_tree, and the
+      raw-syscall gate allows no site (filed as cyrius
+      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). The
+      `/proc/self/fd` pin below needs no new wrapper.
 - [ ] **Landlock filesystem-access rules on mount points** —
       restricts the mount syscall's filesystem write surface
       using `lib/security.cyr` (Cyrius 5.7.35). Layered on top
@@ -243,15 +277,34 @@ opportunity).
       `device_info_is_mounted`, … — the predicate-shaped `pub fn`s) change
       their declared return type, which is a surface change, so they wait
       for this minor. The values read the same (0 / 1).
-- [ ] **Public Result-returning fns → `: Result`.** Under cyrius 6.7.18,
-      `cyrius header dist/yukti.cyr` exits 1 with 52 refusals: every
-      public fn that returns `Ok(..)` / `Err(..)` without declaring it
-      (`err_*`, `storage_mount`, `read_toc`, `device_db_open`,
-      `udev_monitor_*`, …). Callers compile and run correctly; cycc
-      already returns the pair in rax:rdx. Only the generated C header,
-      and the fn's declared type, are wrong. cyrius 6.7.12 (D23 / D37)
-      parks this as each fold's own patch. Same shape as the `: bool`
-      item: a declared-type change with the same values.
+- [ ] **Bind the udev group (2) — audit I198.** The kernel-facts
+      classifier (2.4.1) gives bus and class from the kernel group.
+      udevd's properties (filesystem label and type, model strings) need
+      group 2. That means `SO_PASSCRED` plus an `SCM_CREDENTIALS` uid-0
+      check in place of `nl_pid == 0`, and a libudev header parse (prefix
+      `libudev\0`, magic `0xfeedcafe` big-endian at +8, properties offset
+      and length at +16 / +20). The threat-model row moves with it. Keep
+      group 1 as an explicit opt-in.
+- [ ] **Enumeration reads the udev database — audit I185.** Merge
+      `/run/udev/data/b<MAJ>:<MIN>` (E: lines) into the synthetic event
+      before `device_info_from_udev`, after the kernel-facts class. A SAT
+      USB enclosure's record says `ID_BUS=ata`.
+- [ ] **Pin the mount target — audit I163.** Open the parent
+      `O_DIRECTORY`, check `/proc/self/fd/<fd>` equals the requested
+      parent, then mkdir, lstat and mount through the pin (util-linux
+      2.42.4). The audit measured the final-component swap winning 265 of
+      3,000 attempts. An ancestor symlink needs no race at all. The fd-based
+      mount API is the better end state but is not wrapped: cyrius
+      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`.
+- [ ] **Preference keys for serial-less devices — audit I075.** The
+      serial-keyed API cannot reach `_device_key`'s vendor:model rows, and
+      every serial-less device shares one preference.
+- [ ] **`LinuxDeviceManager` ownership — audit I092.** The manager caches
+      the DeviceInfo pointers `linux_dm_enumerate` returns, so a caller
+      that frees them (the 2.3.7 contract) leaves `linux_dm_get` dangling.
+- [ ] **`mount_options_set_options` setter — audit I160.** 2.4.1 honours
+      the options string at offset 16 (VFS words to `MS_*`, the rest as
+      mount data), but the only way to set it is a raw store.
 
 ## Future minor — 2.6.0: device-shape extensions
 

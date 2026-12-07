@@ -5,6 +5,161 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-06
+
+**The P(-1) repair release.** The 2026-12-06 audit (`docs/audit/2026-12-06-audit.md`)
+found three things 2.4.0 could not do at all, and all three are fixed:
+
+- classify a USB stick, an optical drive or an SD card, from hotplug or from
+  enumeration;
+- mount a pressed CD/DVD;
+- mount any NFS share.
+
+22 MEDIUM findings and part of 2 more are fixed alongside. Every fix has a
+regression test that fails on the 2.4.0 code. Public functions that return a
+`Result` now declare it, and a CI gate keeps it that way.
+
+Verification:
+
+- **Tests:** 996/996 in `yukti.tcyr` (151 new assertions), plus 15/15 in
+  `yukti_raw_include.tcyr` under `--no-deps` with no `undefined function`.
+  Also 996/996 with `CYRIUS_DCE=1`, under `qemu-aarch64`, and on the Pi 4.
+  Each fix's assertions were run against the 2.4.0 source:
+  - classification: 18 fail;
+  - partition tables: 4 fail, and the FIFO case hangs;
+  - device_db: 3 fail;
+  - JSON escaping: 3 fail.
+- **aarch64 hardware:** `scripts/retest-aarch64.sh pi` ran all six targets
+  green on the Pi 4. On that board the 2.4.0 CLI lists `/dev/mmcblk0` and both
+  partitions as `block-internal`; the 2.4.1 CLI lists them as `sd-card`.
+- **Gates:** lint, fmt, vet, the stdlib-name scan, the security scan, fuzz
+  (all 3) and `core_smoke` pass. The new header gate reports 52
+  pair-returning prototypes and 0 refusals. All 16 artifacts build with 0
+  warnings: Linux x86_64 and aarch64, agnos, Windows, both Mach-O targets,
+  the suite, the bench and the fuzz harnesses.
+- **Size** in bytes, 2.4.0 → 2.4.1, from the new code:
+
+  | Target | 2.4.0 | 2.4.1 |
+  |---|---:|---:|
+  | Linux x86_64, DCE | 119,408 | 124,208 |
+  | Linux x86_64 | 516,720 | 529,712 |
+  | Linux aarch64 | 618,912 | 619,624 |
+  | agnos, DCE | 118,976 | 123,712 |
+  | Windows | 631,296 | 643,584 |
+- **Benchmarks:** 46 benchmarks, 6 interleaved runs per side against the 2.4.0
+  binary. The geometric-mean ratio, 2.4.1 / 2.4.0, is 1.060. These ranges do
+  not overlap:
+  - Costs of the fixes:
+    - `udev/classify_usb`: 188 → 466 ns
+    - `udev/classify_dm`: 456 → 735 ns
+
+    Both come from the kernel-facts checks that now run first, once per
+    hotplug event.
+  - `serialization/device_info_json`: 1,995 → 2,624 ns, from the RFC 8259
+    escaper.
+  - `storage/validate_mount_ok` / `_deep`: +3%, from the `.` / trailing-`/`
+    checks.
+  - Not attributed: `device_id/create` 47 → 60 ns, `device_id/eq`
+    118 → 142 ns and `optical/detect_disc_type_dvd` 154 → 177 ns got slower;
+    `storage/mount_options_create` 64 → 53 ns,
+    `optical/detect_disc_type_unknown` 1,014 → 973 ns and
+    `storage/default_mount_point` 250 → 242 ns got faster. None of those
+    functions changed, so this is layout, as in 2.4.0.
+
+### Fixed
+
+- **Removable media classified as `block-internal` (audit I177 / I179 /
+  I185, HIGH).** `classify_device` read only udevd's `ID_BUS`, `ID_CDROM`
+  and `ID_DRIVE_FLASH_SD`, and neither of yukti's input paths carries them:
+  the monitor binds the kernel uevent group, and enumeration reads sysfs. So
+  every USB stick, optical drive and SD card had no removable, eject or tray
+  caps, and a monitor filtered on `DC_USB_STORAGE` dropped every event.
+  Classification now uses kernel facts first:
+  - optical: MAJOR 11 or an `sr<N>` node;
+  - SD: an `mmcblk` whose card type is `SD` (eMMC stays internal);
+  - USB: a `usb<N>` hub in the device path, which enumeration resolves through
+    `/sys/block/<dev>`.
+
+  The udev properties remain the fallback.
+- **Read-only media never mounted (I168, HIGH).** `storage_mount` retries
+  with `MS_RDONLY` on EACCES / EROFS. Auto-detect rescans the whole type list
+  read-only. `MountResult` reports the read-only state that actually mounted.
+- **NFS never mounted, and SMB failed by hostname (I101, HIGH).** NFS data
+  carries `addr=` and SMB carries `ip=`, both rendered from the parsed IPv4.
+  A host name (yukti has no resolver) or an unknown fs type is refused with
+  MOUNT_FAILED before the mount point is created.
+- **Mount options (I160 / I169 / I170).** `ro` in the options string mounted
+  read-write; now every VFS word maps to its `MS_*` bit, and filesystem
+  options go to the kernel as mount data. ext2/3/4 get `errors=remount-ro`.
+  Auto-detect stops on a real error and reports `UNSUPPORTED_FS` when no type
+  matched. `ntfs3` maps to `FS_NTFS`.
+- **Mount-point paths (I159 / I163 / I164).** `.` components and a trailing
+  `/` are refused: `/./etc` passed the system-directory denylist, and a
+  trailing slash made the symlink guard follow the target. `/run/media` is
+  created before an auto mount point.
+- **JSON injection (I067 / I068).** `device_info_to_json` escapes the label,
+  vendor, model, mount point, id and path. Plain output is byte-identical.
+- **udev (I189 / I196 / I199).**
+  - An unreadable `/sys/block` is an error, not 0 devices.
+  - Only `DISK_MEDIA_CHANGE=1` / `DISK_EJECT_REQUEST=1` change events become
+    `EK_MEDIA_CHANGED`.
+  - A netlink overrun (ENOBUFS) returns `Err(UDEV_SOCKET)`, not "no event".
+- **Partition tables (I129 / I136 / I131 / I134).**
+  - A filesystem boot sector is no longer read as an MBR with phantom
+    partitions (the kernel's boot-indicator rule).
+  - A bad or truncated GPT entry array is an error, not an empty table.
+  - Only a block device or regular file is opened, with `O_NONBLOCK`: a FIFO
+    hung the call, and the open closed an open CD tray.
+- **device_db (I071 / I080).** A reopen no longer re-runs `patra_init()`
+  over the host's patra state. `device_db_set_preference` updates in place
+  and returns patra's code on failure; DELETE-then-INSERT could lose the row.
+- **Network (I105 / I106 / I110).**
+  - `network_list_mounted` unescapes `\040` and lists `smb3`.
+  - `network_probe_host` gives up after 2 s; a SYN-dropping host held it about
+    133 s.
+- **GPU (I088).** The render node is read from `<card>/device/drm/`, not
+  computed as `renderD(128 + digit)`.
+- **Optical (I115).** An empty drive is NO_MEDIA and a missing node is
+  DEVICE_NOT_FOUND, not TRAY_FAILED / IO; the errno stays in the detail.
+- **Threads (I060).** The DeviceInfo recycle list is bypassed once a thread
+  exists. It was an unlocked global.
+
+### Added
+
+- `: Result` on the 52 public functions that return `Ok` / `Err`. A new CI
+  step runs `cyrius header dist/yukti.cyr` and fails on any refusal. All 16
+  artifacts were byte-identical before and after the annotations.
+
+### Upstream
+
+- Filed cyrius `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`.
+  The atomic mount path in the 2.5.0 plan needs it.
+- Two findings were already open upstream, so nothing was filed for them:
+  - sakshi `2026-12-06-first-event-exits-without-invariant-tsc.md`: on an x86
+    host without an invariant TSC, the first span exits the process.
+  - cyrius `2026-11-03-statfs-names-no-inode-or-fragment-fields.md`:
+    `filesystem_usage` should count in `f_frsize`.
+
+### Consumer-visible
+
+- Classes change for real hardware. USB, optical and SD devices report
+  `usb-storage` / `optical` / `sd-card`, with removable / eject / tray caps,
+  where they reported `block-internal`. jalwa's USB auto-import and optical
+  handling key on these classes.
+- A `change` uevent without `DISK_MEDIA_CHANGE=1` or `DISK_EJECT_REQUEST=1`
+  is no longer delivered.
+- New error kinds where the cause is known:
+  - `UNSUPPORTED_FS` from auto-detect;
+  - `NO_MEDIA` / `DEVICE_NOT_FOUND` from optical calls;
+  - `UDEV` from `enumerate_devices` on a missing `/sys/block`;
+  - `UDEV_SOCKET` on a netlink overrun.
+- `validate_mount_point` refuses `.` components and a trailing `/`.
+- `network_mount` refuses a host name and an unknown fs type before touching
+  the filesystem.
+- `device_db_set_preference` returns patra's code on failure (it returned 0
+  always).
+- Consumers get all of this at the next cyrius fold of `lib/yukti.cyr`.
+
 ## [2.4.0] - 2026-12-06
 
 **aarch64 Linux ships.** `scripts/retest-aarch64.sh pi` ran every target green

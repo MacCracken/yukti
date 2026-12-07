@@ -78,7 +78,7 @@ yukti issues no raw `syscall()` and declares no `SYS_*` number.
 (The yukti-local `sys_stat` shim was dropped at the 6.0.1 bump;
 the stdlib ships `sys_stat` on x86_64 too now.) aarch64 Linux
 ships since 2.4.0. The cross-build is clean, and the tcyr suite
-passes 845/845 under `qemu-aarch64` and on a real Cortex-A72
+passes in full under `qemu-aarch64` and on a real Cortex-A72
 (Raspberry Pi 4, `scripts/retest-aarch64.sh pi`; see
 `docs/development/issues/archive/2026-04-19-aarch64-syscall-portability.md`).
 
@@ -113,7 +113,7 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~505 KB static ELF; ~117 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti     # userland CLI (~517 KB static ELF; ~121 KB with CYRIUS_DCE=1)
 ```
 
 Zero warnings is the gate. `dead:` lines from DCE are informational —
@@ -124,8 +124,8 @@ cleanly to an aarch64 ELF, and aarch64 Linux **ships** since 2.4.0.
 `scripts/retest-aarch64.sh pi` cross-builds all six targets (the
 CLI, `core_smoke`, the tcyr suite and the three fuzz harnesses),
 runs them on a real aarch64 host and fails on any non-zero exit.
-At 2.4.0 (cyrius 6.7.18) every target was green on a Cortex-A72
-Raspberry Pi 4, with the suite at 845/845. Run it before each
+At 2.4.0 and again at 2.4.1 (cyrius 6.7.18) every target was green on a
+Cortex-A72 Raspberry Pi 4. Run it before each
 release as the hardware regression guard. The backend binary was
 renamed `cc5_aarch64` → `cycc_aarch64` in Cyrius 6.0, and the
 script accepts either name. History:
@@ -138,7 +138,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 845 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 996 assertions, must be 0 failures
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn

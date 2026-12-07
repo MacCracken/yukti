@@ -241,6 +241,26 @@ jobs:
           [ $fail -eq 0 ] || exit 1
           echo "dist bundles match src/"
 
+      - name: Every pair-returning public fn declares it
+        # 2.4.1. A fn that returns Ok(..) / Err(..) returns a (tag, payload)
+        # pair in rax:rdx whatever its signature says, so an unannotated or
+        # `: i64` one compiles and runs. But its declared type is wrong, and
+        # `cyrius header` (cyrius 6.7.12 D23) refuses it by name and writes no
+        # prototype for it. At 2.4.0 that was 52 public fns, from the err_*
+        # constructors to storage_mount and the udev monitor. All are
+        # `: Result` now, which left all 16 build artifacts byte-identical.
+        # The step fails on any refusal, so a new public fn has to say what
+        # it returns. Measured: dropping one annotation gives rc 1 and one
+        # "error: cyrius header" line naming the fn.
+        run: |
+          cyrius header dist/yukti.cyr > "$RUNNER_TEMP/yukti.h" 2> "$RUNNER_TEMP/header.err"
+          rc=$?
+          cat "$RUNNER_TEMP/header.err"
+          [ $rc -eq 0 ] || { echo "FAIL: cyrius header exited $rc"; exit 1; }
+          if grep -q 'error: cyrius header' "$RUNNER_TEMP/header.err"; then
+            echo "FAIL: declare each fn above \`: Result\` (or \`: Option\` / \`: Tagged\`)"; exit 1; fi
+          echo "header: $(grep -c 'cyr_val2 ' "$RUNNER_TEMP/yukti.h") pair-returning prototypes, 0 refusals"
+
       - name: Build (DCE)
         run: |
           mkdir -p build

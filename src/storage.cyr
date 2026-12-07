@@ -83,6 +83,9 @@ pub fn filesystem_from_str(s) {
     if (_str_eq_ci(s, "luks")) { return FS_LUKS; }
     if (_str_eq_ci(s, "f2fs")) { return FS_F2FS; }
     if (_str_eq_ci(s, "erofs")) { return FS_EROFS; }
+    # 2.4.1: the ntfs3 driver's own name (an explicit fs=ntfs3 mount
+    # reported FS_UNKNOWN).
+    if (_str_eq_ci(s, "ntfs3")) { return FS_NTFS; }
     if (_str_eq_ci(s, "tmpfs")) { return FS_TMPFS; }
     if (_str_eq_ci(s, "cifs")) { return FS_CIFS; }
     if (_str_eq_ci(s, "nfs")) { return FS_NFS; }
@@ -120,7 +123,7 @@ pub fn filesystem_is_optical(fs) {
 #  24: usage_percent_x100 (integer, e.g. 4523 = 45.23%)
 # ---------------------------------------------------------------------------
 
-pub fn filesystem_usage(mount_point_cstr) {
+pub fn filesystem_usage(mount_point_cstr): Result {
     # 2.3.12: buffer size and field offsets come from the stdlib (cyrius 6.6.6),
     # not literals. The old `var buf[120]` + `load64(&buf + 8/16/24/32)` was the
     # x86_64-Linux layout only. Linux puts an 8-byte f_type first; Darwin's
@@ -262,6 +265,13 @@ fn _starts_with_dir(path_cstr, prefix): bool {
 fn _path_has_traversal(path_cstr): bool {
     var len = strlen(path_cstr);
     if (len == 0) { return true; }
+    # 2.4.1 (audit I163): a trailing '/' ("/mnt/link/") makes the final-
+    # component lstat in _mount_target_check FOLLOW a symlinked target,
+    # so the TOCTOU guard saw the directory it points to and passed.
+    # Canonical paths have none; "/" alone is the denylist's to refuse.
+    if (len > 1) {
+        if (load8(path_cstr + len - 1) == 47) { return true; }
+    }
     var i = 0;
     while (i < len) {
         var c = load8(path_cstr + i);
@@ -269,6 +279,19 @@ fn _path_has_traversal(path_cstr): bool {
         if (c == 47) {
             if (i > 0) {
                 if (load8(path_cstr + i - 1) == 47) { return true; }
+            }
+        }
+        # Reject a "." component: "/./" or a trailing "/." (2.4.1, audit
+        # I159). The system-directory denylist matches canonical prefixes,
+        # so "/./etc", "/./boot" and "/." passed it. Refused, not
+        # normalised, like ".." and "//".
+        if (c == 46) {
+            var dot_prev = 47;
+            if (i > 0) { dot_prev = load8(path_cstr + i - 1); }
+            if (dot_prev == 47) {
+                var dot_next = load8(path_cstr + i + 1);
+                if (dot_next == 47) { return true; }
+                if (dot_next == 0) { return true; }
             }
         }
         # Reject ".." component: "/../" or trailing "/.."
@@ -487,7 +510,7 @@ pub fn is_mounted(dev_path_cstr) {
 # validate_mount_point — check safety
 # ---------------------------------------------------------------------------
 
-pub fn validate_mount_point(path_cstr) {
+pub fn validate_mount_point(path_cstr): Result {
     # Must be absolute
     if (load8(path_cstr) != 47) {
         var sb = str_builder_new();
@@ -529,8 +552,45 @@ enum MountFlag {
     _YK_MS_NOSUID = 2;
     _YK_MS_NODEV = 4;
     _YK_MS_NOEXEC = 8;
+    _YK_MS_SYNCHRONOUS = 16;
+    _YK_MS_DIRSYNC = 128;
+    _YK_MS_NOSYMFOLLOW = 256;
+    _YK_MS_NOATIME = 1024;
+    _YK_MS_NODIRATIME = 2048;
+    _YK_MS_RELATIME = 2097152;
+    _YK_MS_STRICTATIME = 16777216;
+    _YK_MS_LAZYTIME = 33554432;
 }
 
+# The MS_* bit for one VFS-level option word, or 0 when the word is not
+# one ("rw" is the absence of MS_RDONLY, so it maps to 0 too and
+# _mount_is_flag_word reports it separately).
+fn _mount_flag_of(opt): i64 {
+    if (str_eq_cstr(opt, "ro")) { return _YK_MS_RDONLY; }
+    if (str_eq_cstr(opt, "nosuid")) { return _YK_MS_NOSUID; }
+    if (str_eq_cstr(opt, "nodev")) { return _YK_MS_NODEV; }
+    if (str_eq_cstr(opt, "noexec")) { return _YK_MS_NOEXEC; }
+    if (str_eq_cstr(opt, "sync")) { return _YK_MS_SYNCHRONOUS; }
+    if (str_eq_cstr(opt, "dirsync")) { return _YK_MS_DIRSYNC; }
+    if (str_eq_cstr(opt, "nosymfollow")) { return _YK_MS_NOSYMFOLLOW; }
+    if (str_eq_cstr(opt, "noatime")) { return _YK_MS_NOATIME; }
+    if (str_eq_cstr(opt, "nodiratime")) { return _YK_MS_NODIRATIME; }
+    if (str_eq_cstr(opt, "relatime")) { return _YK_MS_RELATIME; }
+    if (str_eq_cstr(opt, "strictatime")) { return _YK_MS_STRICTATIME; }
+    if (str_eq_cstr(opt, "lazytime")) { return _YK_MS_LAZYTIME; }
+    return 0;
+}
+
+fn _mount_is_flag_word(opt): bool {
+    if (_mount_flag_of(opt) != 0) { return true; }
+    if (str_eq_cstr(opt, "rw")) { return true; }
+    if (str_eq_cstr(opt, "defaults")) { return true; }
+    return false;
+}
+
+# 2.4.1 (audit I160): only nosuid / nodev / noexec were read, so an options
+# string saying "ro" mounted READ-WRITE. Every VFS-level word now maps to
+# its MS_* bit; the rest are filesystem options (_mount_user_data).
 fn _parse_mount_flags(options_str, read_only): i64 {
     var flags = 0;
     if (read_only) { flags = flags | _YK_MS_RDONLY; }
@@ -540,13 +600,94 @@ fn _parse_mount_flags(options_str, read_only): i64 {
     var parts = str_split(options_str, 44);
     var n = vec_len(parts);
     for (var i = 0; i < n; i = i + 1) {
-        var opt = vec_get(parts, i);
-        var opt_trimmed = str_trim(opt);
-        if (str_eq_cstr(opt_trimmed, "nosuid")) { flags = flags | _YK_MS_NOSUID; }
-        if (str_eq_cstr(opt_trimmed, "nodev")) { flags = flags | _YK_MS_NODEV; }
-        if (str_eq_cstr(opt_trimmed, "noexec")) { flags = flags | _YK_MS_NOEXEC; }
+        var opt_trimmed = str_trim(vec_get(parts, i));
+        flags = flags | _mount_flag_of(opt_trimmed);
     }
     return flags;
+}
+
+# The filesystem-level options of an options string (uid=, gid=, umask=,
+# iocharset=, ...) joined back with ',' as mount(2)'s data argument, or 0
+# when there are none. These were dropped before 2.4.1 (audit I160); an
+# option the filesystem does not know now fails the mount with EINVAL
+# instead of being ignored.
+fn _mount_user_data(options_str): i64 {
+    if (options_str == 0) { return 0; }
+    var parts = str_split(options_str, 44);
+    var n = vec_len(parts);
+    var sb = str_builder_new();
+    var count = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var opt_trimmed = str_trim(vec_get(parts, i));
+        var keep = 1;
+        if (str_len(opt_trimmed) == 0) { keep = 0; }
+        if (_mount_is_flag_word(opt_trimmed)) { keep = 0; }
+        if (keep == 1) {
+            if (count > 0) { str_builder_add_cstr(sb, ","); }
+            str_builder_add_str(sb, opt_trimmed);
+            count = count + 1;
+        }
+    }
+    if (count == 0) { return 0; }
+    return str_builder_build(sb);
+}
+
+# mount(2)'s data for one attempt of type fs_cstr: the caller's filesystem
+# options, plus errors=remount-ro on ext2/3/4 unless the caller chose an
+# errors= policy. 2.4.1 (audit I169): a stick whose superblock says
+# errors=panic panicked the kernel at the first detected corruption; udisks
+# passes errors=remount-ro for the same reason. Returns a cstr or 0.
+fn _mount_data_for(fs_cstr, user_data): i64 {
+    var is_ext = 0;
+    if (streq(fs_cstr, "ext4")) { is_ext = 1; }
+    if (streq(fs_cstr, "ext3")) { is_ext = 1; }
+    if (streq(fs_cstr, "ext2")) { is_ext = 1; }
+    if (is_ext == 0) {
+        if (user_data == 0) { return 0; }
+        return str_cstr(user_data);
+    }
+    var sb = str_builder_new();
+    if (user_data != 0) {
+        str_builder_add_str(sb, user_data);
+        if (str_contains_cstr(user_data, "errors=")) {
+            return str_cstr(str_builder_build(sb));
+        }
+        str_builder_add_cstr(sb, ",");
+    }
+    str_builder_add_cstr(sb, "errors=remount-ro");
+    return str_cstr(str_builder_build(sb));
+}
+
+# EACCES (13) / EROFS (30): the device refused a read-write open. Linux
+# numbering, as map_errno_to_err uses.
+fn _mount_errno_is_ro(errno): bool {
+    if (errno == 13) { return true; }
+    if (errno == 30) { return true; }
+    return false;
+}
+
+# EINVAL (22) / ENODEV (19) / ENOTBLK (15): "not this filesystem type" in
+# auto-detection, the rule libmount's trial mount uses. Any other errno
+# is a real failure and stops the scan.
+fn _mount_errno_is_wrong_type(errno): bool {
+    if (errno == 22) { return true; }
+    if (errno == 19) { return true; }
+    if (errno == 15) { return true; }
+    return false;
+}
+
+# One pass over the auto-detect list with `flags`. Returns the index of
+# the type that mounted (>= 0), or the negated errno that stopped the
+# scan, or -22 (EINVAL) when every type said "not this type".
+fn _mount_auto_scan(dev_cstr, mp_cstr, flags, user_data): i64 {
+    for (var i = 0; i < AUTO_FS_COUNT; i = i + 1) {
+        var fs_try = _get_auto_fs_type(i);
+        var r = _yk_mount(dev_cstr, mp_cstr, fs_try, flags,
+          _mount_data_for(fs_try, user_data));
+        if (r == 0) { return i; }
+        if (_mount_errno_is_wrong_type(0 - r) == false) { return r; }
+    }
+    return 0 - 22;
 }
 
 # ---------------------------------------------------------------------------
@@ -587,7 +728,7 @@ enum AutoFs {
 # inline in one caller is how the 8 KB /proc/mounts truncation came back in
 # network_list_mounted (2.3.4); one helper keeps the two mount paths equal.
 # `device` (a Str) is the error's context. Ok(0), or Err(MOUNT_FAILED).
-fn _mount_target_check(mount_cstr, device) {
+fn _mount_target_check(mount_cstr, device): Result {
     var stbuf[STAT_BUFSZ];
     var st_rc = _yk_lstat(mount_cstr, &stbuf);
     if (st_rc < 0) {
@@ -611,7 +752,7 @@ fn _mount_target_check(mount_cstr, device) {
 # mount — mount a device via mount(2) (_yk_mount)
 # ---------------------------------------------------------------------------
 
-pub fn storage_mount(dev_path_cstr, options) {
+pub fn storage_mount(dev_path_cstr, options): Result {
     # Check if already mounted
     var existing = find_mount_point(dev_path_cstr);
     if (existing != 0) {
@@ -647,6 +788,13 @@ pub fn storage_mount(dev_path_cstr, options) {
 
     # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
     # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
+    # 2.4.1 (audit I164): create /run/media itself first. It does not exist
+    # until something makes it, and every auto mount point failed there as
+    # "mount target stat failed". /run is root-owned, so the parent cannot
+    # be pre-planted as a symlink; the lstat guard below stays the authority.
+    if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
+        xmkdir("/run/media", 493);
+    }
     xmkdir(mount_cstr, 493);
 
     # TOCTOU guard: the mount target must be a real directory, not a symlink.
@@ -659,13 +807,29 @@ pub fn storage_mount(dev_path_cstr, options) {
     var read_only = load64(options + 8);
     var opts_str = load64(options + 16);
     var flags = _parse_mount_flags(opts_str, read_only);
+    var user_data = _mount_user_data(opts_str);
 
     var fs_type_str = load64(options + 24);
 
+    # 2.4.1 (audit I168): a medium that refuses a read-write open (every
+    # pressed CD / DVD, an ISO-hybrid stick, a write-protected card) failed
+    # with EACCES / EROFS and was never retried, so none of them mounted.
+    # The retry adds MS_RDONLY; the result reports read_only from the
+    # flags that actually mounted.
     if (fs_type_str != 0) {
         # Explicit filesystem type
         var fs_cstr = str_cstr(fs_type_str);
-        var r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags, 0);
+        var r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+          _mount_data_for(fs_cstr, user_data));
+        if (r < 0) {
+            if ((flags & _YK_MS_RDONLY) == 0) {
+                if (_mount_errno_is_ro(0 - r)) {
+                    flags = flags | _YK_MS_RDONLY;
+                    r = _yk_mount(dev_path_cstr, mount_cstr, fs_cstr, flags,
+                      _mount_data_for(fs_cstr, user_data));
+                }
+            }
+        }
         if (r < 0) {
             var errno = 0 - r;
             sakshi_span_exit();
@@ -674,26 +838,37 @@ pub fn storage_mount(dev_path_cstr, options) {
         sakshi_span_exit();
         var dev_id = device_id_new_cstr(dev_path_cstr);
         return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
-            filesystem_from_str(fs_cstr), read_only));
+            filesystem_from_str(fs_cstr), (flags & _YK_MS_RDONLY) != 0));
     }
 
-    # Auto-detect filesystem type
-    var last_errno = 0;
-    for (var i = 0; i < AUTO_FS_COUNT; i = i + 1) {
-        var fs_try = _get_auto_fs_type(i);
-        if (fs_try == 0) { break; }
-        var r = _yk_mount(dev_path_cstr, mount_cstr, fs_try, flags, 0);
-        if (r == 0) {
-            sakshi_span_exit();
-            var dev_id = device_id_new_cstr(dev_path_cstr);
-            return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
-                filesystem_from_str(fs_try), read_only));
+    # Auto-detect filesystem type. 2.4.1 (audit I170): only "not this
+    # type" errnos continue the scan; anything else is reported as itself,
+    # and a scan where every type said "not this type" is UNSUPPORTED_FS
+    # (it used to report the last type's errno, so that error never fired).
+    # EACCES / EROFS come from the device open, before any superblock is
+    # read, so they say nothing about the type: rescan the WHOLE list
+    # read-only rather than retrying the one type.
+    var hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+    if (hit < 0) {
+        if ((flags & _YK_MS_RDONLY) == 0) {
+            if (_mount_errno_is_ro(0 - hit)) {
+                flags = flags | _YK_MS_RDONLY;
+                hit = _mount_auto_scan(dev_path_cstr, mount_cstr, flags, user_data);
+            }
         }
-        last_errno = 0 - r;
+    }
+    if (hit >= 0) {
+        sakshi_span_exit();
+        var dev_id = device_id_new_cstr(dev_path_cstr);
+        return Ok(mount_result_new(dev_id, str_from(dev_path_cstr), str_from(mount_cstr),
+            filesystem_from_str(_get_auto_fs_type(hit)), (flags & _YK_MS_RDONLY) != 0));
     }
 
     sakshi_span_exit();
-    return map_errno_to_err(last_errno, "mount", str_from(dev_path_cstr));
+    if (_mount_errno_is_wrong_type(0 - hit)) {
+        return err_unsupported_fs(str_from("auto-detect: no known filesystem"));
+    }
+    return map_errno_to_err(0 - hit, "mount", str_from(dev_path_cstr));
 }
 
 # ---------------------------------------------------------------------------
@@ -712,7 +887,7 @@ fn _unmount_rmdir_allowed(mount_point_cstr): bool {
     return _path_has_traversal(mount_point_cstr) == 0;
 }
 
-pub fn storage_unmount(mount_point_cstr) {
+pub fn storage_unmount(mount_point_cstr): Result {
     sakshi_span_enter("unmount", 7);
 
     # flags = 0. Routed through _yk_umount2: sys_umount2 does not exist on
@@ -753,7 +928,7 @@ enum EjectConst {
     CDROMEJECT_IOCTL = 0x5309;
 }
 
-pub fn storage_eject(dev_path_cstr) {
+pub fn storage_eject(dev_path_cstr): Result {
     sakshi_span_enter("eject", 5);
 
     # Unmount first if mounted

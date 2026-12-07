@@ -135,9 +135,21 @@ fn _db_exec(sql_cstr, what, what_len): i64 {
     return rc;
 }
 
-pub fn device_db_open(path) {
+pub fn device_db_open(path): Result {
     sakshi_span_enter("db_open", 7);
-    patra_init();
+    # 2.4.1 (audit I071): patra_init() ran on EVERY open. It zeroes the
+    # calling thread's TLS, disarms a page cache the host armed, replaces
+    # patra's global mutexes and retains 12-24 KB per call, so a reopen, or
+    # a host such as jalwa that holds its own patra handles, lost that state.
+    # Initialise only when nothing in the process has. A host that keeps
+    # thread_local state should still call patra_init() itself first: the
+    # lazy first init installs a fresh TLS block on the calling thread.
+    if (patra_initialized() == 0) {
+        if (patra_init() != PATRA_OK) {
+            sakshi_span_exit();
+            return err_io(str_from("patra_init failed"));
+        }
+    }
 
     # 2.3.7: this used to assign straight into _yukti_db, which had two
     # consequences on a second open:
@@ -394,18 +406,32 @@ pub fn device_db_record_mount(info, mount_point, fs_type_str, action) {
 pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mount) {
     if (_yukti_db == 0) { return 0; }
 
-    # Delete existing preference
+    # 2.4.1 (audit I080): this was DELETE then INSERT, so any INSERT failure
+    # destroyed the stored preference while the call still returned 0. Now
+    # UPDATE in place; only when no row matched, INSERT. A failure leaves
+    # the old row and returns patra's code. (Not a transaction: patra_begin
+    # does not nest, so it would commit a caller's own open transaction.)
     var serial_esc = _sql_escape_str(serial);
     var mount_point_esc = _sql_escape_str(mount_point);
     var fs_type_esc = _sql_escape_str(fs_type);
-    var del_sb = str_builder_new();
-    str_builder_add_cstr(del_sb, "DELETE FROM preferences WHERE serial = '");
-    str_builder_add_str(del_sb, serial_esc);
-    str_builder_add_cstr(del_sb, "'");
-    _db_exec(str_cstr(str_builder_build(del_sb)),
-      "device_db: preferences delete failed", 36);
+    var up_sb = str_builder_new();
+    str_builder_add_cstr(up_sb, "UPDATE preferences SET mount_point = '");
+    str_builder_add_str(up_sb, mount_point_esc);
+    str_builder_add_cstr(up_sb, "', read_only = ");
+    str_builder_add_int(up_sb, read_only);
+    str_builder_add_cstr(up_sb, ", fs_type = '");
+    str_builder_add_str(up_sb, fs_type_esc);
+    str_builder_add_cstr(up_sb, "', auto_mount = ");
+    str_builder_add_int(up_sb, auto_mount);
+    str_builder_add_cstr(up_sb, " WHERE serial = '");
+    str_builder_add_str(up_sb, serial_esc);
+    str_builder_add_cstr(up_sb, "'");
+    var up_rc = _db_exec(str_cstr(str_builder_build(up_sb)),
+      "device_db: preferences update failed", 36);
+    if (up_rc != PATRA_OK) { return up_rc; }
+    if (patra_rows_affected(_yukti_db) > 0) { return 0; }
 
-    # Insert new preference
+    # No row yet: insert one
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "INSERT INTO preferences VALUES ('");
     str_builder_add_str(sb, serial_esc);
@@ -418,8 +444,9 @@ pub fn device_db_set_preference(serial, mount_point, read_only, fs_type, auto_mo
     str_builder_add_cstr(sb, "', ");
     str_builder_add_int(sb, auto_mount);
     str_builder_add_cstr(sb, ")");
-    _db_exec(str_cstr(str_builder_build(sb)),
+    var in_rc = _db_exec(str_cstr(str_builder_build(sb)),
       "device_db: preferences insert failed", 36);
+    if (in_rc != PATRA_OK) { return in_rc; }
 
     return 0;
 }

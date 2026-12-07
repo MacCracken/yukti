@@ -68,6 +68,105 @@ pub fn udev_event_property(e, key_cstr) {
 }
 
 # ---------------------------------------------------------------------------
+# _yk_block_kernel_class — classify a block device from kernel facts (2.4.1)
+# ---------------------------------------------------------------------------
+#
+# classify_device keyed only on properties udevd adds (ID_BUS, ID_CDROM,
+# ID_DRIVE_FLASH_SD). Neither of yukti's own input paths carries them:
+# the monitor binds the kernel uevent group (1), whose events hold
+# ACTION / DEVPATH / SUBSYSTEM / MAJOR / MINOR / DEVNAME / DEVTYPE and
+# nothing from udevd, and enumerate_devices builds its events from
+# sysfs. So every USB stick, optical drive and SD card classified as
+# DC_BLOCK_INTERNAL with no removable / eject / tray caps, and a monitor
+# filtered on DC_USB_STORAGE dropped every event.
+#
+# This reads what the kernel supplies and returns a positive class, or
+# DC_UNKNOWN when it cannot tell (the udev-property branches then run):
+#   optical — MAJOR 11 (SCSI_CDROM_MAJOR) or an sr<N> node. Checked
+#             first: a USB DVD writer also sits under a usb<N> hub.
+#   SD      — an mmcblk node whose card reports type "SD". eMMC reports
+#             "MMC" and is soldered on, so it stays internal.
+#   USB     — the device path has a usb<N> component (the root hub).
+#             An event gives it as sys_path ("/sys" + DEVPATH);
+#             enumeration resolves /sys/block/<dev> into DEVPATH.
+
+# True when bytes [start, n) of d hold one or more ASCII digits followed
+# by '/' or the end of the string.
+fn _yk_digits_then_slash(d, start, n): bool {
+    if (start >= n) { return false; }
+    for (var j = start; j < n; j = j + 1) {
+        var c = load8(d + j);
+        if (c == 0x2F) {
+            if (j > start) { return true; }
+            return false;
+        }
+        if (c < 0x30) { return false; }
+        if (c > 0x39) { return false; }
+    }
+    return true;
+}
+
+# True when the path Str p has a component usb<digits>.
+fn _yk_has_usb_component(p): bool {
+    if (p == 0) { return false; }
+    var d = str_data(p);
+    var n = str_len(p);
+    for (var i = 0; i + 4 < n; i = i + 1) {
+        if (load8(d + i) == 0x2F) {
+            if (load8(d + i + 1) == 0x75) {
+                if (load8(d + i + 2) == 0x73) {
+                    if (load8(d + i + 3) == 0x62) {
+                        if (_yk_digits_then_slash(d, i + 4, n)) { return true; }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn _yk_block_kernel_class(event, dev_type): i64 {
+    var is_disk = str_eq_cstr(dev_type, "disk");
+    var is_part = str_eq_cstr(dev_type, "partition");
+    if (is_disk == 0) {
+        if (is_part == 0) { return DC_UNKNOWN; }
+    }
+
+    var dev_path = ue_dev_path(event);
+
+    # Optical
+    var major = udev_event_property(event, "MAJOR");
+    if (major != 0) {
+        if (str_eq_cstr(major, "11")) { return DC_OPTICAL; }
+    }
+    if (_yk_starts_with_cstr(dev_path, "/dev/sr")) {
+        if (_yk_digits_then_slash(str_data(dev_path), 7, str_len(dev_path))) {
+            return DC_OPTICAL;
+        }
+    }
+
+    # SD (not eMMC)
+    if (_yk_starts_with_cstr(dev_path, "/dev/mmcblk")) {
+        var type_attr = "device/type";
+        if (is_part) { type_attr = "../device/type"; }
+        var mmc_sys = ue_sys_path(event);
+        if (mmc_sys != 0) {
+            var card_type = _read_sysfs_attr(mmc_sys, type_attr);
+            if (card_type != 0) {
+                if (str_eq_cstr(card_type, "SD")) { return DC_SD_CARD; }
+            }
+        }
+    }
+
+    # USB
+    var devpath = udev_event_property(event, "DEVPATH");
+    if (devpath == 0) { devpath = ue_sys_path(event); }
+    if (_yk_has_usb_component(devpath)) { return DC_USB_STORAGE; }
+
+    return DC_UNKNOWN;
+}
+
+# ---------------------------------------------------------------------------
 # classify_device — determine DeviceClass from udev properties
 # ---------------------------------------------------------------------------
 
@@ -79,6 +178,12 @@ pub fn classify_device(event) {
     if (dev_type == 0) { dev_type = str_from(""); }
 
     var subsystem = ue_subsystem(event);
+
+    # 2.4.1: kernel facts first; see _yk_block_kernel_class.
+    if (str_eq_cstr(subsystem, "block")) {
+        var kernel_class = _yk_block_kernel_class(event, dev_type);
+        if (kernel_class != DC_UNKNOWN) { return kernel_class; }
+    }
 
     # USB storage
     if (str_eq_cstr(bus, "usb")) {
@@ -187,7 +292,7 @@ pub fn classify_and_extract(event) {
 # device_info_from_udev — build DeviceInfo from a UdevEvent
 # ---------------------------------------------------------------------------
 
-pub fn device_info_from_udev(event) {
+pub fn device_info_from_udev(event): Result {
     var dev_path = ue_dev_path(event);
     if (dev_path == 0) {
         return err_udev(str_from("no dev_path in event"));
@@ -300,11 +405,32 @@ pub fn enumerate_block_devices(sysfs_root) {
 }
 
 # ---------------------------------------------------------------------------
+# _yk_resolve_block_link — the /devices/ path behind <root>/block/<dev>
+# ---------------------------------------------------------------------------
+#
+# 2.4.1. /sys/block/<dev> is a symlink to ../devices/<bus chain>/block/<dev>,
+# and the bus chain (a usb<N> hub) is what classification needs. Returns the
+# link target as a Str, or 0 when the entry is not a symlink or readlink
+# fails (agnos, Windows, a plain-directory mock tree).
+fn _yk_resolve_block_link(sys_path): i64 {
+    var link_buf[1024];
+    var n = xreadlink(str_cstr(sys_path), &link_buf, 1024);
+    if (n <= 0) { return 0; }
+    if (n >= 1024) { return 0; }
+    return str_from_buf(&link_buf, n);
+}
+
+# ---------------------------------------------------------------------------
 # build_device_info_from_sysfs — construct DeviceInfo from sysfs attributes
 # ---------------------------------------------------------------------------
 
-fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr): i64 {
+fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath): i64 {
     var props = map_new();
+
+    # 2.4.1: the resolved /devices/ path, so classify_device can see the
+    # bus. 0 when /sys/block/<dev> did not resolve (not a symlink, agnos
+    # or Windows): classification then falls back to the udev branches.
+    if (devpath != 0) { map_set(props, "DEVPATH", devpath); }
 
     # Read standard sysfs attributes
     var vendor = _read_sysfs_attr(sys_path, "device/vendor");
@@ -384,15 +510,26 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr): i64 {
 # enumerate_devices — enumerate all block devices under sysfs_root
 # ---------------------------------------------------------------------------
 
-pub fn enumerate_devices(sysfs_root) {
+pub fn enumerate_devices(sysfs_root): Result {
     var sb = str_builder_new();
     str_builder_add_str(sb, sysfs_root);
     str_builder_add_cstr(sb, "/block");
     var block_dir = str_builder_build(sb);
 
-    var entries = dir_list(block_dir);
-    if (entries == 0) {
-        return err_udev(str_from("failed to read /sys/block"));
+    # 2.4.1 (audit I189): dir_list never returns 0, so the old `== 0` check
+    # was dead. A missing or unreadable /sys/block came back Ok(0 devices),
+    # and linux_dm_enumerate replaced its cache with nothing. dir_list_checked
+    # reports the failure (an errno on Linux / macOS, -1 on agnos / Windows),
+    # including one part-way through the listing.
+    var entries = vec_new();
+    var lrc = dir_list_checked(block_dir, entries);
+    if (lrc < 0) {
+        var eb = str_builder_new();
+        str_builder_add_cstr(eb, "failed to read ");
+        str_builder_add_str(eb, block_dir);
+        str_builder_add_cstr(eb, ": error ");
+        str_builder_add_int(eb, lrc);
+        return err_udev(str_builder_build(eb));
     }
 
     var devices = vec_new();
@@ -410,7 +547,8 @@ pub fn enumerate_devices(sysfs_root) {
         str_builder_add_str(path_sb, dev_name);
         var sys_path = str_builder_build(path_sb);
 
-        var info = _build_device_info_from_sysfs(sys_path, dev_name, "disk");
+        var devpath = _yk_resolve_block_link(sys_path);
+        var info = _build_device_info_from_sysfs(sys_path, dev_name, "disk", devpath);
         if (info != 0) {
             vec_push(devices, info);
         }
@@ -457,8 +595,16 @@ pub fn enumerate_devices(sysfs_root) {
                     var part_file = str_builder_build(chk_sb);
 
                     if (file_exists(str_cstr(part_file))) {
+                        var part_devpath = 0;
+                        if (devpath != 0) {
+                            var pd_sb = str_builder_new();
+                            str_builder_add_str(pd_sb, devpath);
+                            str_builder_add_cstr(pd_sb, "/");
+                            str_builder_add_str(pd_sb, part_name);
+                            part_devpath = str_builder_build(pd_sb);
+                        }
                         var part_info = _build_device_info_from_sysfs(
-                          part_path, part_name, "partition");
+                          part_path, part_name, "partition", part_devpath);
                         if (part_info != 0) {
                             vec_push(devices, part_info);
                         }
@@ -571,13 +717,36 @@ pub fn parse_uevent(buf, len) {
 # udev_event_to_device_event — convert UdevEvent to DeviceEvent
 # ---------------------------------------------------------------------------
 
+fn _udev_prop_is_1(uevent, key_cstr): bool {
+    var v = udev_event_property(uevent, key_cstr);
+    if (v == 0) { return false; }
+    if (str_eq_cstr(v, "1")) { return true; }
+    return false;
+}
+
+fn _udev_is_media_change(uevent): bool {
+    if (_udev_prop_is_1(uevent, "DISK_MEDIA_CHANGE")) { return true; }
+    if (_udev_prop_is_1(uevent, "DISK_EJECT_REQUEST")) { return true; }
+    return false;
+}
+
 pub fn udev_event_to_device_event(uevent) {
     var action = ue_action(uevent);
     var kind = 0 - 1;
 
     if (str_eq_cstr(action, "add")) { kind = EK_ATTACHED; }
     elif (str_eq_cstr(action, "remove")) { kind = EK_DETACHED; }
-    elif (str_eq_cstr(action, "change")) { kind = EK_MEDIA_CHANGED; }
+    elif (str_eq_cstr(action, "change")) {
+        # 2.4.1 (audit I196): every "change" uevent used to become
+        # EK_MEDIA_CHANGED: partition re-reads, resizes, DRM hotplug and
+        # synthetic `udevadm trigger` changes included. Only block/disk-
+        # events.c's DISK_MEDIA_CHANGE=1 (and DISK_EJECT_REQUEST=1, the
+        # eject button, which arrives in the same uevent) mean the media
+        # changed; any other change is dropped like an unhandled action,
+        # before anything is allocated for it.
+        if (_udev_is_media_change(uevent) == false) { return 0; }
+        kind = EK_MEDIA_CHANGED;
+    }
     else { return 0; }
 
     var dev_path = ue_dev_path(uevent);
@@ -638,11 +807,11 @@ enum NetlinkConst {
 # raw syscall(SYS_*, …) before that, hardcoded x86_64 numbers pre-2.1.4).
 # ppoll is the stdlib's sys_ppoll. CHANGELOG [2.3.17]
 
-pub fn udev_monitor_new() {
+pub fn udev_monitor_new(): Result {
     return udev_monitor_with_filter(0);
 }
 
-pub fn udev_monitor_with_filter(filter_vec) {
+pub fn udev_monitor_with_filter(filter_vec): Result {
     # Create netlink socket
     var fd = _yk_socket(_YK_AF_NETLINK, _YK_SOCK_DGRAM | _YK_SOCK_CLOEXEC, _YK_NETLINK_KOBJECT_UEVENT);
     if (fd < 0) {
@@ -680,7 +849,7 @@ pub fn udev_monitor_with_filter(filter_vec) {
     return Ok(mon);
 }
 
-pub fn udev_monitor_poll(mon, timeout_ms) {
+pub fn udev_monitor_poll(mon, timeout_ms): Result {
     var fd = load64(mon);
 
     # struct pollfd: { int fd, short events, short revents }
@@ -726,6 +895,10 @@ pub fn udev_monitor_poll(mon, timeout_ms) {
     var src_len[4];   # socklen_t out-param (was [1]; both round to 8B so benign, but [4] states intent)
     store32(&src_len, 12);
     var n = _yk_recvfrom(fd, &buf, 8192, 0, &src_addr, &src_len);
+    if (_udev_recv_overrun(n)) {
+        sakshi_warn("uevent overrun: events lost", 27);
+        return err_udev_socket(str_from("uevent overrun (ENOBUFS): events were lost, re-enumerate"));
+    }
     if (n <= 0) { return Ok(0); }
 
     # Reject non-kernel senders — the kernel always sends with pid=0.
@@ -736,6 +909,16 @@ pub fn udev_monitor_poll(mon, timeout_ms) {
 
     var uevent = parse_uevent(&buf, n);
     return Ok(uevent);
+}
+
+# 2.4.1 (audit I199): recvfrom's -ENOBUFS (105) is the netlink receive
+# queue overflowing in a uevent burst: the kernel dropped events. It was
+# returned as Ok(0), "no event", so nothing told the caller to re-enumerate.
+# The kernel reports the overrun once and clears it, so the next poll
+# reads the queued events and nothing spins.
+fn _udev_recv_overrun(n): bool {
+    if (n == 0 - 105) { return true; }
+    return false;
 }
 
 pub fn udev_monitor_stop(mon) {
@@ -820,7 +1003,7 @@ fn _udev_handle_event(mon, listener_fn, uevent) {
 # partition-scan loop in this same file after one iteration, and the trigger
 # was never isolated. A monitor loop that silently stops iterating would be
 # far worse than the leak this release fixes.
-pub fn udev_monitor_run(mon, listener_fn) {
+pub fn udev_monitor_run(mon, listener_fn): Result {
     sakshi_span_enter("udev_monitor", 12);
     while (udev_monitor_is_running(mon)) {
         var r_tag, r = udev_monitor_poll(mon, 500);

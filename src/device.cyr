@@ -68,12 +68,20 @@ pub fn device_info_new(id, dev_path, class) {
     #
     # Safe against recycled memory: this constructor writes every one of the
     # 21 fields (offsets 0..160), so no byte is read before it is written.
-    var info = _di_recycled;
-    if (info != 0) {
-        _di_recycled = load64(info + DI_ID);
-    } else {
-        info = alloc(DI_SIZE);
+    #
+    # 2.4.1 (audit I060): the list is an unlocked global, so two threads
+    # popping or pushing at once handed the same block to both and could make
+    # the list cyclic. Once the process has started a thread (the stdlib's
+    # `_threads_active`, armed by thread_create before the child runs; the
+    # flag alloc.cyr and freelist.cyr gate their locks on) the list is
+    # bypassed: new() takes alloc(), which is locked, and free() retains the
+    # block as before 2.3.7. Single-threaded use is unchanged.
+    var info = 0;
+    if (_threads_active == 0) {
+        info = _di_recycled;
+        if (info != 0) { _di_recycled = load64(info + DI_ID); }
     }
+    if (info == 0) { info = alloc(DI_SIZE); }
     store64(info + DI_ID, id);
     store64(info + DI_DEV_PATH, dev_path);
     store64(info + DI_SYS_PATH, 0);
@@ -124,6 +132,7 @@ pub fn device_info_new(id, dev_path, class) {
 # back to fl_alloc under a specialized short-lived workload.
 pub fn device_info_free(info) {
     if (info == 0) { return 0; }
+    if (_threads_active != 0) { return 0; }   # 2.4.1: see device_info_new
     store64(info + DI_ID, _di_recycled);
     _di_recycled = info;
     return 0;
@@ -289,12 +298,27 @@ pub fn query_device_health(dev_name) {
 # DeviceInfo JSON serialization — uses str_builder.
 # ---------------------------------------------------------------------------
 
+# One JSON string value. 2.4.1 (audit I067 / I068): every Str written here is
+# device-controlled (a filesystem label, an INQUIRY vendor / model, a mount
+# point with a space in it) and went out unescaped, so a label such as
+# `x","class":"optical` injected keys into the object. Each value now goes
+# through the stdlib's RFC 8259 escaper, str_builder_add_json_str, which
+# writes the quotes too. Output for plain values is byte-identical.
+fn _di_json_str(sb, s) {
+    if (s == 0) {
+        str_builder_add_cstr(sb, "\"\"");
+        return 0;
+    }
+    str_builder_add_json_str(sb, s);
+    return 0;
+}
+
 pub fn device_info_to_json(info, sb) {
-    str_builder_add_cstr(sb, "{\"id\":\"");
-    str_builder_add_str(sb, device_id_str(di_id(info)));
-    str_builder_add_cstr(sb, "\",\"dev_path\":\"");
-    str_builder_add_str(sb, di_dev_path(info));
-    str_builder_add_cstr(sb, "\",\"class\":\"");
+    str_builder_add_cstr(sb, "{\"id\":");
+    _di_json_str(sb, device_id_str(di_id(info)));
+    str_builder_add_cstr(sb, ",\"dev_path\":");
+    _di_json_str(sb, di_dev_path(info));
+    str_builder_add_cstr(sb, ",\"class\":\"");
     str_builder_add_cstr(sb, device_class_to_str(di_class(info)));
     str_builder_add_cstr(sb, "\",\"state\":\"");
     str_builder_add_cstr(sb, device_state_to_str(di_state(info)));
@@ -303,30 +327,26 @@ pub fn device_info_to_json(info, sb) {
 
     var label = di_label(info);
     if (label != 0) {
-        str_builder_add_cstr(sb, ",\"label\":\"");
-        str_builder_add_str(sb, label);
-        str_builder_add_cstr(sb, "\"");
+        str_builder_add_cstr(sb, ",\"label\":");
+        _di_json_str(sb, label);
     }
 
     var vendor = di_vendor(info);
     if (vendor != 0) {
-        str_builder_add_cstr(sb, ",\"vendor\":\"");
-        str_builder_add_str(sb, vendor);
-        str_builder_add_cstr(sb, "\"");
+        str_builder_add_cstr(sb, ",\"vendor\":");
+        _di_json_str(sb, vendor);
     }
 
     var model = di_model(info);
     if (model != 0) {
-        str_builder_add_cstr(sb, ",\"model\":\"");
-        str_builder_add_str(sb, model);
-        str_builder_add_cstr(sb, "\"");
+        str_builder_add_cstr(sb, ",\"model\":");
+        _di_json_str(sb, model);
     }
 
     var mp = di_mount_point(info);
     if (mp != 0) {
-        str_builder_add_cstr(sb, ",\"mount_point\":\"");
-        str_builder_add_str(sb, mp);
-        str_builder_add_cstr(sb, "\"");
+        str_builder_add_cstr(sb, ",\"mount_point\":");
+        _di_json_str(sb, mp);
     }
 
     str_builder_add_cstr(sb, ",\"capabilities\":");

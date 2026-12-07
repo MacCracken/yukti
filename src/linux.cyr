@@ -60,7 +60,7 @@ pub fn linux_dm_dispatch_event(mgr, event) {
 # Device enumeration (Device trait: enumerate)
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_enumerate(mgr) {
+pub fn linux_dm_enumerate(mgr): Result {
     var root = ldm_sysfs_root(mgr);
     sakshi_span_enter("enumerate", 9);
 
@@ -92,7 +92,7 @@ pub fn linux_dm_enumerate(mgr) {
 # Device lookup (Device trait: get)
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_get(mgr, device_id) {
+pub fn linux_dm_get(mgr, device_id): Result {
     var cache = load64(mgr + LDM_DEVICES);
     var id_str = device_id_str(device_id);
     var info = map_get(cache, str_cstr(id_str));
@@ -103,7 +103,7 @@ pub fn linux_dm_get(mgr, device_id) {
 # Device refresh (Device trait: refresh)
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_refresh(mgr, device_id) {
+pub fn linux_dm_refresh(mgr, device_id): Result {
     var r_tag, r = linux_dm_enumerate(mgr);
     if (is_ok(r_tag) == 0) { return Err(r); }
 
@@ -123,7 +123,7 @@ pub fn linux_dm_refresh(mgr, device_id) {
 # Mount a device by ID
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_mount(mgr, device_id, options) {
+pub fn linux_dm_mount(mgr, device_id, options): Result {
     # Look up device
     var get_r_tag, get_r = linux_dm_get(mgr, device_id);
     if (is_ok(get_r_tag) == 0) { return Err(get_r); }
@@ -149,7 +149,7 @@ pub fn linux_dm_mount(mgr, device_id, options) {
 # Unmount a device by ID
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_unmount(mgr, device_id) {
+pub fn linux_dm_unmount(mgr, device_id): Result {
     var get_r_tag, get_r = linux_dm_get(mgr, device_id);
     if (is_ok(get_r_tag) == 0) { return Err(get_r); }
     var info = get_r;
@@ -176,7 +176,7 @@ pub fn linux_dm_unmount(mgr, device_id) {
 # Eject a device by ID
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_eject(mgr, device_id) {
+pub fn linux_dm_eject(mgr, device_id): Result {
     var get_r_tag, get_r = linux_dm_get(mgr, device_id);
     if (is_ok(get_r_tag) == 0) { return Err(get_r); }
     var info = get_r;
@@ -198,7 +198,7 @@ pub fn linux_dm_eject(mgr, device_id) {
 # Start udev hotplug monitor
 # ---------------------------------------------------------------------------
 
-pub fn linux_dm_start_monitor(mgr) {
+pub fn linux_dm_start_monitor(mgr): Result {
     var existing = load64(mgr + LDM_MONITOR);
     if (existing != 0) {
         return err_udev(str_from("monitor already running"));

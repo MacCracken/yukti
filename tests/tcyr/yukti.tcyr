@@ -374,6 +374,25 @@ fn test_device_info_json() {
     assert(str_contains_cstr(json, "usb-storage"), "json class");
     assert(str_contains_cstr(json, "TEST_DRIVE"), "json label");
     assert(str_contains_cstr(json, "TestVendor"), "json vendor");
+    # Plain values serialise exactly as before 2.4.1.
+    var want = str_builder_new();
+    str_builder_add_cstr(want, "{\"id\":\"test:dev\",\"dev_path\":\"/dev/sdb\",");
+    str_builder_add_cstr(want, "\"class\":\"usb-storage\",\"state\":\"ready\",\"size_bytes\":1048576,");
+    str_builder_add_cstr(want, "\"label\":\"TEST_DRIVE\",\"vendor\":\"TestVendor\",\"capabilities\":7}");
+    assert(str_eq_cstr(json, str_cstr(str_builder_build(want))), "json byte-identical for plain values");
+
+    # 2.4.1 (audit I067 / I068): device-supplied strings are escaped. A
+    # label that closes its string and opens a key must stay one value.
+    var evil = device_info_new(device_id_new_cstr("t:2"), str_from("/dev/sdc"), DC_BLOCK_INTERNAL);
+    di_set_label(evil, str_from("x\",\"class\":\"optical"));
+    di_set_model(evil, str_from("M\\N\nO"));
+    var esb = str_builder_new();
+    device_info_to_json(evil, esb);
+    var ej = str_builder_build(esb);
+    assert(str_contains_cstr(ej, "\"label\":\"x\\\",\\\"class\\\":\\\"optical\""),
+      "json label quotes escaped");
+    assert(str_contains_cstr(ej, "\"model\":\"M\\\\N\\nO\""), "json backslash and newline escaped");
+    assert(str_contains_cstr(ej, "\"class\":\"optical\"") == 0, "label cannot inject a class key");
     return 0;
 }
 
@@ -625,7 +644,18 @@ fn test_validate_mount_point_rejects_traversal() {
     assert(is_ok(validate_mount_point("/..")) == 0, "leading dotdot bad");
     assert(is_ok(validate_mount_point("/mnt/../..")) == 0, "trailing dotdot bad");
     # Single dots are not rejected (valid path component)
-    assert(is_ok(validate_mount_point("/mnt/./usb")), "single dot ok");
+    # 2.4.1 (audit I159): a "." component is refused like ".." and "//";
+    # "/./etc" used to pass the system-directory denylist.
+    assert(is_ok(validate_mount_point("/mnt/./usb")) == 0, "'.' component refused");
+    assert(is_ok(validate_mount_point("/./etc")) == 0, "/./etc refused");
+    assert(is_ok(validate_mount_point("/./boot")) == 0, "/./boot refused");
+    assert(is_ok(validate_mount_point("/mnt/usb/.")) == 0, "trailing /. refused");
+    assert(is_ok(validate_mount_point("/mnt/.usb")), "dot-prefixed name still ok");
+    assert(is_ok(validate_mount_point("/mnt/usb.")), "dot-suffixed name still ok");
+    assert(is_ok(validate_mount_point("/mnt/...")), "'...' name still ok");
+    # 2.4.1 (audit I163): a trailing '/' made the lstat guard follow a
+    # symlinked final component.
+    assert(is_ok(validate_mount_point("/mnt/usb/")) == 0, "trailing slash refused");
     return 0;
 }
 
@@ -2230,6 +2260,797 @@ fn test_linux_dm_listener() {
 # Main test runner
 # ===================================================================
 
+# ===================================================================
+# 2.4.1: classification from kernel facts (audit I177 / I179 / I185)
+# ===================================================================
+#
+# The kernel uevent group yukti binds carries no udevd keys (no ID_BUS,
+# no ID_CDROM, no ID_DRIVE_FLASH_SD), and neither does enumeration's
+# sysfs walk. Before 2.4.1 every USB stick, optical drive and SD card
+# from either path classified as DC_BLOCK_INTERNAL with no removable
+# caps, and a monitor filtered on DC_USB_STORAGE dropped every event.
+# These buffers are byte-for-byte the kernel's group-1 format.
+
+var _ku_buf = 0;
+var _ku_len = 0;
+
+fn _ku_add(kv_cstr) {
+    var n = strlen(kv_cstr);
+    memcpy(_ku_buf + _ku_len, kv_cstr, n);
+    store8(_ku_buf + _ku_len + n, 0);
+    _ku_len = _ku_len + n + 1;
+    return 0;
+}
+
+fn _ku_start(header_cstr) {
+    if (_ku_buf == 0) { _ku_buf = alloc(4096); }
+    _ku_len = 0;
+    _ku_add(header_cstr);
+    return 0;
+}
+
+fn _ku_parse() { return parse_uevent(_ku_buf, _ku_len); }
+
+# One field from two halves, for paths too long for one source line.
+fn _ku_add2(a_cstr, b_cstr) {
+    var na = strlen(a_cstr);
+    var nb = strlen(b_cstr);
+    memcpy(_ku_buf + _ku_len, a_cstr, na);
+    memcpy(_ku_buf + _ku_len + na, b_cstr, nb);
+    store8(_ku_buf + _ku_len + na + nb, 0);
+    _ku_len = _ku_len + na + nb + 1;
+    return 0;
+}
+
+fn _ku_usb_disk() {
+    _ku_start("add@/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=8");
+    _ku_add("MINOR=16");
+    _ku_add("DEVNAME=sdb");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("DISKSEQ=9");
+    _ku_add("SEQNUM=4410");
+    return _ku_parse();
+}
+
+fn test_kernel_class_usb() {
+    test_group("kernel-fact classification");
+    var e = _ku_usb_disk();
+    assert(e != 0, "kernel usb uevent parses");
+    var cls = classify_device(e);
+    assert_eq(cls, DC_USB_STORAGE, "kernel usb disk -> usb-storage");
+    var caps = extract_capabilities(e, cls);
+    assert((caps & CAP_REMOVABLE) != 0, "kernel usb disk is removable");
+    assert((caps & CAP_EJECT) != 0, "kernel usb disk is ejectable");
+
+    _ku_start("add@/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb/sdb1");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb/sdb1");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=8");
+    _ku_add("MINOR=17");
+    _ku_add("DEVNAME=sdb1");
+    _ku_add("DEVTYPE=partition");
+    _ku_add("PARTN=1");
+    _ku_add("SEQNUM=4411");
+    var p = _ku_parse();
+    assert_eq(classify_device(p), DC_USB_STORAGE, "kernel usb partition -> usb-storage");
+
+    # A Pi 4's xHCI sits behind PCIe; the hub is still a usb<N> component.
+    if (_ku_buf == 0) { _ku_buf = alloc(4096); }
+    _ku_len = 0;
+    _ku_add2("add@/devices/platform/scb/fd500000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0",
+      "/usb2/2-1/2-1:1.0/host0/target0:0:0/0:0:0:0/block/sda");
+    _ku_add("ACTION=add");
+    _ku_add2("DEVPATH=/devices/platform/scb/fd500000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0",
+      "/usb2/2-1/2-1:1.0/host0/target0:0:0/0:0:0:0/block/sda");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=8");
+    _ku_add("MINOR=0");
+    _ku_add("DEVNAME=sda");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=12");
+    assert_eq(classify_device(_ku_parse()), DC_USB_STORAGE, "pi4 usb3 disk -> usb-storage");
+    return 0;
+}
+
+fn test_kernel_class_optical() {
+    _ku_start("change@/devices/pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sr0");
+    _ku_add("ACTION=change");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sr0");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DISK_MEDIA_CHANGE=1");
+    _ku_add("MAJOR=11");
+    _ku_add("MINOR=0");
+    _ku_add("DEVNAME=sr0");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=4500");
+    var e = _ku_parse();
+    var cls = classify_device(e);
+    assert_eq(cls, DC_OPTICAL, "kernel sata sr0 -> optical");
+    var caps = extract_capabilities(e, cls);
+    assert((caps & CAP_TRAY_CONTROL) != 0, "kernel sr0 has tray control");
+    assert((caps & CAP_MEDIA_CHANGE) != 0, "kernel sr0 has media change");
+
+    # A USB DVD writer sits under a usb<N> hub: optical wins.
+    _ku_start("add@/devices/pci0000:00/0000:00:14.0/usb2/2-3/2-3:1.0/host7/target7:0:0/7:0:0:0/block/sr1");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:14.0/usb2/2-3/2-3:1.0/host7/target7:0:0/7:0:0:0/block/sr1");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=11");
+    _ku_add("MINOR=1");
+    _ku_add("DEVNAME=sr1");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=4501");
+    assert_eq(classify_device(_ku_parse()), DC_OPTICAL, "usb dvd writer -> optical, not usb-storage");
+    return 0;
+}
+
+fn test_kernel_class_internal() {
+    _ku_start("add@/devices/pci0000:00/0000:00:1d.0/0000:3d:00.0/nvme/nvme0/nvme0n1");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:1d.0/0000:3d:00.0/nvme/nvme0/nvme0n1");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=259");
+    _ku_add("MINOR=0");
+    _ku_add("DEVNAME=nvme0n1");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=7");
+    assert_eq(classify_device(_ku_parse()), DC_BLOCK_INTERNAL, "kernel nvme -> block-internal");
+
+    # A component that merely starts with "usb" is not a hub.
+    _ku_start("add@/devices/platform/usbhost/block/sdc");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/platform/usbhost/block/sdc");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("MAJOR=8");
+    _ku_add("MINOR=32");
+    _ku_add("DEVNAME=sdc");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=8");
+    assert_eq(classify_device(_ku_parse()), DC_BLOCK_INTERNAL, "'usbhost' component is not a usb hub");
+    return 0;
+}
+
+fn test_kernel_class_monitor_filter() {
+    # The monitor path end to end: a [DC_USB_STORAGE] filter used to drop
+    # every kernel event, because none of them carried ID_BUS.
+    var mon = alloc(32);
+    store64(mon + 0, 0 - 1);
+    store64(mon + 8, 0);
+    var filt = vec_new();
+    vec_push(filt, DC_USB_STORAGE);
+    store64(mon + 16, filt);
+    store64(mon + 24, 0);
+    _uh_seen = 0;
+    _udev_handle_event(mon, &_uh_listener, _ku_usb_disk());
+    assert_eq(_uh_seen, 1, "usb-storage filter delivers a kernel usb add");
+    return 0;
+}
+
+# SD vs eMMC: the card's own `type` attribute decides.
+fn test_kernel_class_sd() {
+    var root = "/tmp/yukti_mock_mmc";
+    _kt_rm_tree(root);
+    xmkdir_p(_mock_path(root, "/sd/device"), 493);
+    xmkdir_p(_mock_path(root, "/sd/mmcblk0p1"), 493);
+    xmkdir_p(_mock_path(root, "/emmc/device"), 493);
+    _mock_write(_mock_path(root, "/sd/device/type"), "SD\n");
+    _mock_write(_mock_path(root, "/emmc/device/type"), "MMC\n");
+
+    var e = udev_event_new(str_from("add"), str_from(_mock_path(root, "/sd")),
+      str_from("/dev/mmcblk0"), str_from("block"), str_from("disk"), map_new());
+    assert_eq(classify_device(e), DC_SD_CARD, "mmcblk with card type SD -> sd-card");
+
+    var p = udev_event_new(str_from("add"), str_from(_mock_path(root, "/sd/mmcblk0p1")),
+      str_from("/dev/mmcblk0p1"), str_from("block"), str_from("partition"), map_new());
+    assert_eq(classify_device(p), DC_SD_CARD, "SD partition reads its disk's card type");
+
+    var m = udev_event_new(str_from("add"), str_from(_mock_path(root, "/emmc")),
+      str_from("/dev/mmcblk1"), str_from("block"), str_from("disk"), map_new());
+    assert_eq(classify_device(m), DC_BLOCK_INTERNAL, "eMMC (card type MMC) stays internal");
+
+    _kt_rm_tree(root);
+    return 0;
+}
+
+# Remove a mock tree: symlinks are unlinked, never followed.
+fn _kt_rm_tree(path_cstr) {
+    var lb[8];
+    if (xreadlink(path_cstr, &lb, 8) > 0) {
+        xunlink(path_cstr);
+        return 0;
+    }
+    var p = str_from(path_cstr);
+    if (is_dir(p) == 0) {
+        xunlink(path_cstr);
+        return 0;
+    }
+    var entries = dir_list(p);
+    if (entries != 0) {
+        var n = vec_len(entries);
+        for (var i = 0; i < n; i = i + 1) {
+            var name = vec_get(entries, i);
+            var skip = 0;
+            if (str_eq_cstr(name, ".")) { skip = 1; }
+            if (str_eq_cstr(name, "..")) { skip = 1; }
+            if (skip == 0) {
+                var sb = str_builder_new();
+                str_builder_add_cstr(sb, path_cstr);
+                str_builder_add_cstr(sb, "/");
+                str_builder_add_str(sb, name);
+                _kt_rm_tree(str_cstr(str_builder_build(sb)));
+            }
+        }
+    }
+    xrmdir(path_cstr);
+    return 0;
+}
+
+# One block device in the kernel's symlinked layout: the real directory
+# under devices/, and block/<name> -> ../devices/<chain>/block/<name>.
+fn _kt_block(root, chain_cstr, name_cstr, removable_cstr) {
+    var real = str_builder_new();
+    str_builder_add_cstr(real, root);
+    str_builder_add_cstr(real, "/devices/");
+    str_builder_add_cstr(real, chain_cstr);
+    str_builder_add_cstr(real, "/block/");
+    str_builder_add_cstr(real, name_cstr);
+    var real_dir = str_builder_build(real);
+    xmkdir_p(str_cstr(real_dir), 493);
+
+    var sz = str_builder_new();
+    str_builder_add_str(sz, real_dir);
+    str_builder_add_cstr(sz, "/size");
+    _mock_write(str_cstr(str_builder_build(sz)), "2048\n");
+    var rm = str_builder_new();
+    str_builder_add_str(rm, real_dir);
+    str_builder_add_cstr(rm, "/removable");
+    _mock_write(str_cstr(str_builder_build(rm)), removable_cstr);
+
+    var tgt = str_builder_new();
+    str_builder_add_cstr(tgt, "../devices/");
+    str_builder_add_cstr(tgt, chain_cstr);
+    str_builder_add_cstr(tgt, "/block/");
+    str_builder_add_cstr(tgt, name_cstr);
+    var lnk = str_builder_new();
+    str_builder_add_cstr(lnk, root);
+    str_builder_add_cstr(lnk, "/block/");
+    str_builder_add_cstr(lnk, name_cstr);
+    xsymlink(str_cstr(str_builder_build(tgt)), str_cstr(str_builder_build(lnk)));
+    return real_dir;
+}
+
+fn _kt_partition(real_dir, part_cstr) {
+    var pd = str_builder_new();
+    str_builder_add_str(pd, real_dir);
+    str_builder_add_cstr(pd, "/");
+    str_builder_add_cstr(pd, part_cstr);
+    var part_dir = str_builder_build(pd);
+    xmkdir_p(str_cstr(part_dir), 493);
+    var pf = str_builder_new();
+    str_builder_add_str(pf, part_dir);
+    str_builder_add_cstr(pf, "/partition");
+    _mock_write(str_cstr(str_builder_build(pf)), "1\n");
+    return 0;
+}
+
+fn test_kernel_class_enumerate() {
+    var root = "/tmp/yukti_mock_sys_k";
+    _kt_rm_tree(root);
+    xmkdir_p(_mock_path(root, "/block"), 493);
+
+    var usb = _kt_block(root,
+      "pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host6/target6:0:0/6:0:0:0",
+      "sdy", "1\n");
+    _kt_partition(usb, "sdy1");
+    # A USB HDD reports removable=0; the bus still makes it usb-storage.
+    _kt_block(root,
+      "pci0000:00/0000:00:14.0/usb2/2-2/2-2:1.0/host8/target8:0:0/8:0:0:0",
+      "sdw", "0\n");
+    _kt_block(root,
+      "pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0",
+      "sr7", "1\n");
+    _kt_block(root,
+      "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0",
+      "sdx", "0\n");
+
+    var r_tag, r = enumerate_devices(str_from(root));
+    assert(is_ok(r_tag), "enumerate over a symlinked mock root");
+    var devices = r;
+
+    var sdy = _mock_find(devices, "/dev/sdy");
+    assert(sdy != 0, "usb disk enumerated");
+    if (sdy != 0) {
+        assert_eq(di_class(sdy), DC_USB_STORAGE, "enumerated usb disk -> usb-storage");
+        assert(device_info_has_cap(sdy, CAP_EJECT), "enumerated usb disk is ejectable");
+    }
+    var sdy1 = _mock_find(devices, "/dev/sdy1");
+    assert(sdy1 != 0, "usb partition enumerated");
+    if (sdy1 != 0) {
+        assert_eq(di_class(sdy1), DC_USB_STORAGE, "enumerated usb partition -> usb-storage");
+        assert(device_info_has_cap(sdy1, CAP_REMOVABLE), "enumerated usb partition is removable");
+    }
+    var sdw = _mock_find(devices, "/dev/sdw");
+    assert(sdw != 0, "usb hdd enumerated");
+    if (sdw != 0) {
+        assert_eq(di_class(sdw), DC_USB_STORAGE, "usb hdd (removable=0) -> usb-storage");
+    }
+    var sr7 = _mock_find(devices, "/dev/sr7");
+    assert(sr7 != 0, "optical enumerated");
+    if (sr7 != 0) {
+        assert_eq(di_class(sr7), DC_OPTICAL, "enumerated sr7 -> optical");
+        assert(device_info_has_cap(sr7, CAP_TRAY_CONTROL), "enumerated sr7 has tray control");
+    }
+    var sdx = _mock_find(devices, "/dev/sdx");
+    assert(sdx != 0, "sata disk enumerated");
+    if (sdx != 0) {
+        assert_eq(di_class(sdx), DC_BLOCK_INTERNAL, "enumerated sata disk stays internal");
+    }
+
+    _kt_rm_tree(root);
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: storage_mount options, mount data, errno classes (audit
+# I160 / I168 / I169 / I170). mount(2) needs root, so the pure pieces
+# storage_mount is built from are gated here.
+# ===================================================================
+
+fn test_mount_option_words() {
+    test_group("mount options");
+    # "ro" in the options string mounted read-write before 2.4.1.
+    var f = _parse_mount_flags(str_from("ro,nosuid"), 0);
+    assert((f & _YK_MS_RDONLY) != 0, "options 'ro' sets MS_RDONLY");
+    assert((f & _YK_MS_NOSUID) != 0, "options 'nosuid' still sets MS_NOSUID");
+    var d = _parse_mount_flags(str_from("nosuid,nodev"), 0);
+    assert_eq(d & _YK_MS_RDONLY, 0, "default options stay read-write");
+    var t = _parse_mount_flags(str_from("noatime, sync ,lazytime"), 0);
+    assert((t & _YK_MS_NOATIME) != 0, "noatime maps");
+    assert((t & _YK_MS_SYNCHRONOUS) != 0, "padded ' sync ' maps");
+    assert((t & _YK_MS_LAZYTIME) != 0, "lazytime maps");
+
+    assert_eq(_mount_user_data(str_from("nosuid,nodev")), 0, "default options carry no data");
+    var u = _mount_user_data(str_from("nosuid,uid=1000,ro,umask=077"));
+    assert(u != 0, "fs options become data");
+    if (u != 0) {
+        assert(str_eq_cstr(u, "uid=1000,umask=077"), "data keeps fs options, drops flag words");
+    }
+    return 0;
+}
+
+fn test_mount_data_for() {
+    assert(streq(_mount_data_for("ext4", 0), "errors=remount-ro"), "ext4 gets errors=remount-ro");
+    assert(streq(_mount_data_for("ext2", 0), "errors=remount-ro"), "ext2 gets errors=remount-ro");
+    assert(streq(_mount_data_for("ext3", str_from("noload")), "noload,errors=remount-ro"),
+      "ext3 appends to caller data");
+    assert(streq(_mount_data_for("ext4", str_from("errors=continue")), "errors=continue"),
+      "an explicit errors= policy is kept");
+    assert_eq(_mount_data_for("vfat", 0), 0, "vfat without options passes no data");
+    assert(streq(_mount_data_for("vfat", str_from("uid=1000")), "uid=1000"), "vfat passes caller data");
+    return 0;
+}
+
+fn test_mount_errno_classes() {
+    assert(_mount_errno_is_ro(13), "EACCES -> retry read-only");
+    assert(_mount_errno_is_ro(30), "EROFS -> retry read-only");
+    assert(_mount_errno_is_ro(22) == false, "EINVAL is not a read-only refusal");
+    assert(_mount_errno_is_wrong_type(22), "EINVAL -> next type");
+    assert(_mount_errno_is_wrong_type(19), "ENODEV -> next type");
+    assert(_mount_errno_is_wrong_type(15), "ENOTBLK -> next type");
+    assert(_mount_errno_is_wrong_type(16) == false, "EBUSY stops the scan");
+    assert(_mount_errno_is_wrong_type(13) == false, "EACCES stops the scan");
+    assert_eq(filesystem_from_str("ntfs3"), FS_NTFS, "ntfs3 is NTFS");
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: change uevents, netlink overrun, unreadable /sys/block
+# (audit I196 / I199 / I189)
+# ===================================================================
+
+fn _ku_change(extra_cstr) {
+    _ku_start("change@/devices/pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sr0");
+    _ku_add("ACTION=change");
+    _ku_add("DEVPATH=/devices/pci0000:00/0000:00:1f.2/ata2/host1/target1:0:0/1:0:0:0/block/sr0");
+    _ku_add("SUBSYSTEM=block");
+    if (extra_cstr != 0) { _ku_add(extra_cstr); }
+    _ku_add("MAJOR=11");
+    _ku_add("MINOR=0");
+    _ku_add("DEVNAME=sr0");
+    _ku_add("DEVTYPE=disk");
+    _ku_add("SEQNUM=4600");
+    return _ku_parse();
+}
+
+fn test_change_event_kinds() {
+    test_group("change events");
+    var media = udev_event_to_device_event(_ku_change("DISK_MEDIA_CHANGE=1"));
+    assert(media != 0, "DISK_MEDIA_CHANGE=1 is delivered");
+    if (media != 0) { assert_eq(de_kind(media), EK_MEDIA_CHANGED, "DISK_MEDIA_CHANGE=1 -> media-changed"); }
+    var eject = udev_event_to_device_event(_ku_change("DISK_EJECT_REQUEST=1"));
+    assert(eject != 0, "DISK_EJECT_REQUEST=1 is delivered");
+    if (eject != 0) { assert_eq(de_kind(eject), EK_MEDIA_CHANGED, "DISK_EJECT_REQUEST=1 -> media-changed"); }
+    # A partition re-read / resize / synthetic trigger is not a media change.
+    assert_eq(udev_event_to_device_event(_ku_change(0)), 0, "plain change is dropped");
+    assert_eq(udev_event_to_device_event(_ku_change("RESIZE=1")), 0, "resize change is dropped");
+    assert_eq(udev_event_to_device_event(_ku_change("DISK_MEDIA_CHANGE=0")), 0, "DISK_MEDIA_CHANGE=0 is dropped");
+    return 0;
+}
+
+fn test_udev_overrun_and_enum_error() {
+    assert(_udev_recv_overrun(0 - 105), "ENOBUFS is an overrun");
+    assert(_udev_recv_overrun(0 - 11) == false, "EAGAIN is not an overrun");
+    assert(_udev_recv_overrun(0) == false, "0 is not an overrun");
+    assert(_udev_recv_overrun(512) == false, "a datagram is not an overrun");
+
+    var r_tag, r = enumerate_devices(str_from("/tmp/yukti_no_such_sysfs_root"));
+    assert(is_ok(r_tag) == 0, "a missing /sys/block is an error, not 0 devices");
+    if (is_ok(r_tag) == 0) {
+        assert_eq(yukti_err_kind(r), YUKTI_ERR_UDEV, "enumerate failure is UDEV");
+    }
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: partition-table hardening (audit I129 / I136 / I131 / I134)
+# ===================================================================
+
+var _pti = 0;
+
+fn _pti_reset(nbytes) {
+    if (_pti == 0) { _pti = alloc(4096); }
+    memset(_pti, 0, 4096);
+    return nbytes;
+}
+
+fn _pti_write(path_cstr, nbytes) {
+    xunlink(path_cstr);
+    var fd = xopen(path_cstr, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) { return 0 - 1; }
+    sys_write(fd, _pti, nbytes);
+    sys_close(fd);
+    return 0;
+}
+
+fn test_pt_vbr_is_not_mbr() {
+    test_group("partition hardening");
+    var img = "/tmp/yukti_pt_vbr.img";
+    # A Windows FAT32 boot sector: jump + OEM id, then boot-code TEXT across
+    # bytes 446-509, then 0x55AA. Byte 446 is 'R' (0x52).
+    _pti_reset(512);
+    store8(_pti, 0xEB); store8(_pti + 1, 0x58); store8(_pti + 2, 0x90);
+    memcpy(_pti + 3, "MSDOS5.0", 8);
+    memcpy(_pti + 446, "Remove disks or other media.    Disk error    Press any key to restart", 62);
+    store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
+    _pti_write(img, 512);
+    var r_tag, r = read_partition_table(img);
+    assert(is_ok(r_tag), "a VBR is read without error");
+    if (is_ok(r_tag)) {
+        assert_eq(pt_type(r), PT_NONE, "a FAT boot sector is not an MBR");
+        assert_eq(partition_count(r), 0, "no phantom partitions from boot code");
+    }
+
+    # A real MBR: indicator 0x80, type 0x83, start 2048, 4096 sectors.
+    _pti_reset(512);
+    store8(_pti + 446, 0x80);
+    store8(_pti + 446 + 4, 0x83);
+    store32(_pti + 446 + 8, 2048);
+    store32(_pti + 446 + 12, 4096);
+    store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
+    _pti_write(img, 512);
+    var m_tag, m = read_partition_table(img);
+    assert(is_ok(m_tag), "a real MBR parses");
+    if (is_ok(m_tag)) {
+        assert_eq(pt_type(m), PT_MBR, "indicator 0x80 is still an MBR");
+        assert_eq(partition_count(m), 1, "the one MBR entry");
+    }
+    xunlink(img);
+    return 0;
+}
+
+# PMBR at LBA 0, header at LBA 1 with entry array start `start_lba` and
+# `count` entries; the file is `nbytes` long.
+fn _pti_gpt(start_lba, count, nbytes) {
+    _pti_reset(nbytes);
+    store8(_pti + 446 + 4, 0xEE);
+    store32(_pti + 446 + 8, 1);
+    store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
+    memcpy(_pti + 512, "EFI PART", 8);
+    store64(_pti + 512 + 72, start_lba);
+    store32(_pti + 512 + 80, count);
+    store32(_pti + 512 + 84, 128);
+    return 0;
+}
+
+fn test_pt_gpt_entry_array_errors() {
+    var img = "/tmp/yukti_pt_gpt.img";
+    _pti_gpt(1, 4, 2048);
+    _pti_write(img, 2048);
+    var a_tag, a = read_partition_table(img);
+    assert(is_ok(a_tag) == 0, "entry array at LBA 1 is an error, not an empty GPT");
+    if (is_ok(a_tag) == 0) { assert_eq(yukti_err_kind(a), YUKTI_ERR_PARSE, "LBA 1 is a parse error"); }
+
+    # Array at LBA 2, 4 entries (512 B) promised, but the file ends at 1024.
+    _pti_gpt(2, 4, 1024);
+    _pti_write(img, 1024);
+    var t_tag, t = read_partition_table(img);
+    assert(is_ok(t_tag) == 0, "a truncated entry array is an error");
+    if (is_ok(t_tag) == 0) { assert_eq(yukti_err_kind(t), YUKTI_ERR_IO, "truncation is an I/O error"); }
+
+    # The same header over a complete (all-empty) array is a valid GPT.
+    _pti_gpt(2, 4, 2048);
+    _pti_write(img, 2048);
+    var g_tag, g = read_partition_table(img);
+    assert(is_ok(g_tag), "a complete empty array parses");
+    if (is_ok(g_tag)) { assert_eq(pt_type(g), PT_GPT, "complete array is GPT"); }
+    xunlink(img);
+    return 0;
+}
+
+fn test_pt_refuses_fifo() {
+    var fifo = "/tmp/yukti_pt_fifo";
+    xunlink(fifo);
+    # mknodat(AT_FDCWD, path, S_IFIFO | 0600, 0). The open used to block
+    # forever waiting for a writer.
+    var mk = sys_mknodat(0 - 100, fifo, 4096 + 384, 0);
+    if (mk == 0) {
+        var r_tag, r = read_partition_table(fifo);
+        assert(is_ok(r_tag) == 0, "a FIFO is refused, not opened");
+        xunlink(fifo);
+    }
+    var d_tag, d = read_partition_table("/tmp");
+    assert(is_ok(d_tag) == 0, "a directory is refused");
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: network mounts carry the server address (audit I101)
+# ===================================================================
+
+fn test_net_mount_server_address() {
+    test_group("network mount address");
+    var nfs = network_share_new(str_from("10.0.0.1"), str_from("/export"), NET_FS_NFS);
+    assert(str_eq_cstr(_build_nfs_options(nfs), "nolock,addr=10.0.0.1"), "nfs data carries addr=");
+    var nfs4 = network_share_new(str_from("192.168.7.254"), str_from("/"), NET_FS_NFS4);
+    assert(str_eq_cstr(_build_nfs_options(nfs4), "nolock,addr=192.168.7.254"), "nfs4 data carries addr=");
+    var smb = network_share_new(str_from("192.0.2.10"), str_from("/pub"), NET_FS_SMB);
+    assert(str_eq_cstr(_build_smb_options(smb), "guest,ip=192.0.2.10"), "smb data carries ip=");
+    # Names carry no address (and are refused before mount(2) below).
+    var named = network_share_new(str_from("nas.invalid"), str_from("/x"), NET_FS_NFS);
+    assert(str_eq_cstr(_build_nfs_options(named), "nolock"), "a host name adds no addr=");
+    # The whole Str must parse: an embedded NUL is not an IPv4 literal.
+    var nul_host = str_from_buf("10.0.0.1\0x", 10);
+    var nul_share = network_share_new(nul_host, str_from("/x"), NET_FS_NFS);
+    assert(_share_ipv4(nul_share) < 0, "embedded NUL host is not an address");
+    return 0;
+}
+
+fn _net_refused(share, mp_cstr, want_cstr) {
+    var base = sakshi_span_depth();
+    var r_tag, r = network_mount(share, mp_cstr);
+    assert(is_ok(r_tag) == 0, "refused");
+    if (is_ok(r_tag) == 0) {
+        assert_eq(yukti_err_kind(r), YUKTI_ERR_MOUNT_FAILED, "refusal is MOUNT_FAILED");
+        assert(str_contains_cstr(yukti_err_detail(r), want_cstr), "refusal names the reason");
+    }
+    assert_eq(is_dir(str_from(mp_cstr)), 0, "refusal leaves no directory");
+    assert_eq(sakshi_span_depth(), base, "refusal keeps spans balanced");
+    return 0;
+}
+
+fn test_net_mount_refusals() {
+    var mp = "/tmp/yukti_net_refuse_mp";
+    xrmdir(mp);
+    _net_refused(network_share_new(str_from("nas.invalid"), str_from("/export"), NET_FS_NFS), mp, "nas.invalid");
+    _net_refused(network_share_new(str_from("nas.local"), str_from("/pub"), NET_FS_SMB), mp, "nas.local");
+    _net_refused(network_share_new(str_from("10.0.0.1"), str_from("/x"), 7), mp, "unsupported");
+
+    # An IPv6 literal SMB host is the kernel's to judge, not refused here.
+    var v6 = network_share_new(str_from("::1"), str_from("/pub"), NET_FS_SMB);
+    var v_tag, v = network_mount(v6, mp);
+    if (is_ok(v_tag) == 0) {
+        assert(str_contains_cstr(yukti_err_detail(v), "no resolver") == 0, "an IPv6 SMB host passes the host check");
+    } else {
+        network_unmount(mp);
+    }
+    xrmdir(mp);
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: device_db reopen keeps patra state; preferences are replaced,
+# never lost (audit I071 / I080)
+# ===================================================================
+
+fn test_db_open_keeps_host_patra_state() {
+    test_group("device_db 2.4.1");
+    var path = "/tmp/yukti_241_init.patra";
+    xunlink(path);
+    device_db_open(path);
+    # A host arms patra's page cache; a later yukti open must not disarm it.
+    patra_cache_enable(1);
+    device_db_open(path);
+    assert_eq(patra_cache_enabled(), 1, "device_db_open leaves the host's page cache armed");
+    patra_cache_enable(0);
+    device_db_close();
+    xunlink(path);
+    return 0;
+}
+
+fn test_db_preference_replace_never_loses() {
+    var path = "/tmp/yukti_241_pref.patra";
+    xunlink(path);
+    device_db_open(path);
+    var serial = str_from("SN-241");
+    assert_eq(device_db_set_preference(serial, str_from("/mnt/a"), 0, str_from("vfat"), 1), 0, "first set ok");
+    assert_eq(device_db_set_preference(serial, str_from("/mnt/b"), 1, str_from("ext4"), 0), 0, "replace ok");
+    var p = device_db_get_preference(serial);
+    assert(p != 0, "replaced preference present");
+    if (p != 0) {
+        assert(str_eq_cstr(pref_mount_point(p), "/mnt/b"), "replace took the new mount point");
+        assert_eq(pref_read_only(p), 1, "replace took the new read_only");
+    }
+
+    # A write patra refuses (a negative flag fails to parse) must leave the
+    # stored row alone and say so. DELETE-then-INSERT destroyed it.
+    var bad = device_db_set_preference(serial, str_from("/mnt/c"), 0 - 1, str_from("ntfs"), 0);
+    assert(bad != 0, "a refused write reports patra's code");
+    var q = device_db_get_preference(serial);
+    assert(q != 0, "a refused write does not delete the preference");
+    if (q != 0) {
+        assert(str_eq_cstr(pref_mount_point(q), "/mnt/b"), "a refused write keeps the old value");
+    }
+    device_db_close();
+    xunlink(path);
+    return 0;
+}
+
+# ===================================================================
+# 2.4.1: network_list_mounted unescapes; the probe is bounded
+# (audit I105 / I106 / I110)
+# ===================================================================
+
+fn test_net_list_parse() {
+    test_group("network list / probe");
+    var tb = str_builder_new();
+    str_builder_add_cstr(tb, "# comment\n//nas/My\\040Share /mnt/s cifs rw 0 0\n");
+    str_builder_add_cstr(tb, "//nas3/pub /mnt/p smb3 rw 0 0\n10.0.0.2:/srv/a\\040b /mnt/n nfs4 rw 0 0\n");
+    str_builder_add_cstr(tb, "/dev/sda1 / ext4 rw 0 0\n");
+    var t = str_builder_build(tb);
+    var shares = _network_shares_from(t);
+    assert_eq(vec_len(shares), 3, "cifs, smb3 and nfs4 shares listed; ext4 and the comment are not");
+    if (vec_len(shares) == 3) {
+        var a = vec_get(shares, 0);
+        assert(str_eq_cstr(ns_host(a), "nas"), "smb host");
+        assert(str_eq_cstr(ns_path(a), "/My Share"), "smb share path is unescaped");
+        assert_eq(ns_fs_type(vec_get(shares, 1)), NET_FS_SMB, "smb3 is SMB");
+        var n = vec_get(shares, 2);
+        assert(str_eq_cstr(ns_path(n), "/srv/a b"), "nfs path is unescaped");
+        assert_eq(ns_fs_type(n), NET_FS_NFS4, "nfs4 kind");
+    }
+    assert_eq(vec_len(_network_shares_from(0)), 0, "no table, no shares");
+    return 0;
+}
+
+fn test_net_probe_bounded() {
+    assert_eq(network_probe_host("127.0.0.1", 0), 0, "port 0 refused");
+    assert_eq(network_probe_host("127.0.0.1", 70000), 0, "port > 65535 refused");
+    assert_eq(network_probe_host("nas.local", 445), 0, "a name is not probed");
+    # Closed loopback port: refused at once.
+    var t0 = clock_now_ms();
+    assert_eq(network_probe_host("127.0.0.1", 9), 0, "closed port is unreachable");
+    assert((clock_now_ms() - t0) < 1000, "a refused connect returns at once");
+    # TEST-NET-1 drops or fails: either way the probe is bounded by ~2 s,
+    # where a blocking connect waited ~130 s on a SYN-dropping route.
+    var t1 = clock_now_ms();
+    assert_eq(network_probe_host("192.0.2.1", 445), 0, "TEST-NET-1 is unreachable");
+    assert((clock_now_ms() - t1) < 5000, "an unanswered connect is bounded");
+    return 0;
+}
+
+# 2.4.1 (audit I088): the render node is read from <card>/device/drm/, not
+# computed as renderD(128 + card digit).
+fn _gpu_mock_card(root, card_cstr, drm_entry_cstr) {
+    var d = str_builder_new();
+    str_builder_add_cstr(d, root);
+    str_builder_add_cstr(d, "/class/drm/");
+    str_builder_add_cstr(d, card_cstr);
+    str_builder_add_cstr(d, "/device/drm/");
+    str_builder_add_cstr(d, drm_entry_cstr);
+    xmkdir_p(str_cstr(str_builder_build(d)), 493);
+    var v = str_builder_new();
+    str_builder_add_cstr(v, root);
+    str_builder_add_cstr(v, "/class/drm/");
+    str_builder_add_cstr(v, card_cstr);
+    str_builder_add_cstr(v, "/device/vendor");
+    _mock_write(str_cstr(str_builder_build(v)), "0x1002\n");
+    return 0;
+}
+
+fn _gpu_find(gpus, card_cstr) {
+    var n = vec_len(gpus);
+    for (var i = 0; i < n; i = i + 1) {
+        var g = vec_get(gpus, i);
+        if (str_eq_cstr(gpu_info_card_name(g), card_cstr)) { return g; }
+    }
+    return 0;
+}
+
+fn test_gpu_render_node_from_sysfs() {
+    test_group("gpu render node");
+    var root = "/tmp/yukti_mock_gpu";
+    _kt_rm_tree(root);
+    # card1 owns renderD128 (card0 is a display-only device with none).
+    _gpu_mock_card(root, "card1", "renderD128");
+    _gpu_mock_card(root, "card1", "card1");
+    _gpu_mock_card(root, "card0", "card0");
+    var gpus = enumerate_gpus_sysfs(str_from(root));
+    var c1 = _gpu_find(gpus, "card1");
+    assert(c1 != 0, "card1 enumerated");
+    if (c1 != 0) {
+        assert(gpu_info_render_node(c1) != 0, "card1 has a render node");
+        if (gpu_info_render_node(c1) != 0) {
+            assert(str_eq_cstr(gpu_info_render_node(c1), "/dev/dri/renderD128"),
+              "card1 -> its own renderD128, not renderD129");
+        }
+    }
+    var c0 = _gpu_find(gpus, "card0");
+    assert(c0 != 0, "card0 enumerated");
+    if (c0 != 0) {
+        assert_eq(gpu_info_render_node(c0), 0, "a display-only card has no render node");
+    }
+    _kt_rm_tree(root);
+    return 0;
+}
+
+# 2.4.1 (audit I115): optical failures carry their real kind.
+fn test_optical_errno_kinds() {
+    test_group("optical errors");
+    var a_tag, a = _optical_errno_err(123, "read TOC header", "/dev/sr0");
+    assert_eq(yukti_err_kind(a), YUKTI_ERR_NO_MEDIA, "ENOMEDIUM from an ioctl is NO_MEDIA, not TRAY_FAILED");
+    var b_tag, b = _optical_errno_err(2, "open", "/dev/sr9");
+    assert_eq(yukti_err_kind(b), YUKTI_ERR_DEVICE_NOT_FOUND, "ENOENT is DEVICE_NOT_FOUND");
+    var c_tag, c = _optical_errno_err(5, "eject ioctl", "/dev/sr0");
+    assert_eq(yukti_err_kind(c), YUKTI_ERR_TRAY_FAILED, "EIO stays TRAY_FAILED");
+    assert(str_contains_cstr(yukti_err_detail(c), "errno 5"), "the errno is kept in the detail");
+    var o_tag, o = open_tray("/dev/yukti-no-such-optical");
+    assert(is_ok(o_tag) == 0, "open_tray on a missing node fails");
+    if (is_ok(o_tag) == 0) {
+        assert_eq(yukti_err_kind(o), YUKTI_ERR_DEVICE_NOT_FOUND, "a missing node is DEVICE_NOT_FOUND");
+    }
+    return 0;
+}
+
+# 2.4.1 (audit I060): with threads active the unlocked recycle list is
+# bypassed, so a freed block is never handed to a second owner.
+fn test_device_info_recycle_threaded_gate() {
+    test_group("device_info threads");
+    var a = device_info_new(device_id_new_cstr("r:1"), str_from("/dev/r1"), DC_UNKNOWN);
+    device_info_free(a);
+    var b = device_info_new(device_id_new_cstr("r:2"), str_from("/dev/r2"), DC_UNKNOWN);
+    assert_eq(b, a, "single-threaded: the freed block is recycled");
+    device_info_free(b);
+
+    var saved = _threads_active;
+    _threads_active = 1;
+    var c = device_info_new(device_id_new_cstr("r:3"), str_from("/dev/r3"), DC_UNKNOWN);
+    assert(c != b, "threads active: the list is not popped");
+    device_info_free(c);
+    var d = device_info_new(device_id_new_cstr("r:4"), str_from("/dev/r4"), DC_UNKNOWN);
+    assert(d != c, "threads active: a free does not push");
+    _threads_active = saved;
+
+    # The block freed before threads started is still there afterwards.
+    var e = device_info_new(device_id_new_cstr("r:5"), str_from("/dev/r5"), DC_UNKNOWN);
+    assert_eq(e, b, "single-threaded again: the list resumes");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -2347,6 +3168,29 @@ fn main() {
     test_extract_capabilities_usb();
     test_extract_capabilities_optical();
     test_classify_and_extract();
+    test_kernel_class_usb();
+    test_kernel_class_optical();
+    test_kernel_class_internal();
+    test_kernel_class_monitor_filter();
+    test_kernel_class_sd();
+    test_kernel_class_enumerate();
+    test_mount_option_words();
+    test_mount_data_for();
+    test_mount_errno_classes();
+    test_change_event_kinds();
+    test_udev_overrun_and_enum_error();
+    test_pt_vbr_is_not_mbr();
+    test_pt_gpt_entry_array_errors();
+    test_pt_refuses_fifo();
+    test_net_mount_server_address();
+    test_net_mount_refusals();
+    test_db_open_keeps_host_patra_state();
+    test_db_preference_replace_never_loses();
+    test_net_list_parse();
+    test_net_probe_bounded();
+    test_gpu_render_node_from_sysfs();
+    test_optical_errno_kinds();
+    test_device_info_recycle_threaded_gate();
     test_device_info_from_udev();
     test_device_info_from_udev_optical();
     test_no_dev_path_error();

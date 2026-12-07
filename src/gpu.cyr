@@ -131,6 +131,27 @@ fn _parse_uevent_key(uevent_str, key_cstr): i64 {
     return 0;
 }
 
+# "/dev/dri/<renderDN>" for the card at sys_path (/sys/class/drm/cardN):
+# the first renderD* entry of <card>/device/drm/, or 0. (2.4.1)
+fn _gpu_render_node(sys_path): i64 {
+    var sb = str_builder_new();
+    str_builder_add_str(sb, sys_path);
+    str_builder_add_cstr(sb, "/device/drm");
+    var entries = dir_list(str_builder_build(sb));
+    if (entries == 0) { return 0; }
+    var n = vec_len(entries);
+    for (var i = 0; i < n; i = i + 1) {
+        var e = vec_get(entries, i);
+        if (_yk_starts_with_cstr(e, "renderD")) {
+            var rb = str_builder_new();
+            str_builder_add_cstr(rb, "/dev/dri/");
+            str_builder_add_str(rb, e);
+            return str_builder_build(rb);
+        }
+    }
+    return 0;
+}
+
 # ---------------------------------------------------------------------------
 # enumerate_gpus — discover GPU devices from /sys/class/drm/
 # ---------------------------------------------------------------------------
@@ -203,16 +224,13 @@ pub fn enumerate_gpus_sysfs(sysfs_root) {
             pci_slot = _parse_uevent_key(uevent, "PCI_SLOT_NAME");
         }
 
-        # Find matching render node (renderD128 for card0, renderD129 for card1, etc.)
-        var card_num = digit - 0x30;
-        var render_num = 128 + card_num;
-        var rnbuf[24];
-        var rnlen = fmt_int_buf(render_num, &rnbuf);
-        store8(&rnbuf + rnlen, 0);  # null-terminate
-        sb = str_builder_new();
-        str_builder_add_cstr(sb, "/dev/dri/renderD");
-        str_builder_add_cstr(sb, &rnbuf);
-        var render_node = str_builder_build(sb);
+        # 2.4.1 (audit I088): the render node was computed as
+        # renderD(128 + first digit of cardN), which is not how DRM numbers
+        # them: minors are allocated per device and per type, so card1 can
+        # be renderD128, a display-only card has none, and card10 read as
+        # card1. Read it from <card>/device/drm/ the way libdrm's
+        # drmGetRenderDeviceNameFromFd does; 0 when the card has none.
+        var render_node = _gpu_render_node(sys_path);
 
         # Build GpuInfo
         var g = alloc(64);

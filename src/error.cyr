@@ -108,67 +108,67 @@ pub fn yukti_err_to_str(e, sb) {
 # Convenience constructors for common errors
 # ---------------------------------------------------------------------------
 
-pub fn err_device_not_found(id) {
+pub fn err_device_not_found(id): Result {
     return Err(yukti_err_new(YUKTI_ERR_DEVICE_NOT_FOUND, id));
 }
 
-pub fn err_device_busy(path) {
+pub fn err_device_busy(path): Result {
     return Err(yukti_err_new(YUKTI_ERR_DEVICE_BUSY, path));
 }
 
-pub fn err_mount_failed(device, reason) {
+pub fn err_mount_failed(device, reason): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_MOUNT_FAILED, reason, device));
 }
 
-pub fn err_unmount_failed(mount_point, reason) {
+pub fn err_unmount_failed(mount_point, reason): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_UNMOUNT_FAILED, reason, mount_point));
 }
 
-pub fn err_eject_failed(device, reason) {
+pub fn err_eject_failed(device, reason): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_EJECT_FAILED, reason, device));
 }
 
-pub fn err_tray_failed(reason) {
+pub fn err_tray_failed(reason): Result {
     return Err(yukti_err_new(YUKTI_ERR_TRAY_FAILED, reason));
 }
 
-pub fn err_permission_denied(operation, path) {
+pub fn err_permission_denied(operation, path): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_PERMISSION_DENIED, operation, path));
 }
 
-pub fn err_udev(msg) {
+pub fn err_udev(msg): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV, msg));
 }
 
-pub fn err_already_mounted(device, mount_point) {
+pub fn err_already_mounted(device, mount_point): Result {
     return Err(yukti_err_new_ctx(YUKTI_ERR_ALREADY_MOUNTED, device, mount_point));
 }
 
-pub fn err_timeout(operation) {
+pub fn err_timeout(operation): Result {
     return Err(yukti_err_new(YUKTI_ERR_TIMEOUT, operation));
 }
 
-pub fn err_udev_socket(msg) {
+pub fn err_udev_socket(msg): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV_SOCKET, msg));
 }
 
-pub fn err_udev_parse(msg) {
+pub fn err_udev_parse(msg): Result {
     return Err(yukti_err_new(YUKTI_ERR_UDEV_PARSE, msg));
 }
 
-pub fn err_no_media(device) {
+pub fn err_no_media(device): Result {
     return Err(yukti_err_new(YUKTI_ERR_NO_MEDIA, device));
 }
 
-pub fn err_unsupported_fs(fs_type) {
+pub fn err_unsupported_fs(fs_type): Result {
     return Err(yukti_err_new(YUKTI_ERR_UNSUPPORTED_FS, fs_type));
 }
 
-pub fn err_io(msg) {
+pub fn err_io(msg): Result {
     return Err(yukti_err_new(YUKTI_ERR_IO, msg));
 }
 
-pub fn err_parse(msg) {
+pub fn err_parse(msg): Result {
     return Err(yukti_err_new(YUKTI_ERR_PARSE, msg));
 }
 
@@ -180,7 +180,7 @@ pub fn err_parse(msg) {
 # permission branch stored the cstr itself as the error's detail, which every
 # reader takes for a Str — yukti_err_to_str read its first 8 bytes as a data
 # pointer and crashed on a non-root mount's EPERM. It wraps it now (2.3.16).
-pub fn map_errno_to_err(errno, operation, path) {
+pub fn map_errno_to_err(errno, operation, path): Result {
     # EPERM=1, EACCES=13
     if (errno == 1) { return err_permission_denied(str_from(operation), path); }
     if (errno == 13) { return err_permission_denied(str_from(operation), path); }

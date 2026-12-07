@@ -179,11 +179,15 @@ surfaces that matter:
 
 ## Known Gaps
 
-- **No mount point canonicalisation.** We reject `..` and `//`
-  but do not resolve symlinks in the parent path before
-  `validate_mount_point`. A caller who constructs the mount
-  target from attacker-controlled components must pre-canonicalise
-  or live with the TOCTOU guard at `newfstatat` time.
+- **No mount point canonicalisation.** We reject `..`, `//`, `.`
+  components and a trailing `/` (the last two since 2.4.1: `/./etc`
+  passed the denylist, and a trailing slash made the final-component
+  `lstat` follow a symlink). We do not resolve symlinks in the parent
+  path before `validate_mount_point`, so an ancestor symlink bypasses
+  the denylist and the guard without any race (2026-12-06 audit I163;
+  the `/proc/self/fd` pin is on the roadmap). A caller who constructs
+  the mount target from attacker-controlled components must
+  pre-canonicalise or live with the TOCTOU guard at `newfstatat` time.
 - **No `open_tree`/`move_mount` path.** Linux 5.2+ offers
   `open_tree(2)` + `move_mount(2)` for atomic fd-based mount
   target pinning. We use the older `mount(2)` + `newfstatat`

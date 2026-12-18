@@ -1,6 +1,6 @@
-# A native Windows (PE) build reads the drive-relative `/proc/self/mountinfo`, `/proc/mounts` and `/sys/…` — another local user's plant answers the mount and block-device queries — OPEN
+# A native Windows (PE) build reads the drive-relative `/proc/self/mountinfo`, `/proc/mounts` and `/sys/…` — another local user's plant answers the mount and block-device queries
 
-**Status:** 🟡 **OPEN** — measured 2026-12-13 against yukti 2.5.0 (`f375fea`), on cass with the files planted.
+**Status:** ✅ **RESOLVED in 2.5.1** (2026-12-18), cyrius 6.7.21. Measured 2026-12-13 against yukti 2.5.0 (`f375fea`), on cass with the files planted. See [Resolution](#resolution-251). Archived.
 **Placement:** yukti's next patch release (after 2.5.0) — the user places it.
 **Discovered:** 2026-12-13, by cyrius 6.7.20's review of its Windows path rule (its w4lib lane, wine's file trace); the plant
 measured on cass (Windows 11). Reported to this repo by the cyrius session; cyrius vendors this repo's release byte-identical
@@ -8,6 +8,32 @@ and refolds the fix once it is released here.
 **Severity:** Medium — a silent wrong value: another local user's files become a Windows program's mount and block-device
 data. On Windows a `/`-rooted path is rooted on the CURRENT drive, and `C:\` lets any local user create `C:\proc`,
 `C:\sys`, `C:\run`; the native PE build reads them as Linux kernel files.
+
+## Resolution (2.5.1)
+
+Every path in `src/` goes to the stdlib through a `_yk_*` call in
+`src/syscalls.cyr` (`_yk_open`, `_yk_read_file`, `_yk_stat`, `_yk_lstat`,
+`_yk_readlink`, `_yk_mkdir`, `_yk_is_dir`, `_yk_file_exists`,
+`_yk_dir_list`, `_yk_dir_list_checked`). Their `CYRIUS_TARGET_WIN` arm
+answers a path in `/proc`, `/sys`, `/run` or `/dev` as Linux answers a
+missing file and opens nothing. That covers the sites below and the same
+shape in audio, device, gpu, linux, optical and partition.
+
+- **The program too.** `/usr/bin/udevadm` was started the same way: on cass a
+  program planted at `C:\usr\bin\udevadm` ran. Those calls are compiled out
+  of a Windows build.
+- **One seam, not an arm per site.** The readers also take a caller's own
+  root, which must keep working on Windows, so they stay in the PE build and
+  refuse the system trees at run time. The path strings are therefore still
+  in the PE image; nothing opens them.
+- **Measured.** The repro below on cass, same plant: 2.5.0 prints
+  `mount point: /planted-by-another-user`, 2.5.1 `mount point: none`.
+  `tests/tcyr/yukti_system_paths.tcyr` with `/proc`, `/sys`, `/run`, `/dev`
+  and `/usr` all planted there: 2.5.0 18 passed, 22 failed; 2.5.1 40 passed.
+  Under wine's file and process trace 2.5.0 names a `/`-rooted path 1,346
+  times, 2.5.1 never. CI runs both checks.
+
+The row in cyrius's own gate and its guide text are cyrius's, at the refold.
 
 ## Repro
 

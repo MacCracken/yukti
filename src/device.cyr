@@ -267,7 +267,7 @@ pub fn query_permissions(dev_path_cstr: cstring) {
     # the mode, st_gid as the uid, and padding as the gid on aarch64.
     # (2.3.4 audit; same class as the storage.cyr TOCTOU guard below.)
     var buf[STAT_BUFSZ];
-    var r = xstat(dev_path_cstr, &buf);
+    var r = _yk_stat(dev_path_cstr, &buf);
     if (r < 0) { return 0; }
 
     # & 0xFFFF (2.4.1, audit I065): Darwin's st_mode is a u16 with st_nlink
@@ -311,7 +311,7 @@ pub fn query_device_health(dev_name: Str) {
     var rot_path = str_builder_build(sb);
 
     var rot_buf[64];
-    var rot_n = file_read_all(str_cstr(rot_path), &rot_buf, 64);
+    var rot_n = _yk_read_file(str_cstr(rot_path), &rot_buf, 64);
     var rot_data = 0;
     if (rot_n > 0) { rot_data = &rot_buf; }
     if (rot_data != 0) {
@@ -331,7 +331,7 @@ pub fn query_device_health(dev_name: Str) {
     var sched_path = str_builder_build(sb2);
 
     var sched_buf[256];
-    var sched_n = file_read_all(str_cstr(sched_path), &sched_buf, 256);
+    var sched_n = _yk_read_file(str_cstr(sched_path), &sched_buf, 256);
     var sched_data = 0;
     if (sched_n > 0) { sched_data = &sched_buf; }
     if (sched_data != 0) {

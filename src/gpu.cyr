@@ -161,7 +161,7 @@ fn _gpu_render_node(sys_path): i64 {
     var sb = str_builder_new();
     str_builder_add_str(sb, sys_path);
     str_builder_add_cstr(sb, "/device/drm");
-    var entries = dir_list(str_builder_build(sb));
+    var entries = _yk_dir_list(str_builder_build(sb));
     if (entries == 0) { return 0; }
     var n = vec_len(entries);
     for (var i = 0; i < n; i = i + 1) {
@@ -194,7 +194,7 @@ pub fn enumerate_gpus_sysfs(sysfs_root: Str) {
     str_builder_add_cstr(sb, "/class/drm");
     var drm_dir = str_builder_build(sb);
 
-    var entries = dir_list(drm_dir);
+    var entries = _yk_dir_list(drm_dir);
     if (entries == 0) { return results; }
 
     var count = vec_len(entries);
@@ -305,7 +305,7 @@ pub fn gpu_count() {
     # 2.4.1 (audit I089): this built and kept a full GpuInfo per card (sysfs
     # reads, render-node lookup) only to count them: ~2.5 KB and ~67 us per
     # call. The card nodes are counted by name instead.
-    var entries = dir_list(str_from("/sys/class/drm"));
+    var entries = _yk_dir_list(str_from("/sys/class/drm"));
     if (entries == 0) { return 0; }
     var count = 0;
     var n = vec_len(entries);

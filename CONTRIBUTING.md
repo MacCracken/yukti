@@ -56,6 +56,10 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 - `str_builder` for formatting, not temp allocations
 - Kernel calls through stdlib wrappers (`sys_*`, `x*`) or a `_yk_*` bridge
   in `src/syscalls.cyr` — never raw `syscall()`; no libc, no external deps
+- A path goes to the kernel through a `_yk_*` call in `src/syscalls.cyr`
+  (`_yk_open`, `_yk_read_file`, `_yk_dir_list`, `_yk_stat`, ...), never
+  `xopen` / `file_read_all` / `dir_list` directly: on Windows those calls
+  answer `/proc`, `/sys`, `/run` and `/dev` as missing (CI checks it)
 - `sakshi_*` for logging; no raw `println` in library code
 - Type string parameters: `: Str` for a Str (a literal then converts at
   the call), `: cstring` for a cstr (a Str-typed value then warns). Neither
@@ -85,7 +89,7 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 
 ## Testing
 
-- 1452 assertions is the current floor — do not regress (CI enforces it)
+- 1467 assertions is the current floor — do not regress (CI enforces it)
 - The count must not depend on the host. When what a test checks differs
   by machine (is `/tmp` a mount point, is the user root, does a vendor file
   exist), run the same assertions everywhere and expect that machine's

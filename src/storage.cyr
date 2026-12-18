@@ -696,7 +696,7 @@ fn _mount_stream_line(kind, p, len, k1, k2): i64 {
 fn _mount_stream(path_cstr, kind, k1, k2, all): i64 {
     var found = 0;
     if (all == 1) { found = vec_new(); }
-    var fd = xopen(path_cstr, _YK_O_RDONLY);
+    var fd = _yk_open(path_cstr, _YK_O_RDONLY);
     if (fd < 0) { return found; }
     # One mapping per scan from the freelist's large path (mmap / munmap), so
     # nothing is retained per call; the bump heap would keep 192 KiB each time.
@@ -777,7 +777,7 @@ fn _blk_resolve_name(dev_path_cstr): i64 {
     var hops = 0;
     var more = 1;
     while (more == 1) {
-        var n = xreadlink(str_cstr(path), &lb, 512);
+        var n = _yk_readlink(str_cstr(path), &lb, 512);
         if (n <= 0) {
             more = 0;
         } elif (n >= 512) {
@@ -925,7 +925,7 @@ enum ProcReadConst {
 }
 
 pub fn read_procfs_text(path_cstr: cstring, cap) {
-    var fd = xopen(path_cstr, _YK_O_RDONLY);
+    var fd = _yk_open(path_cstr, _YK_O_RDONLY);
     if (fd < 0) { return 0; }
     var sb = str_builder_new();
     var chunk[4096];
@@ -1273,7 +1273,7 @@ fn _yk_fd_path(fd): i64 {
     str_builder_add_cstr(sb, "/proc/self/fd/");
     str_builder_add_int(sb, fd);
     var lb[4096];
-    var n = xreadlink(str_cstr(str_builder_build(sb)), &lb, 4096);
+    var n = _yk_readlink(str_cstr(str_builder_build(sb)), &lb, 4096);
     if (n <= 0) { return 0; }
     if (n >= 4096) { return 0; }
     return str_from_buf(&lb, n);
@@ -1432,14 +1432,14 @@ pub fn storage_mount(dev_path_cstr: cstring, options): Result {
 
     sakshi_span_enter("mount", 5);
 
-    # Create mount point directory, mode 0755. xmkdir (lib/io.cyr), not
-    # sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
+    # Create mount point directory, mode 0755. xmkdir (lib/io.cyr, through
+    # _yk_mkdir), not sys_mkdir: agnos's sys_mkdir takes (path, pathlen), not (path, mode).
     # 2.4.1 (audit I164): create /run/media itself first. It does not exist
     # until something makes it, and every auto mount point failed there as
     # "mount target stat failed". /run is root-owned, so the parent cannot
     # be pre-planted as a symlink; the lstat guard below stays the authority.
     if (_yk_starts_with_cstr(str_from(mount_cstr), "/run/media/")) {
-        xmkdir("/run/media", 493);
+        _yk_mkdir("/run/media", 493);
     }
 
     # The target, pinned (2.4.1, audit I163): see _mount_pin_parent. mount(2)
@@ -1631,7 +1631,7 @@ fn _blk_disk_of(sysfs_root_cstr, name): i64 {
         return 0;
     }
     var lb[1024];
-    var n = xreadlink(str_cstr(entry_s), &lb, 1024);
+    var n = _yk_readlink(str_cstr(entry_s), &lb, 1024);
     if (n <= 0) { return 0; }
     if (n >= 1024) { return 0; }
     var parts = str_split(str_from_buf(&lb, n), 47);
@@ -1645,7 +1645,7 @@ fn _blk_disk_of(sysfs_root_cstr, name): i64 {
 
 # Entries of a directory other than "." / "..", or 0 when none.
 fn _yk_first_entry(dir_cstr): i64 {
-    var entries = dir_list(str_from(dir_cstr));
+    var entries = _yk_dir_list(str_from(dir_cstr));
     if (entries == 0) { return 0; }
     var n = vec_len(entries);
     for (var i = 0; i < n; i = i + 1) {
@@ -1679,7 +1679,7 @@ fn _eject_plan(sysfs_root_cstr, mountinfo_cstr, disk): Result {
     var dirs = vec_new();
     vec_push(names, disk);
     vec_push(dirs, dir_s);
-    var entries = dir_list(dir_s);
+    var entries = _yk_dir_list(dir_s);
     if (entries != 0) {
         var ne = vec_len(entries);
         for (var i = 0; i < ne; i = i + 1) {
@@ -1788,7 +1788,7 @@ pub fn storage_eject(dev_path_cstr: cstring): Result {
                 return Err(ou);
             }
         }
-        var fd = xopen(_yk_dev_cstr(name), _YK_O_RDONLY | _YK_O_NONBLOCK);
+        var fd = _yk_open(_yk_dev_cstr(name), _YK_O_RDONLY | _YK_O_NONBLOCK);
         if (fd < 0) {
             sakshi_span_exit();
             return _eject_errno_err(0 - fd, "open device", dev_s);
@@ -1833,7 +1833,7 @@ pub fn storage_eject(dev_path_cstr: cstring): Result {
         return Err(um);
     }
 
-    var fd = xopen(delete_cstr, O_WRONLY);
+    var fd = _yk_open(delete_cstr, O_WRONLY);
     if (fd < 0) {
         sakshi_span_exit();
         return _eject_errno_err(0 - fd, "open sysfs delete", dev_s);

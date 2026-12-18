@@ -1,4 +1,4 @@
-# Threat Model — Yukti (Cyrius era, 2.5.0)
+# Threat Model — Yukti (Cyrius era, 2.5.1)
 
 Yukti is a device-abstraction library. It reads kernel surfaces
 (sysfs, `/proc/mounts`, netlink uevents, CDROM ioctls, raw block
@@ -30,9 +30,7 @@ Yukti trusts the caller to:
   fed into `event_collector_push`).
 - Configure sakshi (e.g. `sakshi_set_level`) if structured logging is
   wanted. Yukti emits spans and warn/info events; the sink is the caller's
-  concern. On an x86 host without an invariant TSC, yukti's clock guard
-  (src/syscalls.cyr, 2.4.1) keeps sakshi's first event from exiting the
-  process until sakshi fixes it upstream.
+  concern.
 - Hold the sole reference to the patra DB file during a session
   (patra acquires its own `flock`; concurrent yukti processes
   sharing a DB must coordinate).
@@ -46,6 +44,11 @@ Yukti explicitly does **not** trust:
   a block device is matched by its major:minor in mountinfo, not by that
   string (2.4.1); only btrfs, whose superblock is anonymous, is matched by
   its exact source.
+- On Windows, anything at a `/`-rooted path. It is rooted on the current
+  drive there (`/proc/mounts` is `C:\proc\mounts`), where any local user may
+  create it, so since 2.5.1 a Windows build answers a path in `/proc`,
+  `/sys`, `/run` or `/dev` as missing without opening it, and never starts
+  `/usr/bin/udevadm`. A root the caller passes is still read.
 - Sysfs attribute values — read as `Str`; no struct that consumes
   them dereferences a missing / zero value without a null check.
 - Netlink uevent messages — parsed null-separated with `ACTION`
@@ -163,14 +166,14 @@ surfaces that matter:
   link surface.
 - `cyrius.lock` records SHA-256 hashes of every resolved
   `lib/*.cyr`. CI runs `cyrius deps --verify` on every build.
-- First-party deps only — `sakshi 2.5.10` (logging), `patra 1.16.6`
-  (embedded store), the stdlib folds cyrius 6.7.18 ships (byte-identical
+- First-party deps only — `sakshi 2.7.1` (logging), `patra 1.17.2`
+  (embedded store), the stdlib folds cyrius 6.7.21 ships (byte-identical
   to those tags' `dist/` bundles). Since 2.3.18 both are named in `[deps].stdlib` and come
   from the toolchain's `lib/`, SHA-pinned in `cyrius.lock` like every
   stdlib module (no git dep, no commit pin). Both share the Yukti
   threat model and are audited on the same cadence.
 - Cyrius stdlib (`alloc`, `str`, `vec`, `hashmap`, `io`, `fs`,
-  `process`, etc.) ships with the toolchain release (6.7.18) and
+  `process`, etc.) ships with the toolchain release (6.7.21) and
   is SHA-pinned by the toolchain installer, not by yukti.
 
 ## Audit Cadence

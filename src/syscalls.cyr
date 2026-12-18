@@ -172,14 +172,15 @@ fn _yk_umount2(target, flags): i64 {
 }
 
 # ---------------------------------------------------------------------------
-# mkdir — no bridge since 2.3.12
+# mkdir — no agnos bridge since 2.3.12
 # ---------------------------------------------------------------------------
-# `_yk_mkdir` (2.3.1) existed because agnos's `sys_mkdir` is (path, pathlen) and
+# 2.3.1's `_yk_mkdir` existed because agnos's `sys_mkdir` is (path, pathlen) and
 # POSIX's is (path, mode), at the SAME arity, so the mismatch drew no compiler
 # diagnostic and the 0755 bound to `pathlen` on agnos. lib/io.cyr's `xmkdir`
 # (cyrius 6.5.7) now does exactly what that bridge did: it computes the length
 # on agnos, where the mode is necessarily dropped, and passes through elsewhere.
-# The two call sites (storage.cyr, network.cyr) call `xmkdir` directly.
+# The one call site (storage.cyr) reaches `xmkdir` through today's `_yk_mkdir`,
+# which is about Windows paths, not agnos: see "Paths" below.
 
 # ---------------------------------------------------------------------------
 # statfs bridge (yukti 2.3.12)
@@ -215,6 +216,9 @@ fn _yk_statfs(path, buf): i64 {
 # (STAT_MODE = 0) carries the POSIX type bits the guard tests. This replaces
 # the 9010 fail-closed stub.
 fn _yk_lstat(path, buf): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path)) { return _YK_NO_ENTRY; }
+    #endif
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_lstat(path, strlen(path), buf);
     #endif
@@ -288,32 +292,105 @@ fn _yk_rmdirat(dirfd, leaf_cstr): i64 {
 }
 
 # ---------------------------------------------------------------------------
-# sakshi clock guard (2.4.1, audit I091) — WORKAROUND, remove when fixed
+# Paths: the Linux system trees on Windows (2.5.1)
 # ---------------------------------------------------------------------------
-# On an x86 host whose CPUID reports no invariant TSC (the default QEMU / KVM
-# CPU models, qemu-x86_64 user mode) sakshi's lazy clock init calls
-# _sk_clock_panic, which EXITS the process with status 1 on the first log
-# line or span. Every yukti call that logs killed its host there: the CLI
-# printed "sakshi: clock_init: invariant TSC absent" and exited 1. Upstream:
-# sakshi docs/development/issues/2026-12-06-first-event-exits-without-
-# invariant-tsc.md.
+# On Windows a '/'-rooted path is rooted on the CURRENT drive: "/proc/mounts"
+# is C:\proc\mounts, and any local user may create C:\proc, C:\sys, C:\run
+# and C:\dev. Through 2.5.0 a PE build opened them, so another user's files
+# answered the mount, block-device, GPU and audio queries. CHANGELOG [2.5.1]
 #
-# sakshi already ships the fallback this needs: with _sk_clock_init_done set
-# and _sk_tsc_scale left 0, _sk_now_ns reads clock_gettime instead of the
-# TSC. So on such a host the guard marks the clock initialised before
-# anything logs. It runs once, at program start, as a top-level initializer
-# (after sakshi's own globals, which the include order puts first). A sakshi
-# fold that fixes the bug makes it a no-op; one that renames these globals
-# fails the build with an undefined name, which is the cue to delete it.
-fn _yk_sakshi_clock_guard(): i64 {
-    #ifdef CYRIUS_ARCH_X86
-    #ifndef CYRIUS_TARGET_AGNOS
-    if (_sk_clock_init_done == 0) {
-        if (_sk_cpuid_invariant_tsc() == 0) { _sk_clock_init_done = 1; }
-    }
-    #endif
-    #endif
-    return 0;
+# Every open, read, listing, stat and mkdir of a path in src/ goes through the
+# _yk_* calls below (CI scans for a direct one). On Windows they answer a path
+# in one of those trees as a missing file answers on Linux (-ENOENT, no
+# entries, not a directory) and open nothing. Any other path, a fixture root
+# included, reaches the stdlib as before, and no other target is changed.
+enum SysTreeConst {
+    _YK_NO_ENTRY = 0 - 2;   # -ENOENT
 }
 
-var _yk_sakshi_clock_guarded = _yk_sakshi_clock_guard();
+# True for a path in /proc, /sys, /run or /dev: n bytes at p, or a cstr.
+fn _yk_linux_tree_n(p, n): bool {
+    if (p == 0) { return false; }
+    if (n < 4) { return false; }
+    if (load8(p) != 47) { return false; }
+    var t = 4;
+    if (memeq(p, "/sys", 4) == 0) {
+        if (memeq(p, "/run", 4) == 0) {
+            if (memeq(p, "/dev", 4) == 0) {
+                if (n < 5) { return false; }
+                if (memeq(p, "/proc", 5) == 0) { return false; }
+                t = 5;
+            }
+        }
+    }
+    if (n == t) { return true; }
+    return load8(p + t) == 47;
+}
+
+fn _yk_linux_tree(path_cstr): bool {
+    if (path_cstr == 0) { return false; }
+    return _yk_linux_tree_n(path_cstr, strlen(path_cstr));
+}
+
+fn _yk_open(path_cstr, flags): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return _YK_NO_ENTRY; }
+    #endif
+    return xopen(path_cstr, flags);
+}
+
+fn _yk_read_file(path_cstr, buf, maxlen): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return _YK_NO_ENTRY; }
+    #endif
+    return file_read_all(path_cstr, buf, maxlen);
+}
+
+fn _yk_file_exists(path_cstr): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return 0; }
+    #endif
+    return file_exists(path_cstr);
+}
+
+fn _yk_stat(path_cstr, buf): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return _YK_NO_ENTRY; }
+    #endif
+    return xstat(path_cstr, buf);
+}
+
+fn _yk_readlink(path_cstr, buf, bufsize): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return _YK_NO_ENTRY; }
+    #endif
+    return xreadlink(path_cstr, buf, bufsize);
+}
+
+fn _yk_mkdir(path_cstr, mode): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree(path_cstr)) { return _YK_NO_ENTRY; }
+    #endif
+    return xmkdir(path_cstr, mode);
+}
+
+fn _yk_is_dir(path: Str): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree_n(str_data(path), str_len(path))) { return 0; }
+    #endif
+    return is_dir(path);
+}
+
+fn _yk_dir_list(path: Str): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree_n(str_data(path), str_len(path))) { return vec_new(); }
+    #endif
+    return dir_list(path);
+}
+
+fn _yk_dir_list_checked(path: Str, entries): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_yk_linux_tree_n(str_data(path), str_len(path))) { return _YK_NO_ENTRY; }
+    #endif
+    return dir_list_checked(path, entries);
+}

@@ -1,11 +1,24 @@
-# `_yk_sakshi_clock_guard` works around a sakshi exit fixed in sakshi 2.6.0, on two sakshi privates — open
+# `_yk_sakshi_clock_guard` works around a sakshi exit fixed in sakshi 2.6.0, on two sakshi privates
 
-**Status:** 🟡 **OPEN** — waits on cyrius folding sakshi ≥ 2.6.0 (cyrius 6.7.18 ships 2.5.10).
+**Status:** ✅ **RESOLVED in 2.5.1** (2026-12-18): cyrius 6.7.21 folds sakshi 2.7.1. See [Resolution](#resolution-251). Archived.
 **Placement:** the first yukti release on a cyrius pin whose `lib/sakshi.cyr` is ≥ 2.6.0.
 **Discovered:** 2026-12-07, sakshi 2.6.2's roadmap pass (the private names sakshi's consumers call).
 **Severity:** Low. The guard is correct today and stays correct on sakshi 2.6.x. sakshi 3.0 makes the names it uses
 file-private, and this build then fails.
 **Affects:** yukti 2.5.0, `src/syscalls.cyr` (`_yk_sakshi_clock_guard` and its top-level initializer).
+
+## Resolution (2.5.1)
+
+`_yk_sakshi_clock_guard`, `_yk_sakshi_clock_guarded` and their comment are
+deleted. The CLI under `qemu-x86_64`, whose CPU has no invariant TSC:
+
+| stdlib | with the guard | without it |
+|---|---|---|
+| cyrius 6.7.18 (sakshi 2.5.10) | exit 0 | exit 1, `sakshi: clock_init: invariant TSC absent` |
+| cyrius 6.7.21 (sakshi 2.7.1) | exit 0 | exit 0 |
+
+The CI step stays and now tests sakshi's own fallback. The optional
+`sakshi_clock_init()` call was not added: nothing needs it.
 
 ## Summary
 

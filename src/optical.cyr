@@ -274,7 +274,7 @@ fn _optical_errno_err(errno, what_cstr, dev_path_cstr): Result {
 }
 
 fn _open_optical_device(dev_path_cstr): Result {
-    var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
+    var fd = _yk_open(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
         if (0 - fd == 13) { return _optical_errno_err(13, "open", dev_path_cstr); }
         if (0 - fd == 1) { return _optical_errno_err(1, "open", dev_path_cstr); }
@@ -775,12 +775,12 @@ pub fn is_dvd_video(mount_point_cstr: cstring): bool {
     var sb1 = str_builder_new();
     str_builder_add_cstr(sb1, mount_point_cstr);
     str_builder_add_cstr(sb1, "/VIDEO_TS");
-    if (is_dir(str_builder_build(sb1))) { return true; }
+    if (_yk_is_dir(str_builder_build(sb1))) { return true; }
 
     var sb2 = str_builder_new();
     str_builder_add_cstr(sb2, mount_point_cstr);
     str_builder_add_cstr(sb2, "/video_ts");
-    if (is_dir(str_builder_build(sb2))) { return true; }
+    if (_yk_is_dir(str_builder_build(sb2))) { return true; }
 
     return false;
 }

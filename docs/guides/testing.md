@@ -13,6 +13,14 @@ cyrius test tests/tcyr/yukti.tcyr
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log
+
+# A Windows build opens no Linux system path (2.5.1). Natively only the
+# fixture rows run; the Windows rows need wine, which maps "/proc" and "/sys"
+# to this host's own, so a build that opens them fails. CI also reads the
+# trace: no call may name a '/'-rooted path.
+cyrius test tests/tcyr/yukti_system_paths.tcyr
+cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/paths.exe
+WINEPREFIX="$PWD/build/wine" wine build/paths.exe
 ```
 
 Expected output:

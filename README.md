@@ -57,7 +57,7 @@ main();
 
 ## Build
 
-Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.7.18 (the `cyrius.cyml` pin).
+Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.7.21 (the `cyrius.cyml` pin).
 
 ```sh
 # Resolve deps into lib/
@@ -69,7 +69,7 @@ cyrius build src/main.cyr build/yukti
 # Run
 ./build/yukti
 
-# Test (1452 assertions)
+# Test (1467 assertions)
 cyrius test tests/tcyr/yukti.tcyr
 
 # Benchmark

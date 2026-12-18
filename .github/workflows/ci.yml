@@ -383,15 +383,16 @@ jobs:
           check cyrius build tests/tcyr/yukti.tcyr build/w-tests
           check cyrius build --aarch64 tests/tcyr/yukti.tcyr build/w-tests-aarch64
           check cyrius build tests/bcyr/yukti.bcyr build/w-bench
+          check cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/w-win-paths
           [ $fail -eq 0 ] || exit 1
-          echo "9 builds, 0 warnings"
+          echo "10 builds, 0 warnings"
 
       - name: Run under qemu (aarch64, and x86_64 without an invariant TSC)
         # 2.4.1. aarch64 Linux ships since 2.4.0, but CI never ran an aarch64
         # binary (audit I007): an aarch64-only regression passed every gate.
-        # qemu-x86_64's CPU model reports no invariant TSC, the condition in
-        # which sakshi's clock init exits the process; src/syscalls.cyr's
-        # guard works around it (audit I091), and this is its gate.
+        # qemu-x86_64's CPU model reports no invariant TSC. sakshi before 2.6.0
+        # exited the process there on its first event (audit I091); since
+        # 2.5.1 yukti has no workaround, so this gates sakshi's own fallback.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-user > /dev/null
@@ -404,6 +405,33 @@ jobs:
           cyrius build src/main.cyr build/q-yukti
           qemu-x86_64 build/q-yukti > "$RUNNER_TEMP/qcli.log" 2>&1 || {
             cat "$RUNNER_TEMP/qcli.log"; echo "FAIL: the CLI exits without an invariant TSC"; exit 1; }
+
+      - name: A Windows build opens no Linux system path
+        # 2.5.1. On Windows "/proc/mounts" is C:\proc\mounts, which any local
+        # user may create, and the PE build read it (and /sys, /run, /dev, and
+        # ran /usr/bin/udevadm). wine maps a rooted path to the runner's own
+        # file, so 2.5.0 fails these rows here with nothing planted. The trace
+        # check covers a path whose answer happens to look right: no call may
+        # name a '/'-rooted path. It matches wine's trace lines only (wine
+        # prints its prefix as L"/..." too), and the fixture's relative names
+        # must be in the trace, so a wine without traces cannot pass.
+        run: |
+          sudo apt-get install -y -qq wine > /dev/null
+          cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/q-paths.exe
+          export WINEPREFIX="$RUNNER_TEMP/wine"
+          export WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree=d;mshtml=d'
+          trace="$RUNNER_TEMP/paths.trace"
+          rc=0
+          WINEDEBUG=trace+file,trace+process timeout 300 wine build/q-paths.exe > "$RUNNER_TEMP/paths.log" 2> "$trace" || rc=$?
+          wineserver -k || true
+          cat "$RUNNER_TEMP/paths.log"
+          [ $rc -eq 0 ] || { echo "FAIL: exit $rc"; exit 1; }
+          grep -aq 'passed, 0 failed' "$RUNNER_TEMP/paths.log" || { echo "FAIL: no summary"; exit 1; }
+          grep -aqE ':trace:file:.*L"yukti_paths_fixture' "$trace" || {
+            echo "FAIL: the trace shows no file name; the next check would prove nothing"; exit 1; }
+          if grep -aE ':trace:(file|process):.*L"/' "$trace" | sort -u | head -20 | grep -a .; then
+            echo "FAIL: a '/'-rooted path reached Windows (above): use the _yk_* calls in src/syscalls.cyr"; exit 1; fi
+          echo "no '/'-rooted path opened, listed, created or started"
 
       - name: Test
         # yukti_raw_include.tcyr includes dist/yukti.cyr and nothing else, so it
@@ -427,10 +455,11 @@ jobs:
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1452
+          floor=1467
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }
+          cyrius test tests/tcyr/yukti_system_paths.tcyr
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"
           if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi
@@ -561,6 +590,22 @@ jobs:
             FAIL=1
           fi
           echo "raw syscalls: $(echo "$rawsys" | grep -c . || true), over $nfiles files"
+          # Paths (2.5.1). Every call that takes a path goes through the
+          # _yk_* calls in src/syscalls.cyr: on Windows they answer a path in
+          # /proc, /sys, /run or /dev as missing instead of opening the
+          # current drive's. A direct call in another module is a hole in
+          # that. udev_rules.cyr's two exec_* calls are udevadm's, compiled
+          # out of a Windows build.
+          paths=$(for f in src/*.cyr; do
+            [ "$f" = src/syscalls.cyr ] && continue
+            sed -E 's/#.*$//' "$f" | grep -nE '\b(xopen|file_open(_r)?|sys_open|file_read_all(_r)?|file_exists|xstat|sys_stat|xreadlink|xmkdir(_p)?|is_dir|dir_list(_checked|_into|_full)?|dir_walk[a-z_]*|exec_[a-z_]+)[[:space:]]*\(' | sed "s|^|$f:|" || true
+          done)
+          paths=$(echo "$paths" | grep -vE '^src/udev_rules\.cyr:[0-9]+: *return exec_(vec|capture)\(args' || true)
+          if [ -n "$paths" ]; then
+            echo "FAIL: a path call outside the seam — use _yk_open / _yk_read_file / _yk_dir_list / ... (src/syscalls.cyr)"
+            echo "$paths"
+            FAIL=1
+          fi
           # Unbounded stack buffers (>= 64KB — force heap review).
           #
           # Two bugs fixed at 2.3.5, both exposed when a comment in

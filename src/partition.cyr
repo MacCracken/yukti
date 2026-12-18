@@ -818,7 +818,7 @@ pub fn read_partition_table(dev_path_cstr: cstring): Result {
     # driver closing an open tray on open. Windows has no xstat.
     #ifndef CYRIUS_TARGET_WIN
     var pt_st[STAT_BUFSZ];
-    var st_rc = xstat(dev_path_cstr, &pt_st);
+    var st_rc = _yk_stat(dev_path_cstr, &pt_st);
     if (st_rc < 0) {
         sakshi_span_exit();
         return _pt_errno_err(0 - st_rc, dev_path_cstr);
@@ -831,7 +831,7 @@ pub fn read_partition_table(dev_path_cstr: cstring): Result {
         }
     }
     #endif
-    var fd = xopen(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
+    var fd = _yk_open(dev_path_cstr, _YK_O_RDONLY | _YK_O_NONBLOCK);
     if (fd < 0) {
         sakshi_span_exit();
         return _pt_errno_err(0 - fd, dev_path_cstr);

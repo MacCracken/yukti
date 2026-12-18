@@ -358,7 +358,7 @@ fn _audio_read_pcm_name(card, device, direction): i64 {
     # and kept, ~4.3 KB per endpoint per enumeration with the line split. A
     # fn-local array is per-call stack storage (cyrius 6.3.15+).
     var rbuf[2048];
-    var fd = xopen(str_cstr(path), _YK_O_RDONLY);
+    var fd = _yk_open(str_cstr(path), _YK_O_RDONLY);
     if (fd < 0) { return 0; }
     var n = sys_read(fd, &rbuf, 2048);
     sys_close(fd);
@@ -758,7 +758,7 @@ pub fn yukti_audio_devices() {
     #else
     var results = vec_new();
 
-    var entries = dir_list(str_from("/dev/snd"));
+    var entries = _yk_dir_list(str_from("/dev/snd"));
     if (entries == 0) { return results; }
 
     var drivers = _audio_load_drivers();

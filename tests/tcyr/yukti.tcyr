@@ -702,7 +702,7 @@ fn test_validate_mount_point_trailing_slash() {
 # Both are 2-arity, so the old direct `sys_mkdir(path, 493)` call compiled clean
 # on both targets while meaning something different on each. 2.3.1 bridged it
 # with `_yk_mkdir`; 2.3.12 replaced that bridge with lib/io.cyr's `xmkdir`,
-# which does the same thing, and storage_mount / network_mount call it directly.
+# which does the same thing; storage_mount calls it through `_yk_mkdir` (2.5.1).
 # This pins the POSIX side: mode 0755 must still create a real directory.
 # The agnos branch cannot be exercised from a Linux test run.
 fn test_xmkdir_creates_directory() {
@@ -3736,7 +3736,7 @@ fn test_mount_lookup_retention() {
 
 var _pt_img = "/tmp/yukti_pt_241.img";
 
-fn _pt_read(nbytes) {
+fn _ykt_pt_read(nbytes) {
     _pti_write(_pt_img, nbytes);
     var r_tag, r = read_partition_table(_pt_img);
     if (is_ok(r_tag)) { return r; }
@@ -3758,37 +3758,37 @@ fn test_gpt_integrity() {
     _pti_gpt(2, 4, 4096);
     _pt_entry(1024, 0, 3, 7);
     _pti_gpt_crc(512, 1024, 512);
-    var ok = _pt_read(4096);
+    var ok = _ykt_pt_read(4096);
     assert(ok > 0, "a valid GPT parses");
     if (ok > 0) { assert_eq(partition_count(ok), 1, "its one entry"); }
 
     # Header CRC wrong, no usable backup: PARSE.
     store32(_pti + 512 + 16, load32(_pti + 512 + 16) ^ 1);
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "a bad header CRC is refused");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "a bad header CRC is refused");
 
     # Signature bytes 2-7 wrong WITH a recomputed CRC: still refused (the
     # old check compared 2 of the 8 bytes).
     _pti_gpt_crc(512, 1024, 512);
     memcpy(_pti + 512 + 2, "ABCDEF", 6);
     _pti_gpt_crc(512, 1024, 512);
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "all 8 signature bytes are compared");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "all 8 signature bytes are compared");
 
     # MyLBA 2 with a valid CRC.
     _pti_gpt(2, 4, 4096);
     store64(_pti + 512 + 24, 2);
     _pti_gpt_crc(512, 1024, 512);
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "MyLBA must be the LBA it was read from");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "MyLBA must be the LBA it was read from");
 
     # HeaderSize 60 with a valid CRC over 60 bytes.
     _pti_gpt(2, 4, 4096);
     store32(_pti + 512 + 12, 60);
     _pti_gpt_crc(512, 1024, 512);
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "HeaderSize below 92 is refused");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "HeaderSize below 92 is refused");
 
     # Entry array CRC wrong.
     _pti_gpt(2, 4, 4096);
     _pt_entry(1024, 0, 3, 7);
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "an entry array that does not match its CRC is refused");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "an entry array that does not match its CRC is refused");
     xunlink(_pt_img);
     return 0;
 }
@@ -3803,7 +3803,7 @@ fn test_gpt_backup_header() {
     _pt_entry(13 * 512, 0, 4, 9);
     _pti_gpt_hdr(15 * 512, 15, 13, 4, nbytes);
     store32(_pti + 512 + 16, 0);   # break the primary's CRC
-    var r = _pt_read(nbytes);
+    var r = _ykt_pt_read(nbytes);
     assert(r > 0, "a broken primary falls back to the backup header");
     if (r > 0) {
         assert_eq(pt_type(r), PT_GPT, "backup GPT type");
@@ -3830,7 +3830,7 @@ fn test_gpt_4kn_image() {
     store32(_pti + 4096 + 84, 128);
     _pt_entry(8192, 0, 3, 3);
     _pti_gpt_crc(4096, 8192, 512);
-    var r = _pt_read(16384);
+    var r = _ykt_pt_read(16384);
     assert(r > 0, "a 4Kn GPT image parses (the header is at byte 4096)");
     if (r > 0) {
         var pe = vec_get(pt_entries(r), 0);
@@ -3860,7 +3860,7 @@ fn test_mbr_logical_partitions() {
     _pt_mbr_slot(8 * 512, 0, 0x83, 2, 10);   # EBR @8: logical at 10, 10 sectors
     _pt_mbr_slot(8 * 512, 1, 0x05, 20, 4);   # link -> EBR @28 (relative to 8)
     _pt_mbr_slot(28 * 512, 0, 0x83, 1, 3);   # EBR @28: logical at 29, 3 sectors
-    var r = _pt_read(16384);
+    var r = _ykt_pt_read(16384);
     assert(r > 0, "an MBR with an extended partition parses");
     if (r > 0) {
         assert_eq(partition_count(r), 4, "2 primaries + 2 logicals");
@@ -3874,7 +3874,7 @@ fn test_mbr_logical_partitions() {
     # A link back to the first EBR ends the walk instead of looping.
     _pt_mbr_slot(28 * 512, 1, 0x05, 0, 4);
     _pt_mbr_slot(28 * 512, 1, 0x05, 20, 4);
-    var loop = _pt_read(16384);
+    var loop = _ykt_pt_read(16384);
     assert(loop > 0, "an EBR loop still parses");
     if (loop > 0) { assert_eq(partition_count(loop), 4, "and each EBR is read once"); }
     xunlink(_pt_img);
@@ -3885,7 +3885,7 @@ fn test_pmbr_any_slot() {
     _pti_gpt(2, 4, 4096);
     store8(_pti + 446 + 4, 0);
     store8(_pti + 446 + 32 + 4, 0xEE);       # the 0xEE entry in slot 2
-    var r = _pt_read(4096);
+    var r = _ykt_pt_read(4096);
     assert(r > 0, "a protective MBR in slot 2 parses");
     if (r > 0) { assert_eq(pt_type(r), PT_GPT, "and is GPT"); }
     xunlink(_pt_img);
@@ -4979,12 +4979,12 @@ fn test_gpt_lba_alias_and_spans() {
     _pti_gpt(72057594037927936, 4, 4096);
     _pti_gpt_crc(512, 0, 0);
     var base = sakshi_span_depth();
-    assert_eq(_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "entry array LBA 2^56 refused");
+    assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "entry array LBA 2^56 refused");
     # I035: hostile partition error paths keep the span stack balanced.
     store32(_pti + 512 + 16, 0);
-    _pt_read(4096);
+    _ykt_pt_read(4096);
     _pti_gpt(2, 4, 1024);
-    _pt_read(1024);
+    _ykt_pt_read(1024);
     read_partition_table("/tmp");
     read_partition_table("/tmp/yukti-no-such-image");
     assert_eq(sakshi_span_depth(), base, "partition error paths keep spans balanced");
@@ -5023,8 +5023,31 @@ fn test_query_permissions_gid() {
     return 0;
 }
 
+# 2.5.1: the paths a Windows build answers as missing. The test is text only,
+# so it runs on every host; yukti_system_paths.tcyr drives the calls.
+fn test_linux_tree_paths() {
+    test_group("the Linux system trees");
+    assert(_yk_linux_tree("/proc/self/mountinfo"), "/proc/...");
+    assert(_yk_linux_tree("/proc"), "/proc itself");
+    assert(_yk_linux_tree("/sys/block"), "/sys/...");
+    assert(_yk_linux_tree("/run/udev/data/b8:1"), "/run/...");
+    assert(_yk_linux_tree("/dev/sda"), "/dev/...");
+    assert(_yk_linux_tree("/dev"), "/dev itself");
+    assert(_yk_linux_tree("/system/x") == false, "/system is not /sys");
+    assert(_yk_linux_tree("/process") == false, "/process is not /proc");
+    assert(_yk_linux_tree("/pro") == false, "/pro");
+    assert(_yk_linux_tree("/tmp/sys/block") == false, "a fixture root");
+    assert(_yk_linux_tree("sys/block") == false, "a relative path");
+    assert(_yk_linux_tree("C:/dev/x") == false, "a drive path");
+    assert(_yk_linux_tree("") == false, "empty");
+    assert(_yk_linux_tree(0) == false, "0");
+    assert(_yk_linux_tree_n("/sysfs", 4), "the length bounds the test");
+    return 0;
+}
+
 fn main() {
     alloc_init();
+    test_linux_tree_paths();
 
     # Error tests (19)
     test_error_device_not_found();

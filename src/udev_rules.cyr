@@ -540,6 +540,28 @@ pub fn remove_rule(name: Str, rules_dir_cstr: cstring): Result {
 
 fn _udevadm_path(): i64 { return "/usr/bin/udevadm"; }
 
+# Run udevadm / capture its output. 2.5.1: never on Windows, where the path is
+# C:\usr\bin\udevadm, which any local user may create: the program there ran
+# as the caller. The answers are a Linux host's without udevadm: exit 127, no
+# output.
+fn _udevadm_run(args): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return 127;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return exec_vec(args);
+    #endif
+}
+
+fn _udevadm_capture(args, buf, buflen): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return exec_capture(args, buf, buflen);
+    #endif
+}
+
 # Reject sysfs paths that aren't under /sys/ — defense-in-depth
 # against argv shenanigans if a caller ever hands us something
 # attacker-controlled.
@@ -584,7 +606,7 @@ pub fn reload_rules(): Result {
     vec_push(args, _udevadm_path());
     vec_push(args, "control");
     vec_push(args, "--reload-rules");
-    var rc = exec_vec(args);
+    var rc = _udevadm_run(args);
     if (rc != 0) {
         return err_udev(str_from("failed to reload rules"));
     }
@@ -604,7 +626,7 @@ pub fn trigger_device(syspath_cstr: cstring): Result {
     vec_push(args, "trigger");
     vec_push(args, "--action=change");
     vec_push(args, syspath_cstr);
-    var rc = exec_vec(args);
+    var rc = _udevadm_run(args);
     if (rc != 0) {
         return err_udev(str_from("failed to trigger device"));
     }
@@ -627,7 +649,7 @@ pub fn query_device(syspath_cstr: cstring): Result {
     # --path takes the sysfs path as a separate argument.
     vec_push(args, "--path");
     vec_push(args, syspath_cstr);
-    var n = exec_capture(args, &buf, 4096);
+    var n = _udevadm_capture(args, &buf, 4096);
     if (n <= 0) {
         return err_udev(str_from("device query failed"));
     }
@@ -695,7 +717,7 @@ pub fn list_devices(subsystem: Str) {
     vec_push(args, _udevadm_path());
     vec_push(args, "info");
     vec_push(args, "--export-db");
-    var n = exec_capture(args, _ld_buf, UDEVADM_CAP);
+    var n = _udevadm_capture(args, _ld_buf, UDEVADM_CAP);
     if (n <= 0) {
         # 2.4.1 (audit I209): an empty list used to be all a caller saw when
         # udevadm was missing, failed, or produced nothing.

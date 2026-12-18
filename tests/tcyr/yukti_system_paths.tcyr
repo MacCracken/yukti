@@ -1,0 +1,171 @@
+# yukti_system_paths.tcyr — a Windows build opens no Linux system path (2.5.1)
+#
+# On Windows "/proc/mounts" is C:\proc\mounts, which any local user may
+# create. Through 2.5.0 the PE build read it, and the same held for /sys,
+# /run, /dev and the program at /usr/bin/udevadm. Every call below must answer
+# there what it answers on a Linux host without the file. CHANGELOG [2.5.1]
+#
+# CI builds this for Windows and runs it under wine, which maps a rooted path
+# to the Linux host's own file, so 2.5.0 fails these rows with no plant. The
+# step also reads wine's trace: no call may name a '/'-rooted path.
+#
+# The fixture rows run on every target: a caller's own root is still read.
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+var _fx = "yukti_paths_fixture";
+
+fn _fx_path(tail): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, _fx);
+    str_builder_add_cstr(sb, tail);
+    return str_cstr(str_builder_build(sb));
+}
+
+fn _fx_write(tail, text): i64 {
+    return file_write_all(_fx_path(tail), text, strlen(text));
+}
+
+fn _fx_build(): i64 {
+    xmkdir_p(_fx_path("/block/sdz/queue"), 493);
+    xmkdir_p(_fx_path("/block/sdz/sdz1"), 493);
+    xmkdir_p(_fx_path("/class/drm/card0/device"), 493);
+    xmkdir_p(_fx_path("/disc/VIDEO_TS"), 493);
+    _fx_write("/block/sdz/size", "2048\n");
+    _fx_write("/block/sdz/dev", "240:77\n");
+    _fx_write("/block/sdz/sdz1/size", "1024\n");
+    _fx_write("/block/sdz/sdz1/partition", "1\n");
+    _fx_write("/class/drm/card0/device/vendor", "0x1002\n");
+    _fx_write("/mounts", "/dev/sdz1 /mnt/fixture ext4 rw 0 0\n");
+    return 0;
+}
+
+fn _fx_teardown(): i64 {
+    xunlink(_fx_path("/mounts"));
+    xunlink(_fx_path("/class/drm/card0/device/vendor"));
+    xunlink(_fx_path("/block/sdz/sdz1/partition"));
+    xunlink(_fx_path("/block/sdz/sdz1/size"));
+    xunlink(_fx_path("/block/sdz/dev"));
+    xunlink(_fx_path("/block/sdz/size"));
+    xrmdir(_fx_path("/disc/VIDEO_TS"));
+    xrmdir(_fx_path("/disc"));
+    xrmdir(_fx_path("/class/drm/card0/device"));
+    xrmdir(_fx_path("/class/drm/card0"));
+    xrmdir(_fx_path("/class/drm"));
+    xrmdir(_fx_path("/class"));
+    xrmdir(_fx_path("/block/sdz/sdz1"));
+    xrmdir(_fx_path("/block/sdz/queue"));
+    xrmdir(_fx_path("/block/sdz"));
+    xrmdir(_fx_path("/block"));
+    return xrmdir(_fx);
+}
+
+fn test_fixture_root_is_read() {
+    test_group("a caller's own root");
+    _fx_build();
+    var tag, devs = enumerate_devices(str_from(_fx));
+    assert(is_ok(tag), "enumerate_devices reads the fixture");
+    if (is_ok(tag)) { assert_eq(vec_len(devs), 2, "the disk and its partition"); }
+    var gpus = enumerate_gpus_sysfs(str_from(_fx));
+    assert_eq(vec_len(gpus), 1, "one GPU in the fixture");
+    if (vec_len(gpus) == 1) {
+        assert_eq(gpu_info_vendor_id(vec_get(gpus, 0)), 0x1002, "its vendor attribute is read");
+    }
+    var text = read_procfs_text(_fx_path("/mounts"), PROC_READ_CAP);
+    assert(text != 0, "read_procfs_text reads a caller's file");
+    assert(_mount_stream(_fx_path("/mounts"), 1, "/dev/sdz1", 0, 0) != 0, "a caller's mount table is scanned");
+    assert(is_dvd_video(_fx_path("/disc")), "is_dvd_video looks under a caller's path");
+    assert_eq(_fx_teardown(), 0, "the fixture is gone");
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_WIN
+fn _err_kind(tag, payload): i64 {
+    if (is_ok(tag)) { return 0 - 1; }
+    return yukti_err_kind(payload);
+}
+
+fn test_windows_answers_no_such_file() {
+    test_group("Windows: a Linux system path is a missing file");
+    # "proc" is the source of /proc's own line in every Linux mount table.
+    assert_eq(find_mount_point("proc"), 0, "find_mount_point: no mount");
+    assert_eq(find_mount_point("/dev/sda1"), 0, "find_mount_point: no mount (the filed repro)");
+    assert(is_mounted("proc") == false, "is_mounted");
+    assert_eq(read_procfs_text("/proc/self/mountinfo", PROC_READ_CAP), 0, "read_procfs_text");
+    assert_eq(vec_len(_mountinfo_scan("/proc/self/mountinfo", str_from("0:1"), "x", 1)), 0, "mountinfo");
+    assert_eq(_blk_majmin("/sys", str_from("sda")), 0, "no device number");
+    assert_eq(vec_len(network_list_mounted()), 0, "no network mounts");
+
+    var et, ev = enumerate_devices(str_from("/sys"));
+    assert_eq(_err_kind(et, ev), YUKTI_ERR_UDEV, "enumerate_devices refuses, as without /sys");
+    var mt, mv = linux_dm_enumerate(linux_dm_new());
+    assert_eq(_err_kind(mt, mv), YUKTI_ERR_UDEV, "linux_dm_enumerate refuses");
+    assert_eq(vec_len(enumerate_block_devices(str_from("/sys"))), 0, "no block devices");
+    assert_eq(dh_scheduler(query_device_health(str_from("sda"))), 0, "no scheduler");
+    assert_eq(dh_rotational(query_device_health(str_from("sda"))), 0 - 1, "rotational unknown");
+    var props = map_new();
+    assert_eq(_udev_db_merge(props, str_from("/run/udev/data/b8:1"), 0), 0, "no udev record");
+    assert_eq(query_permissions("/dev/null"), 0, "no permissions");
+
+    assert_eq(vec_len(enumerate_gpus()), 0, "no GPUs");
+    assert_eq(gpu_count(), 0, "gpu_count");
+    assert_eq(yukti_audio_count(), 0, "no audio endpoints");
+    assert_eq(vec_len(_audio_load_drivers()), 0, "no sound cards");
+    assert_eq(_audio_read_pcm_name(0, 0, 0), 0, "no PCM name");
+
+    # /dev/null exists on the host wine maps "/dev" to, so a build that opens
+    # it gets past the open and fails later, with another kind.
+    var pt, pv = read_partition_table("/dev/null");
+    assert_eq(_err_kind(pt, pv), YUKTI_ERR_DEVICE_NOT_FOUND, "read_partition_table");
+    var nt, nv = read_partition_table_by_name(str_from("null"));
+    assert_eq(_err_kind(nt, nv), YUKTI_ERR_DEVICE_NOT_FOUND, "read_partition_table_by_name");
+    var dt, dv = drive_status("/dev/null");
+    assert_eq(_err_kind(dt, dv), YUKTI_ERR_DEVICE_NOT_FOUND, "drive_status");
+    var tt, tv = read_toc("/dev/null");
+    assert_eq(_err_kind(tt, tv), YUKTI_ERR_DEVICE_NOT_FOUND, "read_toc");
+    assert(is_dvd_video("/run/media/disc") == false, "is_dvd_video");
+
+    # The default target is under /run/media, which must not be created.
+    var st, sv = storage_mount("/dev/sda1", 0);
+    assert(is_ok(st) == 0, "storage_mount refuses");
+    var ut, uv = storage_unmount("/run/media/sda1");
+    assert(is_ok(ut) == 0, "storage_unmount refuses");
+    var jt, jv = storage_eject("/dev/sda");
+    assert_eq(_err_kind(jt, jv), YUKTI_ERR_EJECT_FAILED, "storage_eject: not in sysfs");
+    var ot, ov = storage_eject("/dev/sr0");
+    assert(is_ok(ot) == 0, "storage_eject: optical");
+    return 0;
+}
+
+fn test_windows_starts_no_udevadm() {
+    test_group("Windows: /usr/bin/udevadm is never started");
+    assert_eq(vec_len(list_devices(0)), 0, "list_devices is empty");
+    var qt, qv = query_device("/sys/block/sda");
+    assert_eq(_err_kind(qt, qv), YUKTI_ERR_UDEV, "query_device refuses");
+    var rt, rv = reload_rules();
+    assert_eq(_err_kind(rt, rv), YUKTI_ERR_UDEV, "reload_rules refuses");
+    var gt, gv = trigger_device("/sys/block/sda");
+    assert_eq(_err_kind(gt, gv), YUKTI_ERR_UDEV, "trigger_device refuses");
+    return 0;
+}
+#endif
+
+fn main(): i64 {
+    alloc_init();
+    fl_init();
+    test_fixture_root_is_read();
+    #ifdef CYRIUS_TARGET_WIN
+    test_windows_answers_no_such_file();
+    test_windows_starts_no_udevadm();
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    test_group("Linux: the system trees are read");
+    assert(find_mount_point("proc") != 0, "/proc/mounts still answers");
+    assert(read_procfs_text("/proc/self/mountinfo", PROC_READ_CAP) != 0, "mountinfo still reads");
+    #endif
+    return assert_summary();
+}
+
+var _rc = main();
+sys_exit(_rc);

@@ -149,13 +149,18 @@ aarch64, cycc renumbers each call through ESYSXLAT.
 | statfs (usage) | `_yk_statfs` | `sys_statfs` | 137 | statfs #103 |
 | lstat (existence checks) | `_yk_lstat` | `sys_fstatat(AT_FDCWD, …, AT_SYMLINK_NOFOLLOW)` | 262 | lstat #102 |
 | open / mkdir / rmdir under a pinned dir (mount target, 2.4.1) | `_yk_open_dir` / `_yk_openat_dir_nofollow` / `_yk_mkdirat` / `_yk_rmdirat` | `sys_openat` / `sys_mkdirat` / `sys_unlinkat` | 257 / 258 / 263 | -ENOSYS |
-| stat (permissions) | `xstat` | `sys_stat` | 4 | stat #33 |
-| mkdir / rmdir / unlink | `xmkdir` / `xrmdir` / `xunlink` | `sys_mkdir` / `sys_rmdir` / `sys_unlink` | 83 / 84 / 87 | #9 / #10 / #30 |
+| stat (permissions) | `_yk_stat` | `sys_stat` | 4 | stat #33 |
+| mkdir / rmdir / unlink | `_yk_mkdir` / `xrmdir` / `xunlink` | `sys_mkdir` / `sys_rmdir` / `sys_unlink` | 83 / 84 / 87 | #9 / #10 / #30 |
 | lseek (partition tables) | `xlseek` | — | 8 | #58 |
-| open | `xopen` / `file_open` | `sys_open` | 2 | #7 (O_* → AO_*) |
+| open | `_yk_open` / `_yk_read_file` | `sys_open` | 2 | #7 (O_* → AO_*) |
 | close / read / write | `sys_close` / `sys_read` / `sys_write` | same | 3 / 0 / 1 | #6 / #5 / #1 |
 | clock_gettime | `clock_epoch_secs` (`lib/chrono.cyr`) | — | 228 | time_unix #46 |
-| getdents64 | `dir_list` (`lib/fs.cyr`) | — | 217 | getdents #29 |
+| getdents64 | `_yk_dir_list` (`dir_list`, `lib/fs.cyr`) | — | 217 | getdents #29 |
+
+On Windows a `/`-rooted path is rooted on the current drive, so the `_yk_*`
+path calls (2.5.1: open, read, stat, readlink, mkdir, list, is-a-directory)
+answer one in `/proc`, `/sys`, `/run` or `/dev` as a missing file, without
+opening it. Any other path, such as a fixture root, is passed on.
 
 On agnos, the `x*` helpers and the statfs / lstat bridges pass an explicit
 path length, because agnos path syscalls are `(path, pathlen, …)`.

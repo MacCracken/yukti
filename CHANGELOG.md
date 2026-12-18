@@ -5,6 +5,69 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] - 2026-12-18
+
+A patch release with the two open filings, on cyrius 6.7.21. A Windows build
+no longer reads another user's files as the system's, and the sakshi clock
+workaround is gone. No public API changes, and no other target changes
+behaviour.
+
+Verification:
+
+- **Tests:** 1467/1467 in `yukti.tcyr` (15 new assertions) on x86_64, under
+  `qemu-aarch64` and under `qemu-x86_64`; 1456/1456 under the poison
+  allocator; 15/15 in `yukti_raw_include.tcyr` under `--no-deps`. The new
+  `yukti_system_paths.tcyr` is 10/10 on Linux and 40/40 as a Windows build,
+  under wine 11 and Ubuntu 24.04's wine 9.0 and on real Windows 11.
+- **Size:** Linux x86_64 DCE 148,032 → 101,008 bytes; without DCE 582,208 →
+  485,136. All of it is cyrius 6.7.21: 2.5.0's source built on that pin gives
+  the same two sizes.
+
+### Fixed
+
+- **A Windows build opens no Linux system path.** On Windows a `/`-rooted
+  path is rooted on the current drive, so `/proc/self/mountinfo` is
+  `C:\proc\self\mountinfo`, and any local user may create `C:\proc`. The PE
+  build read it: with two files planted on Windows 11,
+  `find_mount_point("/dev/sda1")` returned `/planted-by-another-user`.
+  - The filing names the mount, network and udev readers. The GPU, audio,
+    health, partition-table and optical ones had the same shape, and
+    `storage_mount` could create `C:\run\media`.
+  - `reload_rules`, `trigger_device`, `query_device` and `list_devices` also
+    started `/usr/bin/udevadm`: a program planted at `C:\usr\bin\udevadm` ran
+    as the caller. They never start it on Windows now, and answer as on a
+    Linux host without udevadm.
+  - Every path now goes through one set of calls in `src/syscalls.cyr`
+    (`_yk_open`, `_yk_read_file`, `_yk_dir_list`, `_yk_stat`, ...). On
+    Windows they answer a path in `/proc`, `/sys`, `/run` or `/dev` as Linux
+    answers a missing file, and open nothing. A root the caller passes
+    (`linux_dm_with_root`, `enumerate_gpus_sysfs`, a fixture) is read as
+    before on every target.
+  - Tests: with `/proc`, `/sys`, `/run`, `/dev` and `/usr` planted on
+    Windows 11, 2.5.0 fails 22 of the 40 rows and 2.5.1 none. CI runs the
+    same file under wine, where 2.5.0 fails with nothing planted, and fails
+    on any `/`-rooted name in wine's file and process trace. The security
+    job fails on a path call that bypasses `src/syscalls.cyr`.
+
+### Removed
+
+- **The sakshi clock workaround (audit I091).** `_yk_sakshi_clock_guard` kept
+  sakshi from exiting the process on an x86 CPU with no invariant TSC. sakshi
+  2.6.0 falls back to the reference clock itself, and cyrius 6.7.21 folds
+  2.7.1. Under `qemu-x86_64` without the guard, the CLI exits 1 on 6.7.18's
+  sakshi 2.5.10 and 0 on 6.7.21's. The qemu CI step stays, as the gate for
+  sakshi's fallback.
+
+### Changed
+
+- **Toolchain pin 6.7.18 → 6.7.21**, with the folds it ships: sakshi 2.5.10 →
+  2.7.1 and patra 1.16.6 → 1.17.2. `cyrius.lock` gains `lib/alloc_scope.cyr`.
+  patra 1.17.2 has a 3-argument `_pt_read`, so the suite's own helper of that
+  name stopped compiling and is now `_ykt_pt_read`. `src/` needed no change
+  for the pin.
+
+Both filings are archived in `docs/development/issues/archive/`.
+
 ## [2.5.0] - Unreleased
 
 **The surface release.** 2.5.0 takes the 2026-12-06 audit findings that 2.4.1

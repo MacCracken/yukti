@@ -419,7 +419,7 @@ fn _read_sysfs_attr(base_path, attr_cstr): i64 {
     # 2.4.1 (audit I184): 4096, a sysfs attribute's ceiling (one page). At
     # 256 a longer value was cut with no signal.
     var attr_buf[4096];
-    var attr_n = file_read_all(str_cstr(path), &attr_buf, 4096);
+    var attr_n = _yk_read_file(str_cstr(path), &attr_buf, 4096);
     if (attr_n <= 0) { return 0; }
     # 2.4.1 (audit I059): a blank attribute is no value. A model of spaces
     # trimmed to "" became the device's display name, so it showed nothing
@@ -508,7 +508,7 @@ fn _udev_db_seq_ok(rec, n, seq): bool {
 
 fn _udev_db_merge(props, db_path, seq): i64 {
     var rec[16384];
-    var n = file_read_all(str_cstr(db_path), &rec, 16384);
+    var n = _yk_read_file(str_cstr(db_path), &rec, 16384);
     if (n <= 0) { return 0; }
     if (n >= 16384) {
         sakshi_warn("udev db: record too large, skipped", 34);
@@ -567,7 +567,7 @@ pub fn enumerate_block_devices(sysfs_root: Str) {
     str_builder_add_cstr(sb, "/block");
     var block_dir = str_builder_build(sb);
 
-    var entries = dir_list(block_dir);
+    var entries = _yk_dir_list(block_dir);
     if (entries == 0) { return vec_new(); }
     return entries;
 }
@@ -582,7 +582,7 @@ pub fn enumerate_block_devices(sysfs_root: Str) {
 # fails (agnos, Windows, a plain-directory mock tree).
 fn _yk_resolve_block_link(sys_path): i64 {
     var link_buf[1024];
-    var n = xreadlink(str_cstr(sys_path), &link_buf, 1024);
+    var n = _yk_readlink(str_cstr(sys_path), &link_buf, 1024);
     if (n <= 0) { return 0; }
     if (n >= 1024) { return 0; }
     return str_from_buf(&link_buf, n);
@@ -744,7 +744,7 @@ fn _enumerate_devices_db(sysfs_root, db_dir): Result {
     # reports the failure (an errno on Linux / macOS, -1 on agnos / Windows),
     # including one part-way through the listing.
     var entries = vec_new();
-    var lrc = dir_list_checked(block_dir, entries);
+    var lrc = _yk_dir_list_checked(block_dir, entries);
     if (lrc < 0) {
         var eb = str_builder_new();
         str_builder_add_cstr(eb, "failed to read ");
@@ -779,7 +779,7 @@ fn _enumerate_devices_db(sysfs_root, db_dir): Result {
         }
 
         # Enumerate partitions: subdirectories starting with dev_name
-        var sub_entries = dir_list(sys_path);
+        var sub_entries = _yk_dir_list(sys_path);
         if (sub_entries != 0) {
             var nsub = vec_len(sub_entries);
             # 2.3.5: this loop used two `continue` guards after the outer
@@ -814,7 +814,7 @@ fn _enumerate_devices_db(sysfs_root, db_dir): Result {
                     str_builder_add_cstr(chk_sb, "/partition");
                     var part_file = str_builder_build(chk_sb);
 
-                    if (file_exists(str_cstr(part_file))) {
+                    if (_yk_file_exists(str_cstr(part_file))) {
                         var part_devpath = 0;
                         if (devpath != 0) {
                             var pd_sb = str_builder_new();

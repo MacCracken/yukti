@@ -9416,11 +9416,26 @@ fn _network_share_line(p, len): i64 {
             }
         }
     } else {
-        # host:/path → split on :
+        # host:/path → split on the first ':', or on the one after a
+        # leading "[...]": an IPv6 server is [2001:db8::1]:/export, which
+        # 2.5.1 split inside the address. The host keeps its brackets, so
+        # network_mount_source rebuilds the same source.
         var colon = str_index_of(device, 58);
+        var dd = str_data(device);
+        var dn = str_len(device);
+        if (dn > 0) {
+            if (load8(dd) == 91) {
+                var rb = str_index_of(device, 93);
+                if (rb > 0) {
+                    if (rb + 1 < dn) {
+                        if (load8(dd + rb + 1) == 58) { colon = rb + 1; }
+                    }
+                }
+            }
+        }
         if (colon >= 0) {
             host = str_substr(device, 0, colon);
-            path = str_substr(device, colon + 1, str_len(device));
+            path = str_substr(device, colon + 1, dn);
         }
     }
 

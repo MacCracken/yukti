@@ -3468,6 +3468,17 @@ fn test_net_list_parse() {
         assert_eq(ns_fs_type(n), NET_FS_NFS4, "nfs4 kind");
     }
     assert_eq(vec_len(_network_shares_from(0)), 0, "no table, no shares");
+    # 2.5.2: an IPv6 NFS server was split at the first ':' of its address.
+    var six = _network_shares_from(str_from("[2001:db8::1]:/export /mnt/n nfs4 rw 0 0\nnas:/srv /mnt/s nfs rw 0 0\n"));
+    assert_eq(vec_len(six), 2, "an IPv6 server and a named one");
+    if (vec_len(six) == 2) {
+        var v6 = vec_get(six, 0);
+        assert(str_eq_cstr(ns_host(v6), "[2001:db8::1]"), "the IPv6 host is the bracketed address");
+        assert(str_eq_cstr(ns_path(v6), "/export"), "and the path is what follows it");
+        assert(str_eq_cstr(network_mount_source(v6), "[2001:db8::1]:/export"), "the source is rebuilt as listed");
+        assert(str_eq_cstr(ns_host(vec_get(six, 1)), "nas"), "host:/path splits as before");
+        assert(str_eq_cstr(ns_path(vec_get(six, 1)), "/srv"), "with its path");
+    }
     return 0;
 }
 

@@ -7617,12 +7617,14 @@ fn _vec_has_i64(v, x): bool {
 # disks the way the kernel bounds it: every EBR inside the container, no
 # EBR visited twice, at most _YK_EBR_MAX_HOPS hops and GPT_MAX_ENTRIES
 # logicals.
-fn _parse_ebr_chain(fd, ext_start, ext_count, ssz, entries): i64 {
+# The first logical takes index idx; returns the next free one. A disk with
+# two extended primaries counts on, as the kernel does: 2.5.1 started each
+# chain at 4 again, so two partitions were both sda5.
+fn _parse_ebr_chain(fd, ext_start, ext_count, ssz, entries, idx): i64 {
     var ebr[512];
     var visited = vec_new();
     var scale = ssz / SECTOR_SIZE;
     var link = 0;
-    var idx = MBR_MAX_PARTS;
     var hops = 0;
     var go = 1;
     while (go == 1) {
@@ -7678,7 +7680,7 @@ fn _parse_ebr_chain(fd, ext_start, ext_count, ssz, entries): i64 {
             }
         }
     }
-    return 0;
+    return idx;
 }
 
 # ---------------------------------------------------------------------------
@@ -7731,11 +7733,13 @@ fn _parse_mbr_entries(buf, fd, ssz): i64 {
 
     # Logical partitions behind each extended primary (2.4.1, audit I127).
     var nprim = vec_len(entries);
+    var next_idx = MBR_MAX_PARTS;
     for (var x = 0; x < nprim; x = x + 1) {
         var xpe = vec_get(entries, x);
         if (_mbr_is_extended(pe_type_id(xpe))) {
             var xoff = MBR_PART_OFFSET + pe_index(xpe) * MBR_PART_ENTRY_SIZE;
-            _parse_ebr_chain(fd, load32(buf + xoff + 8), load32(buf + xoff + 12), ssz, entries);
+            next_idx = _parse_ebr_chain(fd, load32(buf + xoff + 8), load32(buf + xoff + 12),
+              ssz, entries, next_idx);
         }
     }
 

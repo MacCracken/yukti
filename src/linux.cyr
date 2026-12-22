@@ -174,12 +174,67 @@ pub fn linux_dm_refresh(mgr, device_id): Result {
 # Hotplug events into the manager (2.5.0, audit I096)
 # ---------------------------------------------------------------------------
 
+# The major:minor a uevent's properties carry, or 0.
+fn _ldm_majmin(props): i64 {
+    if (props == 0) { return 0; }
+    var maj = map_get(props, "MAJOR");
+    var min = map_get(props, "MINOR");
+    if (maj == 0) { return 0; }
+    if (min == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_str(sb, maj);
+    str_builder_add_cstr(sb, ":");
+    str_builder_add_str(sb, min);
+    var mm = str_builder_build(sb);
+    if (_yk_majmin_ok(mm) == false) { return 0; }
+    return mm;
+}
+
+# Give a hotplug event's cached copy its mount state. No uevent carries one,
+# so before 2.5.2 a change event for a mounted device (the eject button on a
+# mounted disc) cached it as not mounted, and linux_dm_unmount refused it.
+# The mount table answers, by the event's MAJOR:MINOR. Where it cannot (no
+# table, or an event without the numbers) the old copy's state is kept.
+fn _ldm_set_mount_state(mgr, copy, old, mountinfo_cstr): i64 {
+    var mm = _ldm_majmin(di_properties(copy));
+    if (mm != 0) {
+        var fd = _yk_open(mountinfo_cstr, _YK_O_RDONLY);
+        if (fd >= 0) {
+            sys_close(fd);
+            var dev = di_dev_path(copy);
+            var dir = str_builder_new();
+            var root = ldm_sysfs_root(mgr);
+            if (root != 0) { str_builder_add_str(dir, root); }
+            str_builder_add_cstr(dir, "/class/block/");
+            var slash = str_last_index_of(dev, "/");
+            str_builder_add_str(dir, str_substr(dev, slash + 1, str_len(dev)));
+            var mp = _blk_mount_of(mountinfo_cstr, mm, str_cstr(dev), str_builder_build(dir));
+            if (mp != 0) {
+                di_set_mount_point(copy, mp);
+                di_set_state(copy, DS_MOUNTED);
+            }
+            return 0;
+        }
+    }
+    if (old != 0) {
+        if (device_info_is_mounted(old)) {
+            di_set_mount_point(copy, di_mount_point(old));
+            di_set_state(copy, DS_MOUNTED);
+        }
+    }
+    return 0;
+}
+
 # Bring the cache up to date with a DeviceEvent, then dispatch it to the
 # listeners. An attach or media change caches a copy of the event's
-# DeviceInfo (replacing the old one); a detach drops the device. The event
-# and its DeviceInfo stay the caller's (the monitor's 2.3.7 contract: a
-# listener may keep them).
+# DeviceInfo (replacing the old one) with the device's mount state; a detach
+# drops the device. The event and its DeviceInfo stay the caller's, as they
+# came (the monitor's 2.3.7 contract: a listener may keep them).
 pub fn linux_dm_handle_event(mgr, event) {
+    return _ldm_handle_event(mgr, event, "/proc/self/mountinfo");
+}
+
+fn _ldm_handle_event(mgr, event, mountinfo_cstr) {
     if (event == 0) { return 0; }
     var cache = load64(mgr + LDM_DEVICES);
     var kind = de_kind(event);
@@ -198,6 +253,7 @@ pub fn linux_dm_handle_event(mgr, event) {
                 if (info != 0) {
                     var old = map_get(cache, key);
                     var copy = _ldm_copy(info);
+                    _ldm_set_mount_state(mgr, copy, old, mountinfo_cstr);
                     map_set(cache, _ldm_key(di_id(copy)), copy);
                     if (old != 0) { device_info_free(old); }
                 }

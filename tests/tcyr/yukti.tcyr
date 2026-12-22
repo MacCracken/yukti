@@ -2440,6 +2440,48 @@ fn test_ldm_owns_its_cache() {
     return 0;
 }
 
+# 2.5.2: a media-change event keeps the cached device's mount. The event
+# carries no mount state, so the eject button on a mounted disc cached it as
+# not mounted and linux_dm_unmount refused it.
+fn test_ldm_event_keeps_mount() {
+    test_group("manager hotplug: a mounted device");
+    var mgr = linux_dm_with_root(str_from("/tmp/yukti_no_such_sysfs_root"));
+    var id = device_id_new_cstr("block:sr0");
+    _mi_write("91 30 11:0 / /run/media/DISC ro,nosuid shared:1 - iso9660 /dev/sr0 ro\n");
+
+    # Mounted in the table: the attach caches it so, and an eject request
+    # leaves it so.
+    _ldm_handle_event(mgr, udev_event_to_device_event(_ku_change("DISK_MEDIA_CHANGE=1")), _mi_path);
+    var a_tag, a = linux_dm_get(mgr, id);
+    assert(a != 0, "the disc is cached");
+    if (a != 0) { assert(device_info_is_mounted(a), "a mounted disc is cached as mounted"); }
+    var ev = udev_event_to_device_event(_ku_change("DISK_EJECT_REQUEST=1"));
+    _ldm_handle_event(mgr, ev, _mi_path);
+    var b_tag, b = linux_dm_get(mgr, id);
+    var bmp = 0;
+    if (b != 0) { bmp = di_mount_point(b); }
+    assert(bmp != 0, "an eject request keeps the mount point");
+    if (bmp != 0) { assert(str_eq_cstr(bmp, "/run/media/DISC"), "the table's mount point"); }
+    assert_eq(di_mount_point(de_device_info(ev)), 0, "the event's own DeviceInfo is left as it came");
+
+    # No table to read: the old copy's state stands.
+    xunlink(_mi_path);
+    _ldm_handle_event(mgr, udev_event_to_device_event(_ku_change("DISK_EJECT_REQUEST=1")), _mi_path);
+    var c_tag, c = linux_dm_get(mgr, id);
+    if (c != 0) { assert(device_info_is_mounted(c), "with no mount table the cached state is kept"); }
+
+    # Unmounted behind the manager's back: the table says so.
+    _mi_write("92 30 8:33 / /run/media/a rw - vfat /dev/sdc1 rw\n");
+    _ldm_handle_event(mgr, udev_event_to_device_event(_ku_change("DISK_MEDIA_CHANGE=1")), _mi_path);
+    var d_tag, d = linux_dm_get(mgr, id);
+    if (d != 0) {
+        assert(device_info_is_mounted(d) == false, "a disc the table no longer lists is not mounted");
+        assert_eq(di_mount_point(d), 0, "and has no mount point");
+    }
+    xunlink(_mi_path);
+    return 0;
+}
+
 # 2.5.0 (audit I096): hotplug events reach the manager's cache and listeners.
 var _ldm_seen = 0;
 var _ldm_last_kind = 0 - 1;
@@ -5350,6 +5392,7 @@ fn main() {
     test_udev_db_merge_enumeration();
     test_ldm_owns_its_cache();
     test_ldm_handle_event();
+    test_ldm_event_keeps_mount();
 
     # Device database tests (8)
     test_device_db_open_close();

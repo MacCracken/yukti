@@ -3098,6 +3098,16 @@ fn test_mount_option_words() {
     if (u != 0) {
         assert(str_eq_cstr(u, "uid=1000,umask=077"), "data keeps fs options, drops flag words");
     }
+    # 2.5.2: the words that say a flag is absent went to the filesystem, and
+    # the mount failed with EINVAL.
+    assert_eq(_mount_user_data(str_from("nosuid,exec,suid,dev")), 0, "exec / suid / dev are not data");
+    assert_eq(_mount_user_data(str_from("atime,diratime,symfollow,norelatime,nostrictatime")), 0,
+      "nor are the atime words and symfollow");
+    assert_eq(_parse_mount_flags(str_from("exec,suid,dev,atime,symfollow"), 0), 0, "they set no flag");
+    assert_eq(_parse_mount_flags(str_from("noexec,exec"), 0), _YK_MS_NOEXEC, "noexec beside exec stays noexec");
+    var x = _mount_user_data(str_from("exec,uid=1000,execute"));
+    if (x != 0) { assert(str_eq_cstr(x, "uid=1000,execute"), "a longer word is still the filesystem's"); }
+    assert(x != 0, "filesystem options beside exec are kept");
     return 0;
 }
 

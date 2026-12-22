@@ -2868,10 +2868,24 @@ fn _mount_flag_of(opt): i64 {
     return 0;
 }
 
+# The words that say a flag is absent set no bit, but are not the
+# filesystem's either: mount(8) keeps them from the kernel, and before 2.5.2
+# "nosuid,exec" went out as mount data "exec", so the mount failed with
+# EINVAL (in auto-detect, every type did). Beside its opposite the flag wins:
+# "noexec,exec" is noexec. "async" and "nolazytime" are not here because the
+# kernel reads those two from the data itself.
 fn _mount_is_flag_word(opt): bool {
     if (_mount_flag_of(opt) != 0) { return true; }
     if (str_eq_cstr(opt, "rw")) { return true; }
     if (str_eq_cstr(opt, "defaults")) { return true; }
+    if (str_eq_cstr(opt, "exec")) { return true; }
+    if (str_eq_cstr(opt, "suid")) { return true; }
+    if (str_eq_cstr(opt, "dev")) { return true; }
+    if (str_eq_cstr(opt, "atime")) { return true; }
+    if (str_eq_cstr(opt, "diratime")) { return true; }
+    if (str_eq_cstr(opt, "symfollow")) { return true; }
+    if (str_eq_cstr(opt, "norelatime")) { return true; }
+    if (str_eq_cstr(opt, "nostrictatime")) { return true; }
     return false;
 }
 

@@ -706,7 +706,7 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath, db_
     # (audit I188).
     var mp = 0;
     if (_yk_majmin_ok(majmin)) {
-        mp = _mountinfo_scan("/proc/self/mountinfo", majmin, str_cstr(dev_path), 0);
+        mp = _blk_mount_of("/proc/self/mountinfo", majmin, str_cstr(dev_path), sys_path);
     } else {
         mp = find_mount_point(str_cstr(dev_path));
     }

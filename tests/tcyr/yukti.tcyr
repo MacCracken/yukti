@@ -3583,6 +3583,38 @@ fn test_mountinfo_by_devnum() {
     return 0;
 }
 
+# 2.5.2: btrfs on device-mapper. Its superblock is anonymous and the kernel
+# lists the source as /dev/mapper/<dm name>, never /dev/dm-N.
+fn test_mountinfo_btrfs_on_dm() {
+    test_group("btrfs on device-mapper");
+    var root = "/tmp/yukti_mock_dm";
+    _kt_rm_tree(root);
+    xmkdir_p("/tmp/yukti_mock_dm/dm-0/dm", 493);
+    xmkdir_p("/tmp/yukti_mock_dm/dm-1/dm", 493);
+    _mock_write("/tmp/yukti_mock_dm/dm-0/dm/name", "luks-abc\n");
+    _mock_write("/tmp/yukti_mock_dm/dm-1/dm/name", "vg0-home\n");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "94 30 0:32 /root /mnt/b rw - btrfs /dev/mapper/luks-abc rw\n");
+    str_builder_add_cstr(sb, "95 30 0:46 / /mnt/fb rw - fuse.btrfs /dev/mapper/vg0-home rw\n");
+    str_builder_add_cstr(sb, "96 30 253:2 / /mnt/e rw - ext4 /dev/mapper/vg0-data rw\n");
+    _mi_write(str_cstr(str_builder_build(sb)));
+
+    var b = _blk_mount_of(_mi_path, str_from("253:0"), "/dev/dm-0",
+      str_from("/tmp/yukti_mock_dm/dm-0"));
+    assert(b != 0, "btrfs on LUKS is mounted");
+    if (b != 0) { assert(str_eq_cstr(b, "/mnt/b"), "at its mount point"); }
+    assert_eq(_blk_mount_of(_mi_path, str_from("253:1"), "/dev/dm-1",
+        str_from("/tmp/yukti_mock_dm/dm-1")), 0, "fuse.btrfs with a dm source is not btrfs");
+    var e = _blk_mount_of(_mi_path, str_from("253:2"), "/dev/dm-2",
+      str_from("/tmp/yukti_mock_dm/dm-2"));
+    assert(e != 0, "another filesystem on dm is found by its number, with no dm/name");
+    assert_eq(_blk_mount_of(_mi_path, str_from("8:1"), "/dev/sda1",
+        str_from("/tmp/yukti_mock_dm/dm-0")), 0, "a disk never takes a dm name");
+    xunlink(_mi_path);
+    _kt_rm_tree(root);
+    return 0;
+}
+
 # I155: no 1 MiB cap. 12,000 FUSE lines (~1.3 MiB) ahead of the stick, then
 # one 200 KiB line (skipped whole), then the stick.
 fn test_mountinfo_no_cap() {
@@ -5218,6 +5250,7 @@ fn main() {
     test_device_info_recycle_threaded_gate();   # a poison build does not recycle
     #endif
     test_mountinfo_by_devnum();
+    test_mountinfo_btrfs_on_dm();
     test_mountinfo_no_cap();
     test_blk_name_resolution();
     test_eject_plan();

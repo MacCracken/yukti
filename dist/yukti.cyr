@@ -2336,7 +2336,8 @@ fn _yk_has_byte(p, n, b): bool {
 # superblocks are anonymous 0:N and cannot match a real disk. btrfs is the
 # exception: its superblock is anonymous too, so a btrfs line also matches
 # when its source is exactly /dev/<name> (fstype exactly "btrfs", never
-# "fuse.*"). The table is streamed in 64 KiB chunks with no total cap; a
+# "fuse.*"), or for a dm device /dev/mapper/<its dm name>: see
+# _blk_mount_of. The table is streamed in 64 KiB chunks with no total cap; a
 # line longer than 128 KiB (escaped paths reach ~32 KiB) is skipped.
 # Nothing is allocated per line, only for a match.
 
@@ -2423,6 +2424,26 @@ fn _mountinfo_line(p, len, majmin, src_cstr): i64 {
 # order (empty when the file cannot be read).
 fn _mountinfo_scan(path_cstr, majmin, src_cstr, all): i64 {
     return _mount_stream(path_cstr, 0, majmin, src_cstr, all);
+}
+
+# The first mount point of a block device, or 0: by its major:minor, and for
+# btrfs by the source the kernel lists. That source is dev_cstr
+# ("/dev/<name>"), except on a device-mapper device: the kernel lists a btrfs
+# mount of dm-0 as /dev/mapper/<dm name>, so btrfs on LUKS or LVM read as not
+# mounted before 2.5.2. blk_dir is the device's sysfs directory (a Str),
+# where dm/name holds that name.
+fn _blk_mount_of(mountinfo_cstr, majmin, dev_cstr, blk_dir): i64 {
+    var mp = _mountinfo_scan(mountinfo_cstr, majmin, dev_cstr, 0);
+    if (mp != 0) { return mp; }
+    if (dev_cstr == 0) { return 0; }
+    if (strlen(dev_cstr) < 8) { return 0; }
+    if (memeq(dev_cstr, "/dev/dm-", 8) == 0) { return 0; }
+    var dm = _read_sysfs_attr(blk_dir, "dm/name");
+    if (dm == 0) { return 0; }
+    var src = str_builder_new();
+    str_builder_add_cstr(src, "/dev/mapper/");
+    str_builder_add_str(src, dm);
+    return _mountinfo_scan(mountinfo_cstr, majmin, str_cstr(str_builder_build(src)), 0);
 }
 
 # One line, by table kind: 0 = mountinfo (k1 MAJ:MIN Str, k2 source cstr),
@@ -2710,7 +2731,8 @@ pub fn find_mount_point(dev_path_cstr: cstring) {
     if (name != 0) {
         var majmin = _blk_majmin("/sys", name);
         if (majmin != 0) {
-            return _mountinfo_scan("/proc/self/mountinfo", majmin, _yk_dev_cstr(name), 0);
+            return _blk_mount_of("/proc/self/mountinfo", majmin, _yk_dev_cstr(name),
+              _yk_path2("/sys/class/block/", name));
         }
     }
     return _mount_stream("/proc/mounts", 1, dev_path_cstr, 0, 0);
@@ -5100,7 +5122,7 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath, db_
     # (audit I188).
     var mp = 0;
     if (_yk_majmin_ok(majmin)) {
-        mp = _mountinfo_scan("/proc/self/mountinfo", majmin, str_cstr(dev_path), 0);
+        mp = _blk_mount_of("/proc/self/mountinfo", majmin, str_cstr(dev_path), sys_path);
     } else {
         mp = find_mount_point(str_cstr(dev_path));
     }

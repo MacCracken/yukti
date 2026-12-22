@@ -22,17 +22,18 @@ patra 1.17.3), named in `[deps].stdlib` since 2.3.18.
       included beside yukti (vani, jalwa's tree) would catch the next one
       before a consumer does.
 
-What is left needs a macOS host or an agnos kernel (real aarch64 Linux
-shipped in 2.4.0: 845/845 on a Cortex-A72 Pi 4):
+What is left needs an agnos kernel (real aarch64 Linux shipped in 2.4.0:
+845/845 on a Cortex-A72 Pi 4):
 
-- [ ] **Run the suite on ecb (macOS-arm64).** The raw 8/16/24/32 offsets that
-      broke Darwin are gone, but no yukti build has ever run on macOS.
-      Both Mach-O builds compile (`CYRIUS_MACHO_ARM=1 cyrius build
-      --aarch64`, `CYRIUS_MACHO=1 cyrius build`) with no yukti warning:
-      ppoll declines on macOS (`sys_ppoll`, -78, since 2.3.17; 2.3.14's
-      `_yk_ppoll` before it), and 2.3.13 removed the `O_NONBLOCK`
-      redefinition. 2.3.17's ppoll probe ran on ecb and ach (-78 on both);
-      the suite itself has not.
+- [x] **Run the suite on ecb (macOS-arm64).** Done in 2.5.2, on cyrius
+      6.8.0: `yukti.tcyr` 1489/1489 and `yukti_system_paths.tcyr` 8/8 on
+      ecb (arm64) and on ach (an Intel Mac). The first run failed 14 rows,
+      none of them a defect in `src/`: netlink, statx, `/proc/self/fd`, the
+      pinned mount target and Linux's `f_frsize` do not exist there. Those
+      rows run on both hosts now and expect macOS's answer. Build them with
+      `CYRIUS_MACHO_ARM=1 cyrius build --aarch64` and `CYRIUS_MACHO=1
+      cyrius build`. The CLI has nothing to list on macOS: it exits 1 with
+      "failed to read /sys/block".
 - [ ] **agnos: run the statfs / lstat bridges on a real kernel.**
       Disassembly shows `_yk_statfs` reaching statfs #103 and `_yk_lstat`
       reaching lstat #102, and the 9001–9010 stub band is gone. The

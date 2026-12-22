@@ -5,6 +5,33 @@
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
+# The suite runs on Linux and on macOS (2.5.2: ecb, arm64, and an Intel Mac).
+# Where macOS has no such subject (netlink, statx, mount(2) and its pinned
+# target), the same row runs and expects macOS's answer.
+#ifdef CYRIUS_TARGET_LINUX
+enum YktHost {
+    YKT_LINUX = 1;
+}
+#endif
+#ifndef CYRIUS_TARGET_LINUX
+enum YktHost {
+    YKT_LINUX = 0;
+}
+#endif
+
+fn _is1(b: bool): i64 {
+    if (b) { return 1; }
+    return 0;
+}
+
+# A refused mount target's reason: `linux_cstr` on Linux. Elsewhere the pin
+# cannot open the parent directory at all, so every target is refused there.
+fn _pin_names(err, linux_cstr): bool {
+    var want = linux_cstr;
+    if (YKT_LINUX == 0) { want = "parent cannot be opened"; }
+    return str_contains_cstr(yukti_err_detail(err), want) != 0;
+}
+
 # ===================================================================
 # Error tests (17 in Rust)
 # ===================================================================
@@ -2056,7 +2083,9 @@ fn test_udev_handle_event_no_leak() {
 # passed against BOTH the old and new code — it was measuring nothing.
 
 fn _open_fd_count() {
-    var e = dir_list(str_from("/proc/self/fd"));
+    var dir = "/proc/self/fd";
+    if (YKT_LINUX == 0) { dir = "/dev/fd"; }
+    var e = dir_list(str_from(dir));
     if (e == 0) { return 0 - 1; }
     return vec_len(e);
 }
@@ -2069,7 +2098,7 @@ fn test_db_reopen_does_not_leak_fds() {
     if (is_ok(r_tag) == 0) { return 0; }
 
     var base = _open_fd_count();
-    assert(base > 0, "/proc/self/fd readable");
+    assert(base > 0, "the open descriptors are listed");
 
     for (var i = 0; i < 8; i = i + 1) {
         device_db_open("/tmp/yukti_reopen_a.patra");
@@ -4403,9 +4432,9 @@ fn _forge_to(mon, n) {
 fn test_monitor_drops_forged_unicast() {
     test_group("udev monitor forged unicast");
     var u_tag, umon = udev_monitor_new();
-    assert(is_ok(u_tag), "udev monitor opens");
+    assert_eq(is_ok(u_tag), YKT_LINUX, "udev monitor opens (Linux only: macOS has no netlink)");
     var k_tag, kmon = udev_monitor_with_source(0, UDEV_MONITOR_KERNEL);
-    assert(is_ok(k_tag), "kernel monitor opens");
+    assert_eq(is_ok(k_tag), YKT_LINUX, "kernel monitor opens (Linux only)");
     var x_tag, x = udev_monitor_with_source(0, 3);
     assert(is_ok(x_tag) == 0, "an unknown source is refused");
     if (is_ok(u_tag) == 0) { return 0; }
@@ -4600,7 +4629,7 @@ fn test_mount_target_pinned() {
     assert(is_ok(a_tag) == 0, "an ancestor symlink to / is refused");
     if (is_ok(a_tag) == 0) {
         assert_eq(yukti_err_kind(a), YUKTI_ERR_MOUNT_FAILED, "refused as MOUNT_FAILED, before mount(2)");
-        assert(str_contains_cstr(yukti_err_detail(a), "canonical"), "names the non-canonical path");
+        assert(_pin_names(a, "canonical"), "names the non-canonical path");
     }
 
     # <tmp>/linkdir/newleaf: refused, and nothing is created in the target.
@@ -4614,7 +4643,7 @@ fn test_mount_target_pinned() {
     var nfs = network_share_new(str_from("10.0.0.1"), str_from("/export"), NET_FS_NFS);
     var c_tag, c = network_mount(nfs, "/tmp/yukti_pin_t/rootlink/etc");
     assert(is_ok(c_tag) == 0, "network_mount refuses an ancestor symlink");
-    if (is_ok(c_tag) == 0) { assert(str_contains_cstr(yukti_err_detail(c), "canonical"), "network_mount names it"); }
+    if (is_ok(c_tag) == 0) { assert(_pin_names(c, "canonical"), "network_mount names it"); }
 
     # Unmount through a symlinked ancestor is refused before umount2.
     var u_tag, u = storage_unmount("/tmp/yukti_pin_t/rootlink/etc");
@@ -4627,7 +4656,8 @@ fn test_mount_target_pinned() {
     var d_tag, d = storage_mount("/dev/yukti-no-such-device", opts);
     assert(is_ok(d_tag) == 0, "a missing device still fails");
     if (is_ok(d_tag) == 0) {
-        assert(yukti_err_kind(d) != YUKTI_ERR_MOUNT_FAILED, "but past the pin, at mount(2)");
+        assert_eq(_is1(yukti_err_kind(d) != YUKTI_ERR_MOUNT_FAILED), YKT_LINUX,
+          "but past the pin, at mount(2) (macOS refuses at the pin)");
     }
     assert_eq(is_dir(str_from("/tmp/yukti_pin_t/real/leaf")), 0, "the created leaf is removed");
     _kt_rm_tree(base);
@@ -5002,7 +5032,7 @@ fn test_mount_point_collisions() {
     # The root directory is always a mount root; a fresh directory is not.
     var rfd = xopen("/", O_RDONLY | O_DIRECTORY);
     assert(rfd >= 0, "/ opens");
-    assert(_yk_fd_is_mount_root(rfd), "/ is a mount root");
+    assert_eq(_is1(_yk_fd_is_mount_root(rfd)), YKT_LINUX, "/ is a mount root (macOS has no statx to say so)");
     if (rfd >= 0) { sys_close(rfd); }
     xmkdir_p("/tmp/yukti_mr_test", 493);
     var dfd = xopen("/tmp/yukti_mr_test", O_RDONLY | O_DIRECTORY);
@@ -6177,17 +6207,17 @@ fn test_mount_target_guard() {
     var n_tag, n = network_mount(nfs, link);
     assert(is_ok(n_tag) == 0, "network_mount refuses a symlinked target");
     assert_eq(yukti_err_kind(n), YUKTI_ERR_MOUNT_FAILED, "symlink refusal is MOUNT_FAILED");
-    assert(str_contains_cstr(yukti_err_detail(n), "symlink"), "network_mount names the symlink");
+    assert(_pin_names(n, "symlink"), "network_mount names the symlink");
     var f_tag, f = network_mount(nfs, file);
     assert(is_ok(f_tag) == 0, "network_mount refuses a non-directory target");
-    assert(str_contains_cstr(yukti_err_detail(f), "not a directory"), "names the non-directory");
+    assert(_pin_names(f, "not a directory"), "names the non-directory");
 
     # storage_mount runs the same helper.
     var opts = mount_options_new();
     mount_options_set_point(opts, str_from(link));
     var s_tag, s = storage_mount("/dev/yukti-no-such-device", opts);
     assert(is_ok(s_tag) == 0, "storage_mount refuses a symlinked target");
-    assert(str_contains_cstr(yukti_err_detail(s), "symlink"), "storage_mount names the symlink");
+    assert(_pin_names(s, "symlink"), "storage_mount names the symlink");
 
     assert_eq(sakshi_span_depth(), depth, "guard refusals leave the span stack balanced");
     assert_eq(is_dir(str_from(dir)), 1, "the symlink's target is untouched");

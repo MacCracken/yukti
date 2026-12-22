@@ -4,12 +4,12 @@ How to build, test, bundle, and release Yukti with the Cyrius toolchain.
 This page is the single source of truth for commands; `CLAUDE.md` links
 here instead of duplicating examples.
 
-**Toolchain pin**: 6.7.21 (`cyrius = "6.7.21"` in `cyrius.cyml`).
+**Toolchain pin**: 6.8.0 (`cyrius = "6.8.0"` in `cyrius.cyml`).
 `cyrius` drives the compiler internally (`cycc`, named `cc5` before
 Cyrius 6.0) — never shell out to it directly.
 
 Upgrade notes — **historical record** (5.5.11 → 5.7.48, a full major
-behind the current 6.7.21 pin; retained for the two language gotchas,
+behind the current 6.8.0 pin; retained for the two language gotchas,
 not as current guidance): that arc was mostly stdlib expansion
 (json pretty-print/streaming/pointer in 5.7.40-5.7.42, sandhi
 HTTP/TLS folded into stdlib at 5.7.0, Landlock + getrandom syscall
@@ -88,7 +88,7 @@ Resolved by `cyrius deps` into `lib/` (gitignored; copies of the
 pinned toolchain's snapshot, `~/.cyrius/versions/<pin>/lib`, which is
 also where includes resolve from). Do **not** re-vendor them by hand.
 
-- **Stdlib modules** (ship with Cyrius 6.7.21), all in `[deps].stdlib`:
+- **Stdlib modules** (ship with Cyrius 6.8.0), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
   `fs`, `result`, `process`, `fnptr`, `sakshi`, `chrono`,
   `freelist`, `patra`, `atomic`, `sync`, `thread_local` (2.5.0: `result`
@@ -96,10 +96,10 @@ also where includes resolve from). Do **not** re-vendor them by hand.
   includes, and `args`, never called, went; audit I090)
 - **First-party stdlib folds** among them:
   - `sakshi` 2.7.1 — structured logging
-  - `patra` 1.17.2 — persistent device history (device_db only)
+  - `patra` 1.17.3 — persistent device history (device_db only)
 
-  sakshi and patra are cyrius's own stdlib: cyrius 6.7.21 ships sakshi
-  2.7.1 and patra 1.17.2 in its `lib/`, byte-identical to those tags'
+  sakshi and patra are cyrius's own stdlib: cyrius 6.8.0 ships sakshi
+  2.7.1 and patra 1.17.3 in its `lib/`, byte-identical to those tags'
   `dist/` bundles, so
   yukti names them in `[deps].stdlib` like any stdlib module. Until
   2.3.18 they were `[deps.*]` git deps, and `cyrius distlib` never writes
@@ -167,7 +167,7 @@ hashmap, so CI fails the step on any `undefined function` line.
 Never claim a performance improvement without before/after benchmark
 numbers. The CSV history in `docs/benchmarks/` is the proof.
 
-## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.7.21)
+## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.8.0)
 
 `cyrius distlib` concatenates `[lib] modules` (or `[lib.PROFILE]`) into
 a single self-contained `.cyr` file, stripping `include` directives so

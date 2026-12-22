@@ -5,10 +5,10 @@
 
 # Requires (compile-verified; the leaves of dist/yukti.deps):
 include "lib/syscalls.cyr"
+include "lib/str.cyr"
 include "lib/atomic.cyr"
 include "lib/patra.cyr"
 include "lib/string.cyr"
-include "lib/str.cyr"
 include "lib/io.cyr"
 include "lib/fs.cyr"
 include "lib/alloc.cyr"

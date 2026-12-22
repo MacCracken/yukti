@@ -57,7 +57,7 @@ main();
 
 ## Build
 
-Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.7.21 (the `cyrius.cyml` pin).
+Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.8.0 (the `cyrius.cyml` pin).
 
 ```sh
 # Resolve deps into lib/

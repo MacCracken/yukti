@@ -2507,6 +2507,22 @@ fn test_ldm_event_keeps_mount() {
         assert(device_info_is_mounted(d) == false, "a disc the table no longer lists is not mounted");
         assert_eq(di_mount_point(d), 0, "and has no mount point");
     }
+
+    # A character device has numbers of its own: vcs3 is char 7:3 (a VT being
+    # opened) and loop3 is block 7:3. Only a block device has a mount.
+    _mi_write("93 30 7:3 / /snap/core/1 ro - squashfs /dev/loop3 ro\n");
+    _ku_start("add@/devices/virtual/vc/vcs3");
+    _ku_add("ACTION=add");
+    _ku_add("DEVPATH=/devices/virtual/vc/vcs3");
+    _ku_add("SUBSYSTEM=vc");
+    _ku_add("MAJOR=7");
+    _ku_add("MINOR=3");
+    _ku_add("DEVNAME=vcs3");
+    _ldm_handle_event(mgr, udev_event_to_device_event(_ku_parse()), _mi_path);
+    var v_tag, v = linux_dm_get(mgr, device_id_new_cstr("vc:vcs3"));
+    var vmp = 0 - 1;
+    if (v != 0) { vmp = di_mount_point(v); }
+    assert_eq(vmp, 0, "a character device does not take a block device's mount");
     xunlink(_mi_path);
     return 0;
 }

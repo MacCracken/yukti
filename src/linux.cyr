@@ -174,8 +174,12 @@ pub fn linux_dm_refresh(mgr, device_id): Result {
 # Hotplug events into the manager (2.5.0, audit I096)
 # ---------------------------------------------------------------------------
 
-# The major:minor a uevent's properties carry, or 0.
-fn _ldm_majmin(props): i64 {
+# The major:minor of a block device's uevent, or 0. A character device's
+# numbers are another space: /dev/vcs3 is char 7:3 and loop3 is block 7:3, so
+# the mount table would answer for the wrong one.
+fn _ldm_majmin(info): i64 {
+    if (_yk_starts_with_cstr(device_id_str(di_id(info)), "block:") == false) { return 0; }
+    var props = di_properties(info);
     if (props == 0) { return 0; }
     var maj = map_get(props, "MAJOR");
     var min = map_get(props, "MINOR");
@@ -196,7 +200,7 @@ fn _ldm_majmin(props): i64 {
 # The mount table answers, by the event's MAJOR:MINOR. Where it cannot (no
 # table, or an event without the numbers) the old copy's state is kept.
 fn _ldm_set_mount_state(mgr, copy, old, mountinfo_cstr): i64 {
-    var mm = _ldm_majmin(di_properties(copy));
+    var mm = _ldm_majmin(copy);
     if (mm != 0) {
         var fd = _yk_open(mountinfo_cstr, _YK_O_RDONLY);
         if (fd >= 0) {

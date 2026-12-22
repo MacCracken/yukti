@@ -1909,34 +1909,16 @@ pub fn filesystem_usage(mount_point_cstr: cstring): Result {
     return _statfs_usage_from(&buf);
 }
 
-# f_frsize: the unit Linux counts f_blocks / f_bfree / f_bavail in (2.4.1,
-# audit I148 / I149). filesystem_usage multiplied them by f_bsize, the
-# preferred I/O size. The two agree on ext4 / xfs / btrfs, so nothing showed,
-# but a FUSE filesystem sets its own: sshfs to a macOS host reported a size
-# off by the ratio of the two.
-#
-# WORKAROUND: the stdlib names no STATFS_FRSIZE yet (cyrius
-# docs/development/issues/2026-11-03-statfs-names-no-inode-or-fragment-
-# fields.md). Swap _YK_STATFS_FRSIZE for the stdlib's name when it lands.
-# Linux's struct statfs is the same 120 bytes on x86_64 and aarch64, with
-# f_frsize at 72. Darwin, agnos and Windows have no f_frsize: f_bsize is
-# their unit. A 0 f_frsize (some old kernels) falls back to f_bsize too.
-enum StatfsFrsize {
-    _YK_STATFS_FRSIZE = 72;
-}
-
-fn _yk_statfs_unit(buf): i64 {
-    #ifdef CYRIUS_TARGET_LINUX
-    var fr = load64(buf + _YK_STATFS_FRSIZE);
-    if (fr > 0) { return fr; }
-    #endif
-    return statfs_bsize(buf);
-}
-
 # The usage figures from a filled statfs buffer (split out of
 # filesystem_usage in 2.4.1 so the arithmetic is testable on a crafted one).
+#
+# f_blocks / f_bfree / f_bavail count in f_frsize, not in f_bsize, the
+# preferred I/O size (2.4.1, audit I148 / I149). The two agree on ext4 / xfs /
+# btrfs, but a FUSE filesystem sets its own: sshfs to a macOS host reported a
+# size off by the ratio of the two. statfs_frsize answers f_bsize where the
+# target has no f_frsize, or the kernel left it 0.
 fn _statfs_usage_from(buf): Result {
-    var unit = _yk_statfs_unit(buf);
+    var unit = statfs_frsize(buf);
     var blocks = load64(buf + STATFS_BLOCKS);
     var bfree = load64(buf + STATFS_BFREE);
     var bavail = load64(buf + STATFS_BAVAIL);

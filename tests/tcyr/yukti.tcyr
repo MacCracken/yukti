@@ -4372,13 +4372,17 @@ fn test_parse_uevent_header_rule() {
 }
 
 # 2.4.1 (audit I148 / I149 / I147): sizes count in f_frsize, not f_bsize,
-# and a large real block size is accepted (workaround until the stdlib
-# names STATFS_FRSIZE; see _yk_statfs_unit).
+# and a large real block size is accepted. Darwin and agnos have no f_frsize:
+# STATFS_FRSIZE names f_bsize there, so the counting unit is written to it.
 fn _sf_buf(bsize, frsize, blocks, bfree, bavail) {
     var b = alloc(STATFS_BUFSZ);
     memset(b, 0, STATFS_BUFSZ);
+    if (STATFS_FRSIZE == STATFS_BSIZE) {
+        if (frsize != 0) { bsize = frsize; }
+    } else {
+        store64(b + STATFS_FRSIZE, frsize);
+    }
     store64(b + STATFS_BSIZE, bsize);
-    store64(b + _YK_STATFS_FRSIZE, frsize);
     store64(b + STATFS_BLOCKS, blocks);
     store64(b + STATFS_BFREE, bfree);
     store64(b + STATFS_BAVAIL, bavail);
@@ -4404,6 +4408,9 @@ fn test_statfs_frsize_unit() {
     var h_tag, h = _statfs_usage_from(_sf_buf(2097152, 2097152, 10, 5, 5));
     assert(is_ok(h_tag), "a 2 MiB block size is accepted");
     if (is_ok(h_tag)) { assert_eq(load64(h), 20971520, "hugetlbfs total"); }
+    # A negative counting unit is refused; f_bsize does not stand in for it.
+    var n_tag, n = _statfs_usage_from(_sf_buf(4096, 0 - 512, 10, 5, 5));
+    assert(is_ok(n_tag) == 0, "a negative f_frsize is refused");
     # The overflow guard still bounds the multiply.
     var o_tag, o = _statfs_usage_from(_sf_buf(4096, 4096, 4611686018427387904, 0, 0));
     assert(is_ok(o_tag) == 0, "a block count that overflows is refused");

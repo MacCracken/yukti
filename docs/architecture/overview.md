@@ -79,7 +79,8 @@ AF_NETLINK socket (group 2 = udevd, or 1 = kernel; SO_PASSCRED)
   → UdevEvent → udev_event_to_device_event() → DeviceEvent
   → udev_monitor_run: listener fn(event)
     linux_dm_run_monitor: linux_dm_handle_event(mgr, event) → cache
-    update → the manager's listeners
+    update, with the mount state from /proc/self/mountinfo (2.5.2) → the
+    manager's listeners
 ```
 
 ### Mount Operation

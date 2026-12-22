@@ -455,7 +455,7 @@ jobs:
         run: |
           cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1467
+          floor=1508
           passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
           [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
             echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }

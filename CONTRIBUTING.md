@@ -89,7 +89,7 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 
 ## Testing
 
-- 1467 assertions is the current floor — do not regress (CI enforces it)
+- 1508 assertions is the current floor — do not regress (CI enforces it)
 - The count must not depend on the host. When what a test checks differs
   by machine (is `/tmp` a mount point, is the user root, does a vendor file
   exist), run the same assertions everywhere and expect that machine's

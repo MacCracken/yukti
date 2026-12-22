@@ -116,7 +116,7 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~538 KB static ELF; ~134 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti     # userland CLI (~502 KB static ELF; ~105 KB with CYRIUS_DCE=1)
 ```
 
 Zero warnings is the gate. `dead:` lines from DCE are informational —
@@ -141,7 +141,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1467 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1508 assertions, must be 0 failures
 cyrius test  tests/tcyr/yukti_system_paths.tcyr   # its Windows rows need --win and wine (CI)
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
@@ -174,8 +174,8 @@ a single self-contained `.cyr` file, stripping `include` directives so
 downstream consumers don't need Yukti's include chain.
 
 ```sh
-cyrius distlib            # → dist/yukti.cyr       (full userland, ~7.0k lines)
-cyrius distlib core       # → dist/yukti-core.cyr  (kernel-safe, ~460 lines)
+cyrius distlib            # → dist/yukti.cyr       (full userland, ~10.8k lines)
+cyrius distlib core       # → dist/yukti-core.cyr  (kernel-safe, ~500 lines)
 ```
 
 Profiles are declared in `cyrius.cyml`:

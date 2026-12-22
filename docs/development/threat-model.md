@@ -1,4 +1,4 @@
-# Threat Model — Yukti (Cyrius era, 2.5.1)
+# Threat Model — Yukti (Cyrius era, 2.5.2)
 
 Yukti is a device-abstraction library. It reads kernel surfaces
 (sysfs, `/proc/mounts`, netlink uevents, CDROM ioctls, raw block

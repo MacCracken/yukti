@@ -3,7 +3,7 @@
 ## Running Tests
 
 ```sh
-# Build and run (845 assertions)
+# Build and run (1508 assertions)
 cyrius test tests/tcyr/yukti.tcyr
 
 # dist/yukti.cyr included alone (--no-deps: no [deps] prepend, so the
@@ -21,7 +21,14 @@ cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 cyrius test tests/tcyr/yukti_system_paths.tcyr
 cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/paths.exe
 WINEPREFIX="$PWD/build/wine" wine build/paths.exe
+
+# macOS (2.5.2): build here, copy the binary to a Mac and run it there. It
+# counts 1490: the forged-uevent rows end where netlink does not open.
+CYRIUS_MACHO_ARM=1 cyrius build --aarch64 tests/tcyr/yukti.tcyr build/tests-macos-arm64
+CYRIUS_MACHO=1 cyrius build tests/tcyr/yukti.tcyr build/tests-macos-x86_64
 ```
+
+The suite writes its fixtures under `/tmp/yukti_*` and removes them.
 
 Expected output:
 ```
@@ -42,7 +49,7 @@ Expected output:
 === audio parse pcmC0D3p (basic playback) ===
 ... (15 audio groups: PCM parsing, classification, audio history)
 
-803 passed, 0 failed (803 total)
+1508 passed, 0 failed (1508 total)
 ```
 
 ## Test Coverage by Module

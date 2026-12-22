@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-22
+
+A patch release on cyrius 6.8.0. It fixes six defects a review of the source
+found, takes out the workarounds whose upstream fix has shipped, and runs the
+suite on macOS for the first time. No public name or signature changes.
+
+Verification:
+
+- **Tests:** 1508/1508 in `yukti.tcyr` (41 new assertions) on x86_64, under
+  `qemu-aarch64` and `qemu-x86_64`, and on a Raspberry Pi 4 beside the other
+  five aarch64 targets; 1497/1497 under the poison allocator. 1490/1490 on
+  macOS, on an arm64 and an Intel Mac. `yukti_raw_include.tcyr` 15/15 under
+  `--no-deps`; `yukti_system_paths.tcyr` 10/10 on Linux, 8/8 on macOS and
+  40/40 as a Windows build under wine. Every fix has a row that fails without
+  it.
+- **Size:** Linux x86_64 DCE 101,008 → 105,184 bytes; without DCE 485,136 →
+  501,752. All but 48 and 128 bytes of that is cyrius 6.8.0: 2.5.1's source
+  built on that pin is 105,136 and 501,624.
+- **Benchmarks:** not run. The box was shared, and no speed is claimed.
+
+### Fixed
+
+- **A mounted disc's eject button no longer loses its mount.**
+  `linux_dm_handle_event` cached the event's DeviceInfo as it came, and no
+  uevent says where a device is mounted. After a media change or an eject
+  request `linux_dm_get` showed the disc as not mounted, and
+  `linux_dm_unmount` answered "device is not mounted". The manager now reads
+  the mount from `/proc/self/mountinfo` by the event's device number, and
+  keeps what it had where there is no table to read. The event a listener
+  gets is unchanged.
+- **btrfs on LUKS or LVM is found mounted.** The kernel lists such a mount
+  under `/dev/mapper/<name>`, and only `/dev/dm-N` was looked for, so
+  `find_mount_point`, `is_mounted` and enumeration answered "not mounted" and
+  `storage_mount`'s already-mounted check passed.
+- **Mount options `exec`, `suid`, `dev`, `atime`, `diratime`, `symfollow`,
+  `norelatime` and `nostrictatime` work.** They went to the filesystem as
+  mount data, and the mount failed with errno 22. They set no flag, as in
+  mount(8). Beside its opposite the flag stands: `noexec,exec` is noexec.
+- **A FAT, exFAT or NTFS volume on a whole device is not a partition table.**
+  `mkfs.fat`, `mkfs.exfat` and `mkntfs` leave the four partition slots zero,
+  and `read_partition_table` answered `PT_MBR` with no entries. It answers
+  `PT_NONE`. An empty MBR is still `PT_MBR`.
+- **Two extended partitions number their logicals in one run.** The second
+  one's started at index 4 again, so two entries were both `sda5`. They
+  count on, as the kernel's do.
+- **An NFS share from an IPv6 server lists its host.**
+  `network_list_mounted` split `[2001:db8::1]:/export` inside the address.
+  The host is `[2001:db8::1]`, with its brackets, and the path `/export`.
+
+### Changed
+
+- **Toolchain pin 6.7.21 → 6.8.0**, with patra 1.17.2 → 1.17.3 (sakshi stays
+  2.7.1). `cyrius.lock` gains `lib/fatal.cyr`. The bundle needs the same 16
+  stdlib leaves. `src/` needed no change for the pin.
+- **patra itself creates the history database 0600 and close-on-exec.** yukti
+  set both after the open, on Linux only (audit I073). The file is 0600 from
+  its first moment now, and on macOS too. An existing file keeps its mode.
+- `filesystem_usage` reads its counting unit through the stdlib's
+  `statfs_frsize`, and `_yk_rmdirat` uses its `AT_REMOVEDIR`. Both had
+  private copies.
+- **The suite runs on macOS**, and in a container that does not map root.
+  `core_smoke` pins every `DeviceInfo` and `DeviceHealth` offset. CI's
+  assertion floor is 1508.
+
+Closed on evidence, with no change here: the roadmap's `const` box for the
+stdlib-name gate, its `continue` sweep (cyrius's bug, fixed in 6.6.3), and
+audit I084 (`clock_epoch_secs` reads the coarse clock). The stdlib wraps the
+fd-based mount API now; moving `storage_mount` to it is a behaviour change and
+stays on the roadmap.
+
 ## [2.5.1] - 2026-12-18
 
 A patch release with the two open filings, on cyrius 6.7.21. A Windows build
@@ -68,7 +138,7 @@ Verification:
 
 Both filings are archived in `docs/development/issues/archive/`.
 
-## [2.5.0] - Unreleased
+## [2.5.0] - 2026-12-07
 
 **The surface release.** 2.5.0 takes the 2026-12-06 audit findings that 2.4.1
 could not: the ones that change an API, a stored identifier or a contract

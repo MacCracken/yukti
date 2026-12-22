@@ -293,30 +293,16 @@ pub fn device_db_open(path: cstring): Result {
         _yukti_db = 0;
     }
 
-    # 2.4.1 (audit I073): whether this open creates the file (below).
-    var db_existed = _yk_path_exists(path);
+    # The database holds the serial, vendor and mount points of every device
+    # the host has seen. patra creates it 0600 and opens it close-on-exec, on
+    # every target that has them (since patra 1.17.0); an existing file keeps
+    # the mode its admin gave it. (audit I073)
     var db = patra_open(path);
     if (db == 0) {
         sakshi_span_exit();
         return err_io(str_from("failed to open device database"));
     }
     _yukti_db = db;
-
-    # WORKAROUND (2.4.1, audit I073) until patra fixes it upstream: patra
-    # docs/development/issues/2026-10-20-patra-descriptors-not-close-on-exec.md
-    # and 2026-11-05-agnostic-files-created-world-readable.md. The history DB
-    # holds the serial, vendor and mount points of every device the host has
-    # seen; patra creates it 0644 and its descriptor is inherited by every
-    # child (udevadm, for one). The fd gets FD_CLOEXEC, and a file this call
-    # created gets 0600 (a pre-existing file's mode is the admin's). Linux
-    # only: the agnos and Windows peers decline these calls anyway.
-    #ifdef CYRIUS_TARGET_LINUX
-    var dfd = _db_fd(db);
-    if (dfd >= 0) {
-        sys_fcntl(dfd, 2, 1);                             # F_SETFD, FD_CLOEXEC
-        if (db_existed == false) { sys_fchmod(dfd, 384); }   # 0600
-    }
-    #endif
 
     # Create tables if they don't exist
     var s1 = "CREATE TABLE devices (serial STR, vendor STR, ";

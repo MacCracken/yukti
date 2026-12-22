@@ -4610,7 +4610,8 @@ fn test_low2_manager() {
 }
 
 # 2.4.1 (audit I073): a history DB yukti creates is 0600, and its fd does
-# not leak into children (workaround until patra fixes both upstream).
+# not leak into children. patra's own doing since 2.5.2; a file that is there
+# keeps its mode.
 fn test_db_file_mode_and_cloexec() {
     test_group("device_db file safety");
     var path = "/tmp/yukti_241_mode.patra";
@@ -4623,6 +4624,14 @@ fn test_db_file_mode_and_cloexec() {
     }
     var flags = sys_fcntl(_db_fd(_yukti_db), 1, 0);   # F_GETFD
     assert_eq(flags & 1, 1, "its descriptor is close-on-exec");
+    device_db_close();
+    sys_chmod(path, 420);
+    var r_tag, r = device_db_open(path);
+    assert(is_ok(r_tag), "db reopens");
+    if (xstat(path, st) == 0) {
+        assert_eq(load32(st + STAT_MODE) & 511, 420, "an existing DB keeps its mode");
+    }
+    assert_eq(sys_fcntl(_db_fd(_yukti_db), 1, 0) & 1, 1, "and is close-on-exec too");
     device_db_close();
     xunlink(path);
     return 0;

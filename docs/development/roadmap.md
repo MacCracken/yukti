@@ -82,35 +82,24 @@ ownership questions it deliberately did NOT settle:
       a listener may retain, which is a contract decision for the
       consumers (jalwa, argonaut, aethersafha, file manager), not a
       unilateral repair.
-- [ ] **The `DeviceInfo` recycle list has no double-free detection.**
-      A plain LIFO threaded through `DI_ID`; freeing the same block twice
-      makes it cyclic. The stdlib freelist has poison mode, but routing
-      `DeviceInfo` through `fl_alloc` was measured to cost 129 -> 243 ns on
-      `device_info/create` because that path creates without freeing. If
-      double-frees become a real risk, a cheap generation tag in an unused
-      field would catch them without the allocator cost.
+- [x] **The `DeviceInfo` recycle list detects a double free.** Done in 2.4.1
+      (audit I063): a marker in the freed block refuses the second free with
+      a warning, and a poison build reports it.
 
 ### Correctness — residue after 2.3.8
 
-- [ ] **`filesystem_usage`'s statfs guards are not gated.** The real syscall
-      will not return hostile values on demand, so the rejection paths
-      (non-positive/implausible `f_bsize`, negative `f_blocks`, byte-product
-      overflow) have no test that fails when they are removed. The test
-      asserts a real mount reports sanely and checks the replacement scaling
-      arithmetic directly, which is not the same thing. Gating this properly
-      needs a seam — either a `_statfs_usage_from(buf)` split from the syscall
-      (the shape used for `_udev_handle_event` and `_audio_parse_cards_text`),
-      or a mock FUSE mount.
-- [ ] **The GPT `entry_start_lba` guard is not gated.** Removing it still
-      passes the fuzzer: a wild seek reads nothing, the loop breaks, and the
-      observable outcome is identical to a rejected header. It is
-      defense-in-depth against handing a wrapped negative offset to a seek.
-      Gating it means observing the seek offset itself.
+- [x] **`filesystem_usage`'s statfs guards are gated.** Done in 2.4.1 (audit
+      I146) through `_statfs_usage_from`, but for the 1 GiB block-size
+      ceiling, whose row 2.5.2 adds.
+- [x] **The GPT `entry_start_lba` guard is gated.** 2.4.1's row (audit I132:
+      an entry array at LBA 2^56, which wraps to byte 0) still passed with
+      the guard removed, on a CRC mismatch. 2.5.2 gives it sector 0's CRC,
+      and it fails without the guard.
 
 ### Hardening (defence-in-depth)
 
-- [ ] **ANSI escape injection to the terminal.** `src/main.cyr:49` writes
-      device-controlled sysfs/uevent strings verbatim.
+- [x] **ANSI escape injection to the terminal.** The CLI prints device
+      strings through `_add_printable`, which replaces control bytes.
 - [ ] **`validate_mount_point` is a denylist, not an allowlist**
       (`_is_forbidden_mount`, `src/storage.cyr`), and `/mnt-evil` passes a
       `/mnt` prefix test. An allowlist decides WHERE consumers may mount
@@ -134,22 +123,16 @@ ownership questions it deliberately did NOT settle:
       correct. Deferred because it also changes **which work falls inside
       the measured span** — `storage_unmount` and `network_mount` exit their
       span partway through and then do more work.
-- [ ] **`core_smoke` asserts no struct-layout offset.**
-      `programs/core_smoke.cyr:62`. It checks the exported constants but not
-      the `DI_*` / `DH_*` offsets the AGNOS kernel actually depends on, so
-      that ABI could shift without the tripwire firing.
-- [ ] **The two `remove_rule` assertions added in 2.3.4 still pass either
-      way** — with validation disabled `remove_rule` proceeds to `xunlink`
-      a nonexistent path and still errors, so the assertion cannot tell
-      "rejected by validation" from "unlink failed". The name gate itself
-      is covered by the four `validate_rule` assertions. (The other
-      cannot-fail assertions were replaced in 2.3.5.)
+- [x] **`core_smoke` pins the struct layouts.** Done in 2.5.2: every `DI_*`
+      and `DH_*` offset and both sizes.
+- [x] **The two `remove_rule` assertions can fail.** Done in 2.4.1 (audit
+      I216): they check that the name gate is what refused.
 - [ ] **`pci_device_name` silently ignores `device_id`.** `src/pci.cyr`.
       The deferral is now cross-referenced and CI gates on that (2.3.6), but
       the API still takes an argument it discards — a caller cannot tell.
 - [ ] **`storage_eject` duplicates `optical.cyr`'s eject path** with its own
-      ioctl constant (`src/storage.cyr:695`); the nvme and mmcblk branches
-      at `:708` are byte-identical.
+      ioctl constant (`CDROMEJECT_IOCTL`). The nvme and mmcblk branches went
+      in 2.4.1.
 - [x] **`LDM_MONITOR_THREAD` is written once and never read.**
       `src/linux.cyr:22`. Removed in 2.5.0 (audit I096): the manager's
       monitor runs on the caller's thread through `linux_dm_run_monitor`.

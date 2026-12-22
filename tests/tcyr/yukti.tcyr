@@ -5108,6 +5108,8 @@ fn test_statfs_guards() {
     assert(is_ok(n_tag) == 0, "negative f_blocks refused");
     var z_tag, z = _statfs_usage_from(_sf_buf(0, 0, 10, 0, 0));
     assert(is_ok(z_tag) == 0, "a zero block size refused");
+    var i_tag, i = _statfs_usage_from(_sf_buf(4096, 2147483648, 10, 0, 0));
+    assert(is_ok(i_tag) == 0, "a 2 GiB block size refused");
     var c_tag, c = _statfs_usage_from(_sf_buf(4096, 4096, 10, 50, 50));
     if (is_ok(c_tag)) {
         assert_eq(load64(c + 8), 0, "f_bfree above f_blocks clamps: nothing used");
@@ -5191,8 +5193,9 @@ fn test_detected_at_stamped() {
 
 fn test_gpt_lba_alias_and_spans() {
     # I036 / I132: 2^56 * 512 wraps to byte 0 (the PMBR): refused, not read.
+    # The array CRC is sector 0's, so only the LBA check refuses it (2.5.2).
     _pti_gpt(72057594037927936, 4, 4096);
-    _pti_gpt_crc(512, 0, 0);
+    _pti_gpt_crc(512, 0, 512);
     var base = sakshi_span_depth();
     assert_eq(_ykt_pt_read(4096), 0 - YUKTI_ERR_PARSE - 1, "entry array LBA 2^56 refused");
     # I035: hostile partition error paths keep the span stack balanced.

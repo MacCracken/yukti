@@ -91,6 +91,36 @@ fn main() {
     _assert(DC_GPU == 7,            "DC_GPU", 6);
     _assert(DC_UNKNOWN == 8,        "DC_UNKNOWN", 10);
 
+    # --- Struct layouts (core.cyr) ---
+    # 2.5.2: every DeviceInfo and DeviceHealth offset is pinned. The AGNOS
+    # kernel and yukti's other consumers read these structs by offset.
+    _assert(DI_ID == 0, "DI_ID", 5);
+    _assert(DI_DEV_PATH == 8, "DI_DEV_PATH", 11);
+    _assert(DI_SYS_PATH == 16, "DI_SYS_PATH", 11);
+    _assert(DI_CLASS == 24, "DI_CLASS", 8);
+    _assert(DI_STATE == 32, "DI_STATE", 8);
+    _assert(DI_LABEL == 40, "DI_LABEL", 8);
+    _assert(DI_VENDOR == 48, "DI_VENDOR", 9);
+    _assert(DI_MODEL == 56, "DI_MODEL", 8);
+    _assert(DI_SERIAL == 64, "DI_SERIAL", 9);
+    _assert(DI_FS_TYPE == 72, "DI_FS_TYPE", 10);
+    _assert(DI_MOUNT_POINT == 80, "DI_MOUNT_POINT", 14);
+    _assert(DI_SIZE_BYTES == 88, "DI_SIZE_BYTES", 13);
+    _assert(DI_CAPS == 96, "DI_CAPS", 7);
+    _assert(DI_DETECTED_AT == 104, "DI_DETECTED_AT", 14);
+    _assert(DI_UID == 112, "DI_UID", 6);
+    _assert(DI_GID == 120, "DI_GID", 6);
+    _assert(DI_MODE == 128, "DI_MODE", 7);
+    _assert(DI_USB_VID == 136, "DI_USB_VID", 10);
+    _assert(DI_USB_PID == 144, "DI_USB_PID", 10);
+    _assert(DI_PART_TABLE == 152, "DI_PART_TABLE", 13);
+    _assert(DI_PROPERTIES == 160, "DI_PROPERTIES", 13);
+    _assert(DI_SIZE == 168, "DI_SIZE", 7);
+    _assert(DH_ROTATIONAL == 0, "DH_ROTATIONAL", 13);
+    _assert(DH_TEMP == 8, "DH_TEMP", 7);
+    _assert(DH_SCHEDULER == 16, "DH_SCHEDULER", 12);
+    _assert(DH_SIZE == 24, "DH_SIZE", 7);
+
     # --- DeviceCap bitwise (pure has_cap, no heap) ---
     _assert(has_cap(CAP_READ | CAP_WRITE, CAP_READ) != 0,  "has_cap READ", 12);
     _assert(has_cap(CAP_READ, CAP_WRITE) == 0,             "!has_cap WRITE", 14);

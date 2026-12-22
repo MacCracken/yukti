@@ -1235,9 +1235,11 @@ enum AutoFs {
 # util-linux 2.42.4 fixed its legacy mount path the same way. Without /proc
 # the pin fails closed.
 #
-# WORKAROUND for the stdlib wrapping none of open_tree / move_mount /
-# fsmount (cyrius docs/development/issues/2026-12-06-stdlib-wraps-none-of-
-# the-fd-based-mount-api.md): move to that API when it lands.
+# The fd-based mount API (fsopen / fsconfig / fsmount / move_mount, Linux
+# 5.2+; wrapped by the stdlib since cyrius 6.7.20) would drop the need for
+# /proc. It is not a like-for-like swap: it needs this path as the fallback on
+# an older kernel, takes the options one by one and answers other errnos
+# (docs/development/roadmap.md, "2.5.0").
 #
 # Pin (fl_alloc'd, freed by _mount_pin_release):
 enum MountPin {

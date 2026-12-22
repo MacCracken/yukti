@@ -3,18 +3,15 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.7.21 pin (2.5.1) — open items
+## Cyrius 6.8.0 pin (2.5.2) — open items
 
-The pin is `cyrius = "6.7.21"`, with the stdlib folds it ships (sakshi 2.7.1,
-patra 1.17.2), named in `[deps].stdlib` since 2.3.18.
+The pin is `cyrius = "6.8.0"`, with the stdlib folds it ships (sakshi 2.7.1,
+patra 1.17.3), named in `[deps].stdlib` since 2.3.18.
 
-- [ ] **The stdlib-name gate does not read `const`.** CI's "No stdlib
-      names redeclared" step collects enum members, top-level `var`s and
-      `fn`s only. The stdlib declares top-level `const`s (33 of its
-      modules at 6.7.18, 22 at 6.7.9; among them the folded sakshi's
-      private `_SK_SYS_*`, math, process and the TLS stack), and a `const`
-      beside a same-name `var` is a hard compile error. Add `const` to the
-      declaration pattern on both sides.
+- [x] **The stdlib-name gate reads `const`.** Done in 2.4.1 (audit I002);
+      this line outlived it. Checked at 2.5.2 on cyrius 6.8.0: 18 src files
+      against 113 stdlib files, 0 redeclared, and a `const _SK_SYS_WRITE`
+      added to a copy of `src/gpu.cyr` fails the step by name.
 - [ ] **The gate covers stdlib folds, not other first-party bundles.**
       goonj's `DH_SIZE = 88` collided with yukti's `DH_SIZE = 24` in
       dhvani's unit and corrupted goonj's heap (fixed in goonj 2.3.2; the
@@ -155,28 +152,13 @@ ownership questions it deliberately did NOT settle:
 - [x] **`LDM_MONITOR_THREAD` is written once and never read.**
       `src/linux.cyr:22`. Removed in 2.5.0 (audit I096): the manager's
       monitor runs on the caller's thread through `linux_dm_run_monitor`.
-- [ ] **`continue`-as-`break` sweep.** 2.3.5 measured `enumerate_devices`'
-      partition loop running 1 of 5 iterations because `continue` aborted
-      it, and fixed that loop by restructuring to nested `if`. **The
-      trigger was never isolated** — six synthetic reproductions (var after
-      the continue, nested loops, var loop bounds, allocation in the body,
-      allocation in the guard, two guards) all behave correctly, so the
-      minimal case is unknown. 27 other `continue` sites remain in `src/`;
-      most have test or benchmark coverage demonstrating they iterate
-      fully, and none was rewritten on a hypothesis. Verify each
-      empirically — a counter in the real function, as 2.3.5 did — rather
-      than by inspection. Worth an upstream cyrius report once a minimal
-      repro exists.
-
-      **Lead:** cyrius 6.6.3 fixed a `continue` that bound one loop too far
-      out (CHANGELOG [6.6.3]).
-      - A nested loop reset the shared continue-patch index, so an inner
-        `continue` could be patched to the OUTER loop's latch.
-      - A `while` nested in a `for` sent its `continue` to the `for`'s step.
-
-      Either would end an inner loop after one iteration, which matches the
-      2.3.5 symptom. Rebuild the pre-2.3.5 partition loop under the current
-      pin and check it iterates 5 of 5 before sweeping the other 27 sites.
+- [x] **`continue`-as-`break` sweep.** Closed in 2.5.2: the defect was
+      cyrius's, not yukti's. 2.3.5's partition loop stopped after 1 of 5
+      entries because an inner `continue` was patched to the outer loop
+      (audit I190), fixed in cyrius 6.6.3. With the 2.3.4 guards put back
+      into today's `enumerate_devices`, a 6.8.0 build walks 5 of 5 entries
+      and passes the whole suite, so the other `continue` sites need no
+      sweep.
 
 ### Upstream
 
@@ -214,8 +196,8 @@ arena. A fourth pass worked around the three upstream bugs: sakshi's TSC exit,
 `STATFS_FRSIZE`, and the fd-based mount API, via the `/proc/self/fd` pin.
 Still open (`docs/audit/2026-12-06-audit.md`):
 
-- [ ] **The 58 LOW / INFO findings** in the audit's appendix (33 marked 2.5.0, 24 later, 1 upstream): stale
-      comments and docs, gate gaps, and defence-in-depth items. 2.5.0 took
+- [ ] **The 58 LOW / INFO findings** in the audit's appendix (33 marked 2.5.0, 24 later, and I084, closed with
+      cyrius 6.8.0): stale comments and docs, gate gaps, and defence-in-depth items. 2.5.0 took
       the 2.5.0 ones except I126 (needs the 2.6.0 allocator API), I167
       (`defer`, a refactor) and the cross-bundle half of I144; the 24
       "later" ones remain (see the audit's "Update: 2.5.0").
@@ -231,12 +213,14 @@ surfaces (flagged at 2.1.4 ship time as the next defense-in-depth
 opportunity).
 
 - [ ] **`open_tree(2)` + `move_mount(2)` mount path** — 2.4.1 closed the
-      TOCTOU window (audit MED-2 / I163) with the `/proc/self/fd` pin, the
-      workaround for cyrius 6.7.18 wrapping none of fsopen / fsconfig /
-      fsmount / move_mount / open_tree (filed as cyrius
-      `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). Move to
-      the fd-based API once the stdlib wraps it, then drop the pin's
-      `/proc` dependency.
+      TOCTOU window (audit MED-2 / I163) with the `/proc/self/fd` pin.
+      The stdlib wraps the fd-based API since cyrius 6.7.20
+      (`sys_open_tree`, `sys_move_mount`, `sys_fsopen`, `sys_fsconfig`,
+      `sys_fsmount`), so nothing upstream is in the way. What the move
+      costs: the pinned mount(2) stays as the fallback on kernels before
+      5.2, options go one by one through fsconfig instead of as one data
+      string, and the errnos callers see change. It is a behaviour change,
+      so not a patch; the gain is a mount that does not need `/proc`.
 - [x] ~~**Landlock filesystem-access rules on mount points**~~ Dropped in
       2.5.0: a library cannot apply Landlock (irreversible for the host
       process), and the kernel denies a landlocked thread mount(2) at all.

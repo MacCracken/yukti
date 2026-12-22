@@ -2527,6 +2527,36 @@ fn test_ldm_event_keeps_mount() {
     return 0;
 }
 
+# 2.5.2: sysfs writes a '/' in a device name as '!' (AoE's etherd/e0.0). The
+# node and the uevent's DEVNAME have the '/', so enumeration named a node that
+# does not exist, and a detach never found the device in the cache.
+fn test_sysfs_bang_name() {
+    test_group("a device name with a '/'");
+    var root = "/tmp/yukti_mock_bang";
+    _kt_rm_tree(root);
+    xmkdir_p("/tmp/yukti_mock_bang/block/etherd!e0.0", 493);
+    _mock_write("/tmp/yukti_mock_bang/block/etherd!e0.0/dev", "152:0\n");
+    _mock_write("/tmp/yukti_mock_bang/block/etherd!e0.0/size", "2048\n");
+    var mgr = linux_dm_with_root(str_from(root));
+    var e_tag, e = linux_dm_enumerate(mgr);
+    assert(is_ok(e_tag), "the tree enumerates");
+    var dev = 0;
+    if (is_ok(e_tag)) { if (vec_len(e) == 1) { dev = vec_get(e, 0); } }
+    assert(dev != 0, "one device");
+    if (dev != 0) { assert(str_eq_cstr(di_dev_path(dev), "/dev/etherd/e0.0"), "its node is /dev/etherd/e0.0"); }
+
+    _ku_start("remove@/devices/virtual/block/etherd!e0.0");
+    _ku_add("ACTION=remove");
+    _ku_add("DEVPATH=/devices/virtual/block/etherd!e0.0");
+    _ku_add("SUBSYSTEM=block");
+    _ku_add("DEVNAME=etherd/e0.0");
+    _ku_add("DEVTYPE=disk");
+    linux_dm_handle_event(mgr, udev_event_to_device_event(_ku_parse()));
+    assert_eq(map_size(load64(mgr + LDM_DEVICES)), 0, "its detach drops it from the cache");
+    _kt_rm_tree(root);
+    return 0;
+}
+
 # 2.5.0 (audit I096): hotplug events reach the manager's cache and listeners.
 var _ldm_seen = 0;
 var _ldm_last_kind = 0 - 1;
@@ -5529,6 +5559,7 @@ fn main() {
     test_ldm_owns_its_cache();
     test_ldm_handle_event();
     test_ldm_event_keeps_mount();
+    test_sysfs_bang_name();
 
     # Device database tests (8)
     test_device_db_open_close();

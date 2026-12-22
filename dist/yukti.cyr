@@ -5097,10 +5097,17 @@ fn _build_device_info_from_sysfs(sys_path, dev_name, dev_type_cstr, devpath, db_
         }
     }
 
-    # Build dev_path: /dev/<dev_name>
+    # Build dev_path: /dev/<dev_name>. sysfs writes a '/' in the name as '!'
+    # (etherd!e0.0 is /dev/etherd/e0.0), and the uevent's DEVNAME has the '/'.
     var dp_sb = str_builder_new();
     str_builder_add_cstr(dp_sb, "/dev/");
-    str_builder_add_str(dp_sb, dev_name);
+    var nd = str_data(dev_name);
+    var nn = str_len(dev_name);
+    for (var bi = 0; bi < nn; bi = bi + 1) {
+        var nc = load8(nd + bi);
+        if (nc == 33) { nc = 47; }
+        str_builder_add_byte(dp_sb, nc);
+    }
     var dev_path = str_builder_build(dp_sb);
 
     # Create synthetic UdevEvent

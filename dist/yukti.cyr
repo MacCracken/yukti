@@ -274,12 +274,7 @@ fn _yk_recvmsg(fd, msghdr, flags): i64 {
 # Linux only: the stdlib wraps openat / mkdirat / unlinkat in
 # syscalls_linux_common.cyr alone, and agnos / Windows have no O_DIRECTORY /
 # O_NOFOLLOW / O_CLOEXEC. Those arms fail closed with -ENOSYS, like _yk_mount
-# on agnos (macOS has no mount(2) wrapper to pin for). AT_REMOVEDIR has no
-# stdlib name yet, so it is private here.
-enum PinBridgeConst {
-    _YK_AT_REMOVEDIR = 512;   # 0x200
-}
-
+# on agnos (macOS has no mount(2) wrapper to pin for).
 fn _yk_open_dir(path_cstr): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     return xopen(path_cstr, _YK_O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -309,7 +304,7 @@ fn _yk_mkdirat(dirfd, leaf_cstr, mode): i64 {
 
 fn _yk_rmdirat(dirfd, leaf_cstr): i64 {
     #ifdef CYRIUS_TARGET_LINUX
-    return sys_unlinkat(dirfd, leaf_cstr, _YK_AT_REMOVEDIR);
+    return sys_unlinkat(dirfd, leaf_cstr, AT_REMOVEDIR);
     #endif
     #ifndef CYRIUS_TARGET_LINUX
     return 0 - YK_ENOSYS;

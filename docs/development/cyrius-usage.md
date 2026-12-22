@@ -141,7 +141,7 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1508 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1513 assertions, must be 0 failures
 cyrius test  tests/tcyr/yukti_system_paths.tcyr   # its Windows rows need --win and wine (CI)
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log

@@ -26,7 +26,7 @@ What is left needs an agnos kernel (real aarch64 Linux shipped in 2.4.0:
 845/845 on a Cortex-A72 Pi 4):
 
 - [x] **Run the suite on ecb (macOS-arm64).** Done in 2.5.2, on cyrius
-      6.8.0: `yukti.tcyr` 1490/1490 and `yukti_system_paths.tcyr` 8/8 on
+      6.8.0: `yukti.tcyr` 1495/1495 and `yukti_system_paths.tcyr` 8/8 on
       ecb (arm64) and on ach (an Intel Mac). The first run failed 14 rows,
       none of them a defect in `src/`: netlink, statx, `/proc/self/fd`, the
       pinned mount target and Linux's `f_frsize` do not exist there. Those

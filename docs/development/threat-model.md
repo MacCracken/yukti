@@ -43,7 +43,8 @@ Yukti explicitly does **not** trust:
   The SOURCE field is chosen by whoever mounted (`-o fsname=` on FUSE), so
   a block device is matched by its major:minor in mountinfo, not by that
   string (2.4.1); only btrfs, whose superblock is anonymous, is matched by
-  its exact source.
+  its exact source (`/dev/<name>`, or a device-mapper device's
+  `/dev/mapper/<name>` since 2.5.2).
 - On Windows, anything at a `/`-rooted path. It is rooted on the current
   drive there (`/proc/mounts` is `C:\proc\mounts`), where any local user may
   create it, so since 2.5.1 a Windows build answers a path in `/proc`,
@@ -214,10 +215,10 @@ surfaces that matter:
   do not resolve a symlink for the caller: a caller building the target
   from untrusted components gets a refusal, not a rewritten path.
 - **The pin needs `/proc`.** Linux 5.2+'s `open_tree(2)` +
-  `move_mount(2)` would pin the target without it, but cyrius 6.7.18 wraps
-  none of the fd-based mount API (filed upstream as
-  `2026-12-06-stdlib-wraps-none-of-the-fd-based-mount-api.md`). With no
-  `/proc` mounted, every mount is refused.
+  `move_mount(2)` would pin the target without it. The stdlib wraps them
+  since cyrius 6.7.20; the move is open in `roadmap.md` ("2.5.0"), since it
+  changes the errnos callers see. With no `/proc` mounted, every mount is
+  refused.
 - **No `lib/` dep audit gate.** First-party deps are tag-pinned
   in `cyrius.cyml` and SHA-locked in `cyrius.lock`, but we do
   not re-audit sakshi or patra on the yukti cadence. Each

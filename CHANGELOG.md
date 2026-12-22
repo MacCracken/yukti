@@ -7,15 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.5.2] - 2026-12-22
 
-A patch release on cyrius 6.8.0. It fixes six defects a review of the source
+A patch release on cyrius 6.8.0. It fixes seven defects a review of the source
 found, takes out the workarounds whose upstream fix has shipped, and runs the
 suite on macOS for the first time. No public name or signature changes.
 
 Verification:
 
-- **Tests:** 1508/1508 in `yukti.tcyr` (41 new assertions) on x86_64, under
+- **Tests:** 1513/1513 in `yukti.tcyr` (46 new assertions) on x86_64, under
   `qemu-aarch64` and `qemu-x86_64`, and on a Raspberry Pi 4 beside the other
-  five aarch64 targets; 1497/1497 under the poison allocator. 1490/1490 on
+  five aarch64 targets; 1502/1502 under the poison allocator. 1495/1495 on
   macOS, on an arm64 and an Intel Mac. `yukti_raw_include.tcyr` 15/15 under
   `--no-deps`; `yukti_system_paths.tcyr` 10/10 on Linux, 8/8 on macOS and
   40/40 as a Windows build under wine. Every fix has a row that fails without
@@ -32,7 +32,7 @@ Verification:
   uevent says where a device is mounted. After a media change or an eject
   request `linux_dm_get` showed the disc as not mounted, and
   `linux_dm_unmount` answered "device is not mounted". The manager now reads
-  the mount from `/proc/self/mountinfo` by the event's device number, and
+  the mount from `/proc/self/mountinfo` by a block device's number, and
   keeps what it had where there is no table to read. The event a listener
   gets is unchanged.
 - **btrfs on LUKS or LVM is found mounted.** The kernel lists such a mount
@@ -53,6 +53,11 @@ Verification:
 - **An NFS share from an IPv6 server lists its host.**
   `network_list_mounted` split `[2001:db8::1]:/export` inside the address.
   The host is `[2001:db8::1]`, with its brackets, and the path `/export`.
+- **A device whose name has a `/` enumerates under its real node.** sysfs
+  writes the `/` as `!`, so AoE's `etherd/e0.0` was listed as
+  `/dev/etherd!e0.0`, which does not exist, and its detach left it in the
+  manager's cache. It is `/dev/etherd/e0.0`, id `block:e0.0`, as the uevent
+  names it.
 
 ### Changed
 
@@ -67,7 +72,7 @@ Verification:
   private copies.
 - **The suite runs on macOS**, and in a container that does not map root.
   `core_smoke` pins every `DeviceInfo` and `DeviceHealth` offset. CI's
-  assertion floor is 1508.
+  assertion floor is 1513.
 
 Closed on evidence, with no change here: the roadmap's `const` box for the
 stdlib-name gate, its `continue` sweep (cyrius's bug, fixed in 6.6.3), and

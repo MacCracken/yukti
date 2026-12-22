@@ -3241,6 +3241,53 @@ fn test_pt_vbr_is_not_mbr() {
     return 0;
 }
 
+fn _pt_type_of(img) {
+    var t_tag, t = read_partition_table(img);
+    if (is_ok(t_tag)) { return pt_type(t); }
+    return 0 - 1;
+}
+
+# 2.5.2: the volumes mkfs.fat, mkfs.exfat and mkntfs make on a whole device
+# leave bytes 446-509 zero, so the boot indicators pass, and they read as an
+# MBR with no partitions. Bytes 0-31 are what those tools wrote.
+fn test_fs_boot_sector_is_no_mbr() {
+    test_group("filesystem boot sectors");
+    var img = "/tmp/yukti_pt_vbr.img";
+    _pti_reset(512);
+    store8(_pti + 510, 0x55); store8(_pti + 511, 0xAA);
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_MBR, "an empty MBR is still an MBR");
+
+    memcpy(_pti + 1, "\x58\x90mkfs.fat", 10);
+    store8(_pti, 0xEB);
+    store16(_pti + 11, 512);     # bytes per sector
+    store8(_pti + 13, 1);        # sectors per cluster
+    store16(_pti + 14, 32);      # reserved sectors
+    store8(_pti + 16, 2);        # FATs
+    store8(_pti + 21, 0xF8);     # media
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_NONE, "mkfs.fat's boot sector is not an MBR");
+    store8(_pti + 446 + 4, 0x83);
+    store32(_pti + 446 + 8, 2048);
+    store32(_pti + 446 + 12, 4096);
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_MBR, "with a slot in use it is one");
+    memset(_pti + 446, 0, 64);
+    store8(_pti + 21, 0);
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_MBR, "boot code with no FAT media byte leaves it an MBR");
+
+    memset(_pti, 0, 446);
+    memcpy(_pti + 3, "EXFAT   ", 8);
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_NONE, "mkfs.exfat's boot sector is not an MBR");
+    memcpy(_pti + 3, "NTFS    ", 8);
+    _pti_write(img, 512);
+    assert_eq(_pt_type_of(img), PT_NONE, "mkntfs's boot sector is not an MBR");
+    xunlink(img);
+    return 0;
+}
+
 # PMBR at LBA 0, header at LBA 1 with entry array start `start_lba` and
 # `count` entries; the file is `nbytes` long. 2.4.1: the header is a valid
 # UEFI one (HeaderSize 92, MyLBA 1, usable range inside the file, both
@@ -5317,6 +5364,7 @@ fn main() {
     test_change_event_kinds();
     test_udev_overrun_and_enum_error();
     test_pt_vbr_is_not_mbr();
+    test_fs_boot_sector_is_no_mbr();
     test_pt_gpt_entry_array_errors();
     test_pt_refuses_fifo();
     test_net_mount_server_address();

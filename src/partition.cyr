@@ -383,6 +383,34 @@ fn _mbr_has_pmbr(sector0): bool {
     return false;
 }
 
+# A filesystem's boot sector with nothing in the four partition slots: a FAT,
+# exFAT or NTFS volume on the whole device, as mkfs.fat, mkfs.exfat and
+# mkntfs write it. Those leave bytes 446-509 zero, so the boot indicators
+# pass, and before 2.5.2 such a stick read as an MBR with no partitions.
+# exFAT and NTFS are named by their OEM id, FAT by a plausible BIOS parameter
+# block (as libblkid asks). A sector with any slot in use is left to the MBR
+# parser.
+fn _pt_is_fs_boot_sector(sector0): bool {
+    for (var i = MBR_PART_OFFSET; i < MBR_SIG_OFFSET; i = i + 1) {
+        if (load8(sector0 + i) != 0) { return false; }
+    }
+    if (memeq(sector0 + 3, "NTFS    ", 8)) { return true; }
+    if (memeq(sector0 + 3, "EXFAT   ", 8)) { return true; }
+    var jump = load8(sector0);
+    if (jump != 0xEB) {
+        if (jump != 0xE9) { return false; }
+    }
+    if (_pt_ssz_ok(load16(sector0 + 11)) == false) { return false; }   # bytes per sector
+    var spc = load8(sector0 + 13);                                     # sectors per cluster
+    if (spc == 0) { return false; }
+    if ((spc & (spc - 1)) != 0) { return false; }
+    if (load16(sector0 + 14) == 0) { return false; }                   # reserved sectors
+    if (load8(sector0 + 16) == 0) { return false; }                    # number of FATs
+    var media = load8(sector0 + 21);
+    if (media == 0xF0) { return true; }
+    return media >= 0xF8;
+}
+
 fn _mbr_is_extended(t): bool {
     if (t == 0x05) { return true; }
     if (t == 0x0F) { return true; }
@@ -931,6 +959,12 @@ pub fn read_partition_table(dev_path_cstr: cstring): Result {
                 return Ok(partition_table_new(PT_NONE, vec_new(), 0));
             }
         }
+    }
+
+    if (_pt_is_fs_boot_sector(&sector0)) {
+        sys_close(fd);
+        sakshi_span_exit();
+        return Ok(partition_table_new(PT_NONE, vec_new(), 0));
     }
 
     # Plain MBR

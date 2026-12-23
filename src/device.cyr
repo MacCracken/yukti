@@ -45,7 +45,52 @@ pub fn device_id_eq(a, b) {
 
 # Head of the DeviceInfo recycle list. Blocks are linked through DI_ID,
 # which the constructor overwrites, so nothing leaks across a reuse.
+#
+# 2.5.3: a listed block is heap memory, so it is the list's only until the
+# next alloc_reset(). The list kept its head across one, and the next
+# device_info_new wrote 168 bytes over what the program had there by then. A
+# block an alloc_push scope served went the same way at the scope's reset. So
+# every block ends in an owner word, tied to the block's address:
+#   - _YK_DI_HEAP: a DeviceInfo in use, from the global heap.
+#   - _YK_DI_LISTED: a block on the list. alloc_reset() zeroes the memory it
+#     gives out again, so a head without this word is no longer the list's,
+#     and the list ends there. (Heap past the first chunk is not given out
+#     again, and a block there stays on the list.)
+#   - 0: a block a scope served. The scope's reset zeroes nothing, so such a
+#     block cannot be told from the program's bytes later: it is never listed,
+#     and goes with the scope.
 var _di_recycled = 0;
+
+enum DiOwner {
+    _YK_DI_OWNER = DI_SIZE;               # past the public fields
+    _YK_DI_BLOCK = DI_SIZE + 8;
+    _YK_DI_HEAP = 0x59554B5449444948;     # "YUKTIDIH", xor the block's address
+    _YK_DI_LISTED = 0x59554B544944494C;   # "YUKTIDIL", likewise
+}
+
+# A block for one DeviceInfo, its owner word set: the list's first, else a new
+# one. 0 when alloc() refuses.
+fn _di_block(): i64 {
+    if (_alloc_routes() == 1) {
+        var s = alloc(_YK_DI_BLOCK);
+        if (s != 0) { store64(s + _YK_DI_OWNER, 0); }
+        return s;
+    }
+    if (_threads_active == 0) {
+        var p = _di_recycled;
+        _di_recycled = 0;
+        if (p != 0) {
+            if (load64(p + _YK_DI_OWNER) == (p ^ _YK_DI_LISTED)) {
+                _di_recycled = load64(p + DI_ID);
+                store64(p + _YK_DI_OWNER, p ^ _YK_DI_HEAP);
+                return p;
+            }
+        }
+    }
+    var h = alloc(_YK_DI_BLOCK);
+    if (h != 0) { store64(h + _YK_DI_OWNER, h ^ _YK_DI_HEAP); }
+    return h;
+}
 
 pub fn device_info_new(id, dev_path: Str, class) {
     # 2.5.0 (audit I235): 0 for a 0 id or dev_path. Every composite reader
@@ -72,9 +117,8 @@ pub fn device_info_new(id, dev_path: Str, class) {
     # pays the 133 ns carve every time.
     #
     # This list gets both halves. A freed block is pushed onto _di_recycled and
-    # the next new() pops it — two loads, cheaper than bump. When nothing has
-    # been freed the list is empty and we fall straight through to alloc(), so
-    # a caller that never frees pays exactly what it paid before.
+    # the next new() pops it (_di_block): cheaper than bump. When nothing has
+    # been freed the list is empty and it goes straight to alloc().
     #
     # The link is threaded through DI_ID, which device_info_new overwrites
     # immediately below, so a recycled block carries nothing forward.
@@ -97,11 +141,7 @@ pub fn device_info_new(id, dev_path: Str, class) {
     info = poison_alloc(DI_SIZE);
     #endif
     #ifndef CYRIUS_POISON
-    if (_threads_active == 0) {
-        info = _di_recycled;
-        if (info != 0) { _di_recycled = load64(info + DI_ID); }
-    }
-    if (info == 0) { info = alloc(DI_SIZE); }
+    info = _di_block();
     #endif
     store64(info + DI_ID, id);
     store64(info + DI_DEV_PATH, dev_path);
@@ -170,7 +210,10 @@ pub fn device_info_free(info) {
     return 0;
     #endif
     if (_threads_active != 0) { return 0; }   # 2.4.1: see device_info_new
+    # 2.5.3: only a block of the global heap is listed (see DiOwner).
+    if (load64(info + _YK_DI_OWNER) != (info ^ _YK_DI_HEAP)) { return 0; }
     store64(info + DI_ID, _di_recycled);
+    store64(info + _YK_DI_OWNER, info ^ _YK_DI_LISTED);
     _di_recycled = info;
     return 0;
 }

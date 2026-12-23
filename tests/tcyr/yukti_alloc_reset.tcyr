@@ -1,0 +1,134 @@
+# yukti_alloc_reset.tcyr — what yukti keeps is not the program's memory (2.5.3)
+#
+# alloc_reset() gives every alloc() block back to the program, and the reset of
+# an alloc_push scope gives back what the scope served. Through 2.5.2 four of
+# yukti's globals kept such memory: the DeviceInfo recycle list, the monitor's
+# scratch arena, list_devices' capture buffer and device_db's statement table.
+# The next call wrote into the program's data or read it as its own.
+#
+# Each row makes a call, gives the memory back, plants one block over all of
+# it, and makes the call again: the answer is right and the block is as it
+# was. It is a file of its own because a reset takes everything the main suite
+# holds. CHANGELOG [2.5.3]
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+# More than any row takes from the heap before its reset.
+enum Planted {
+    PLANT_N = 16777216;
+}
+
+var _plant = 0;
+
+fn _plant_set(p): i64 {
+    _plant = p;
+    memset(p, 0x55, PLANT_N);
+    return 0;
+}
+
+# The heap back to the program, and its next block over all of it.
+fn _reset_and_plant(): i64 {
+    alloc_reset();
+    return _plant_set(alloc(PLANT_N));
+}
+
+# The same for a scope's allocator.
+fn _reset_and_plant_via(al): i64 {
+    reset_via(al);
+    return _plant_set(alloc_via(al, PLANT_N));
+}
+
+fn _scope_new(): i64 {
+    return arena_allocator_growable(PLANT_N);
+}
+
+fn _planted(p): bool {
+    if (p < _plant) { return false; }
+    return p < _plant + PLANT_N;
+}
+
+fn _plant_changed(): i64 {
+    var bad = 0;
+    for (var i = 0; i < PLANT_N; i = i + 8) {
+        if (load64(_plant + i) != 0x5555555555555555) { bad = bad + 1; }
+    }
+    return bad;
+}
+
+# ===================================================================
+# The DeviceInfo recycle list
+# ===================================================================
+
+fn _info(class): i64 {
+    return device_info_new(device_id_new_cstr("block:sdq"), str_from("/dev/sdq"), class);
+}
+
+fn test_device_info_after_a_reset() {
+    test_group("DeviceInfo recycle list, after alloc_reset()");
+    device_info_free(_info(DC_OPTICAL));
+    device_info_free(_info(DC_OPTICAL));
+    _reset_and_plant();
+    var a = _info(DC_USB_STORAGE);
+    var b = _info(DC_GPU);
+    assert_eq(_planted(a), 0, "the first DeviceInfo is not in the program's block");
+    assert_eq(_planted(b), 0, "nor the second");
+    assert_eq(di_class(a), DC_USB_STORAGE, "the first holds its class");
+    assert_eq(di_class(b), DC_GPU, "the second holds its own");
+    device_info_free(a);
+    var c = _info(DC_AUDIO);
+    var d = _info(DC_AUDIO);
+    assert_eq(_planted(c), 0, "one made after a free is not in the block");
+    assert_eq(_planted(d), 0, "nor one made after that");
+    assert_eq(di_class(b), DC_GPU, "one in use is not given out again");
+    assert_eq(_plant_changed(), 0, "no byte of the program's block changed");
+    return 0;
+}
+
+fn test_device_info_in_a_scope() {
+    test_group("DeviceInfo recycle list, across an allocation scope");
+    var al = _scope_new();
+    var h = _info(DC_UNKNOWN);
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    var a = _info(DC_OPTICAL);
+    var b = _info(DC_OPTICAL);
+    device_info_free(a);
+    device_info_free(b);
+    device_info_free(h);         # the heap's, given back inside the scope
+    alloc_pop();
+    _reset_and_plant_via(al);
+    var c = _info(DC_USB_STORAGE);
+    var d = _info(DC_GPU);
+    var e = _info(DC_AUDIO);
+    #ifndef CYRIUS_POISON
+    assert(c == h, "a heap block freed inside the scope is recycled");
+    #endif
+    assert_eq(_planted(c), 0, "the first DeviceInfo is not in the scope's next block");
+    assert_eq(_planted(d), 0, "nor the second");
+    assert_eq(_planted(e), 0, "nor the third");
+    assert_eq(di_class(c), DC_USB_STORAGE, "each holds its class");
+    assert_eq(di_class(d), DC_GPU, "each holds its class (second)");
+    assert_eq(_plant_changed(), 0, "no byte of the scope's next block changed");
+    # A scope that is open when the list has a block does not take it: what the
+    # scope is asked for goes with the scope.
+    device_info_free(c);
+    assert_eq(alloc_push(al), 0, "the scope opens again");
+    var in_scope = _info(DC_AUDIO);
+    alloc_pop();
+    assert(in_scope != c, "a DeviceInfo made in a scope is the scope's");
+    var after = _info(DC_AUDIO);
+    #ifndef CYRIUS_POISON
+    assert(after == c, "and the list still has its block");
+    #endif
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_device_info_in_a_scope();
+    test_device_info_after_a_reset();
+    var r = assert_summary();
+    sys_exit(r);
+}
+
+main();

@@ -201,12 +201,45 @@ fn test_scratch_after_a_reset() {
     return 0;
 }
 
+# ===================================================================
+# list_devices' capture buffer
+# ===================================================================
+# "mem" is /dev/null and its like: the same devices on every call. Where there
+# is no udevadm the answer is an empty list both times.
+
+fn _mem_count(): i64 {
+    return vec_len(list_devices(str_from("mem")));
+}
+
+fn test_list_devices_in_a_scope() {
+    test_group("list_devices, across an allocation scope");
+    var al = _scope_new();
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    var n = _mem_count();
+    alloc_pop();
+    _reset_and_plant_via(al);
+    assert_eq(_mem_count(), n, "the same devices after the scope's reset");
+    assert_eq(_plant_changed(), 0, "no byte of the scope's next block changed");
+    return 0;
+}
+
+fn test_list_devices_after_a_reset() {
+    test_group("list_devices, after alloc_reset()");
+    var n = _mem_count();
+    _reset_and_plant();
+    assert_eq(_mem_count(), n, "the same devices after the reset");
+    assert_eq(_plant_changed(), 0, "no byte of the program's block changed");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_device_info_in_a_scope();
     test_device_info_after_a_reset();
     test_scratch_in_a_scope();
     test_scratch_after_a_reset();
+    test_list_devices_in_a_scope();
+    test_list_devices_after_a_reset();
     var r = assert_summary();
     sys_exit(r);
 }

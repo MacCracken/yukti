@@ -703,22 +703,27 @@ fn _query_device_parse(syspath_cstr, output): i64 {
 #     list_devices on every refresh leaks a megabyte each time. That is the
 #     same retention trap tracked elsewhere in the roadmap.
 #
-# So: ONE lazily-created heap buffer, reused across calls. No binary
-# growth, no per-call growth. Truncation is reported rather than silent.
-var _ld_buf = 0;
-
+# So 2.3.5 kept ONE alloc() buffer in a global and reused it. That buffer was
+# the program's again after its alloc_reset(), or after the reset of the
+# alloc_push scope the first call ran in, and the next call wrote the whole
+# database over the program's data (measured: 314,624 bytes). 2.5.3: nothing
+# is kept. A freelist block this large is a mapping of its own, taken and
+# given back by each call, which costs little beside starting udevadm; the
+# devices returned are copies. Truncation is reported rather than silent.
 enum UdevadmCapture {
     UDEVADM_CAP = 1048576;   # 1 MB — ~3x the measured real-world size
 }
 
 pub fn list_devices(subsystem: Str) {
-    if (_ld_buf == 0) { _ld_buf = alloc(UDEVADM_CAP); }
     var args = vec_new();
     vec_push(args, _udevadm_path());
     vec_push(args, "info");
     vec_push(args, "--export-db");
-    var n = _udevadm_capture(args, _ld_buf, UDEVADM_CAP);
+    var buf = fl_alloc(UDEVADM_CAP);
+    var n = 0;
+    if (buf != 0) { n = _udevadm_capture(args, buf, UDEVADM_CAP); }
     if (n <= 0) {
+        fl_free(buf);
         # 2.4.1 (audit I209): an empty list used to be all a caller saw when
         # udevadm was missing, failed, or produced nothing.
         sakshi_warn("list_devices: udevadm produced no output", 40);
@@ -727,8 +732,9 @@ pub fn list_devices(subsystem: Str) {
     if (n >= UDEVADM_CAP) {
         sakshi_warn("list_devices: udevadm output hit 1MB cap, device list truncated", 63);
     }
-
-    return _list_devices_parse(str_from_buf(_ld_buf, n), subsystem);
+    var output = str_from_buf(buf, n);
+    fl_free(buf);
+    return _list_devices_parse(output, subsystem);
 }
 
 # list_devices' parse of `udevadm info --export-db`: device blocks separated

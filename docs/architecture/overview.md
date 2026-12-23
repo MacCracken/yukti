@@ -51,7 +51,8 @@ yukti (Cyrius)
    `fl_alloc()`/`fl_free()` for DeviceEvent / UdevEvent lifetimes. What
    yukti itself keeps between calls is never `alloc()` memory, which a
    program's `alloc_reset()` takes back: static storage or a freelist block
-   (2.5.3)
+   (2.5.3). One exception: freed DeviceInfo blocks wait on a list, and one is
+   used again only while its owner word says the list still has it
 3. **Manual struct layout** — fixed offsets, `store64`/`load64` accessors
 4. **Enums as constants** — zero gvar_toks cost, compile-time values
 5. **Function pointers** — replace trait objects for polymorphic dispatch

@@ -15,7 +15,7 @@ Verification:
 
 - **Tests:** 1521/1521 in `yukti.tcyr` (8 new assertions) on x86_64, under
   `qemu-aarch64` and `qemu-x86_64`, and on a Raspberry Pi 4 beside the other
-  five aarch64 targets; 1510/1510 under the poison allocator; 1503/1503 on
+  six aarch64 targets; 1510/1510 under the poison allocator; 1503/1503 on
   macOS, on an arm64 and an Intel Mac. The new `yukti_alloc_reset.tcyr` is
   54/54 on all of those and on Windows 11, and 52/52 under the poison
   allocator. Each of its ten rows, run alone, fails on 2.5.2.
@@ -53,14 +53,17 @@ Verification:
   the scope's reset. It used to join the list the next `device_info_new` takes
   from. Outside a scope nothing changes: a freed one is used again.
 - A `DeviceInfo` block is 176 bytes on the heap, 8 more than `DI_SIZE`, which
-  stays 168. `list_devices` keeps no memory between calls: its buffer was
-  1 MiB for the life of the process. The first `udev_monitor_run` maps
-  512 KiB, of which it touches what an event needs.
+  stays 168. `device_info_free` reads the 8, so only a block `device_info_new`
+  returned may be passed to it; one a program built itself in `DI_SIZE` bytes
+  is not recycled.
+- `list_devices` keeps no buffer between calls: it had 1 MiB for the life of
+  the process. The first `udev_monitor_run` maps 512 KiB, of which it touches
+  what an event needs.
 - The workflows use `actions/checkout` v7, `upload-artifact` v7,
   `download-artifact` v8 and `action-gh-release` v3, which run on Node 24.
 - CI runs the new tests natively, under `qemu-aarch64` and under the poison
   allocator, and builds them for Windows and agnos. Its assertion floors are
-  1521 and 54.
+  1521 and 54. `scripts/retest-aarch64.sh` runs them on aarch64 hardware.
 
 ## [2.5.2] - 2026-12-22
 

@@ -14,43 +14,46 @@
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
-# More than any row takes from the heap before its reset.
-enum Planted {
-    PLANT_N = 16777216;
+# A scope's first chunk: more than any row takes inside one.
+enum Scope {
+    SCOPE_N = 16777216;
 }
 
 var _plant = 0;
+var _plant_n = 0;
 
-fn _plant_set(p): i64 {
+fn _plant_set(p, n): i64 {
     _plant = p;
-    memset(p, 0x55, PLANT_N);
+    _plant_n = n;
+    memset(p, 0x55, n);
     return 0;
 }
 
-# The heap back to the program, and its next block over all of it.
+# The heap back to the program, and its next block over all that was used.
 fn _reset_and_plant(): i64 {
+    var n = (alloc_used() + 4096) & (0 - 4096);
     alloc_reset();
-    return _plant_set(alloc(PLANT_N));
+    return _plant_set(alloc(n), n);
 }
 
 # The same for a scope's allocator.
 fn _reset_and_plant_via(al): i64 {
     reset_via(al);
-    return _plant_set(alloc_via(al, PLANT_N));
+    return _plant_set(alloc_via(al, SCOPE_N), SCOPE_N);
 }
 
 fn _scope_new(): i64 {
-    return arena_allocator_growable(PLANT_N);
+    return arena_allocator_growable(SCOPE_N);
 }
 
 fn _planted(p): bool {
     if (p < _plant) { return false; }
-    return p < _plant + PLANT_N;
+    return p < _plant + _plant_n;
 }
 
 fn _plant_changed(): i64 {
     var bad = 0;
-    for (var i = 0; i < PLANT_N; i = i + 8) {
+    for (var i = 0; i < _plant_n; i = i + 8) {
         if (load64(_plant + i) != 0x5555555555555555) { bad = bad + 1; }
     }
     return bad;
@@ -66,12 +69,15 @@ fn _info(class): i64 {
 
 fn test_device_info_after_a_reset() {
     test_group("DeviceInfo recycle list, after alloc_reset()");
-    device_info_free(_info(DC_OPTICAL));
-    device_info_free(_info(DC_OPTICAL));
+    var x = _info(DC_OPTICAL);
+    var y = _info(DC_OPTICAL);
+    device_info_free(x);
+    device_info_free(y);
     _reset_and_plant();
     var a = _info(DC_USB_STORAGE);
-    var b = _info(DC_GPU);
     assert_eq(_planted(a), 0, "the first DeviceInfo is not in the program's block");
+    if (_planted(a)) { return 0; }       # the list goes on through its bytes
+    var b = _info(DC_GPU);
     assert_eq(_planted(b), 0, "nor the second");
     assert_eq(di_class(a), DC_USB_STORAGE, "the first holds its class");
     assert_eq(di_class(b), DC_GPU, "the second holds its own");
@@ -98,14 +104,15 @@ fn test_device_info_in_a_scope() {
     alloc_pop();
     _reset_and_plant_via(al);
     var c = _info(DC_USB_STORAGE);
-    var d = _info(DC_GPU);
-    var e = _info(DC_AUDIO);
     #ifndef CYRIUS_POISON
     assert(c == h, "a heap block freed inside the scope is recycled");
     #endif
     assert_eq(_planted(c), 0, "the first DeviceInfo is not in the scope's next block");
-    assert_eq(_planted(d), 0, "nor the second");
-    assert_eq(_planted(e), 0, "nor the third");
+    if (_planted(c)) { return 0; }       # the list goes on through its bytes
+    var d = _info(DC_GPU);
+    if (_planted(d)) { assert(false, "nor is the second"); return 0; }
+    var e = _info(DC_AUDIO);
+    assert_eq(_planted(e), 0, "nor is the third");
     assert_eq(di_class(c), DC_USB_STORAGE, "each holds its class");
     assert_eq(di_class(d), DC_GPU, "each holds its class (second)");
     assert_eq(_plant_changed(), 0, "no byte of the scope's next block changed");
@@ -120,6 +127,21 @@ fn test_device_info_in_a_scope() {
     #ifndef CYRIUS_POISON
     assert(after == c, "and the list still has its block");
     #endif
+    return 0;
+}
+
+# A scope's reset leaves the bytes as they were, so the program can have a
+# freed DeviceInfo's memory again before it has written to it.
+fn test_device_info_before_a_write() {
+    test_group("DeviceInfo recycle list, memory given out before a write");
+    var al = _scope_new();
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    device_info_free(_info(DC_OPTICAL));
+    alloc_pop();
+    reset_via(al);
+    _plant = alloc_via(al, SCOPE_N);
+    _plant_n = SCOPE_N;
+    assert_eq(_planted(_info(DC_GPU)), 0, "a DeviceInfo is not in the scope's next block");
     return 0;
 }
 
@@ -232,14 +254,123 @@ fn test_list_devices_after_a_reset() {
     return 0;
 }
 
+# ===================================================================
+# device_db's kept statements
+# ===================================================================
+
+var _db_file = "yukti_alloc_reset.patra";
+var _db_wal = "yukti_alloc_reset.patra.wal";
+
+fn _db_unlink(): i64 {
+    xunlink(_db_wal);
+    return xunlink(_db_file);
+}
+
+fn _db_key(): i64 { return str_from("RESET-1"); }
+
+fn test_db_in_a_scope() {
+    test_group("device_db statements, across an allocation scope");
+    _db_unlink();
+    var tag, r = device_db_open(_db_file);
+    assert(is_ok(tag), "the database opens");
+    if (is_ok(tag) == 0) { return 0; }
+    var dev = _info(DC_USB_STORAGE);
+    di_set_serial(dev, _db_key());
+    var al = _scope_new();
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    assert_eq(device_db_record_seen(dev), 0, "the first statements run inside the scope");
+    var st = _db_stmt(_YK_Q_DEV_MOUNTS);
+    alloc_pop();
+    _reset_and_plant_via(al);
+    var again = _db_stmt(_YK_Q_DEV_MOUNTS);
+    assert(again == st, "a kept statement is still the kept one");
+    if (again != st) { return 0; }       # it is the program's bytes
+    assert_eq(device_db_is_known(_db_key()), 1, "the device is known");
+    assert_eq(device_db_is_known(str_from("RESET-2")), 0, "another is not");
+    assert_eq(device_db_set_preference(_db_key(), str_from("/run/media/r"), 1, 0, 0), 0, "a preference is stored");
+    var pref = device_db_get_preference(_db_key());
+    assert(pref != 0, "and read back");
+    if (pref != 0) { assert_eq(pref_read_only(pref), 1, "as it was stored"); }
+    assert_eq(_plant_changed(), 0, "no byte of the scope's next block changed");
+    return 0;
+}
+
+# Last: patra's own state is patra's to keep across a reset, and the patra of
+# cyrius 6.8.0 does not. So this row reads yukti's table and asks patra for
+# nothing, and it closes the file itself.
+fn test_db_after_a_reset() {
+    test_group("device_db statements, after alloc_reset()");
+    if (device_db_handle() == 0) {
+        var tag, r = device_db_open(_db_file);
+        assert(is_ok(tag), "the database opens");
+        if (is_ok(tag) == 0) { return 0; }
+    }
+    var st = _db_stmt(_YK_Q_DEV_KNOWN);
+    assert(st != 0, "a statement is kept");
+    _reset_and_plant();
+    assert(_db_stmt(_YK_Q_DEV_KNOWN) == st, "it is still the kept one after the reset");
+    assert_eq(_plant_changed(), 0, "no byte of the program's block changed");
+    sys_close(load64(device_db_handle() + DB_FD));
+    assert_eq(_db_unlink(), 0, "the database file is gone");
+    return 0;
+}
+
+# ===================================================================
+# What is kept is taken once
+# ===================================================================
+
+# The pages this process has mapped (/proc/self/statm's first number), or 0
+# where there is no /proc. Not a count of mappings: the kernel joins two that
+# touch, so a leak of one a call can leave that number as it was.
+fn _mapped_pages(): i64 {
+    var buf[128];
+    var n = _yk_read_file("/proc/self/statm", &buf, 128);
+    var pages = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(&buf + i);
+        if (c < 48) { break; }
+        pages = pages * 10 + c - 48;
+    }
+    return pages;
+}
+
+fn test_hundred_resets() {
+    test_group("100 resets");
+    var wrong = 0;
+    var before = 0;
+    for (var i = 0; i < 100; i = i + 1) {
+        alloc_reset();
+        var mine = alloc(65536);
+        memset(mine, 0x55, 65536);
+        if (_one_event(_mon_new()) != 1) { wrong = wrong + 1; }
+        var a = _info(DC_GPU);
+        var b = _info(DC_AUDIO);
+        device_info_free(a);
+        device_info_free(b);
+        if (di_class(_info(DC_OPTICAL)) != DC_OPTICAL) { wrong = wrong + 1; }
+        if (i % 10 == 0) { _mem_count(); }
+        for (var k = 0; k < 65536; k = k + 8) {
+            if (load64(mine + k) != 0x5555555555555555) { wrong = wrong + 1; }
+        }
+        if (i == 0) { before = _mapped_pages(); }
+    }
+    assert_eq(wrong, 0, "every call answers, and the program's memory is its own");
+    assert_eq(_mapped_pages(), before, "the process has mapped no more after 100 than after one");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_device_info_in_a_scope();
+    test_device_info_before_a_write();
     test_device_info_after_a_reset();
     test_scratch_in_a_scope();
     test_scratch_after_a_reset();
     test_list_devices_in_a_scope();
     test_list_devices_after_a_reset();
+    test_hundred_resets();
+    test_db_in_a_scope();
+    test_db_after_a_reset();
     var r = assert_summary();
     sys_exit(r);
 }

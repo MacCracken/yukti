@@ -126,6 +126,12 @@ fn _db_exec(sql_cstr, what, what_len): i64 {
 # so with a thread running (the stdlib's `_threads_active`, as the
 # DeviceInfo recycle list and the monitor arena check) each call prepares a
 # fresh one and finalizes it after.
+#
+# 2.5.3: the table of kept statements is static. It was alloc()'d at the first
+# statement and kept, so after the program's alloc_reset(), or the reset of the
+# alloc_push scope the first statement ran in, the next one was read from the
+# program's own data. The statements and the handle are patra's freelist
+# blocks, which no reset reaches.
 enum DbStmt {
     _YK_Q_DEV_MOUNTS = 0;   # SELECT mount_count FROM devices WHERE serial = ?
     _YK_Q_DEV_TOUCH = 1;    # UPDATE devices SET last_seen WHERE serial = ?
@@ -144,7 +150,7 @@ enum DbStmt {
     _YK_Q_COUNT = 14;
 }
 
-var _db_stmts = 0;
+var _db_stmts: i64[_YK_Q_COUNT];
 
 fn _db_sql(q): i64 {
     if (q == _YK_Q_DEV_MOUNTS) { return "SELECT mount_count FROM devices WHERE serial = ?"; }
@@ -182,18 +188,14 @@ fn _db_stmt(q): i64 {
         if (fresh == 0) { sakshi_warn("device_db: prepare failed", 25); }
         return fresh;
     }
-    if (_db_stmts == 0) {
-        _db_stmts = alloc(_YK_Q_COUNT * 8);
-        memset(_db_stmts, 0, _YK_Q_COUNT * 8);
-    }
-    var st = load64(_db_stmts + q * 8);
+    var st = load64(&_db_stmts + q * 8);
     if (st == 0) {
         st = patra_prepare(_yukti_db, _db_sql(q));
         if (st == 0) {
             sakshi_warn("device_db: prepare failed", 25);
             return 0;
         }
-        store64(_db_stmts + q * 8, st);
+        store64(&_db_stmts + q * 8, st);
     }
     return st;
 }
@@ -201,21 +203,18 @@ fn _db_stmt(q): i64 {
 # Done with st: a statement prepared for one call is finalized.
 fn _db_done(st, q): i64 {
     if (st == 0) { return 0; }
-    if (_db_stmts != 0) {
-        if (load64(_db_stmts + q * 8) == st) { return 0; }
-    }
+    if (load64(&_db_stmts + q * 8) == st) { return 0; }
     patra_finalize(st);
     return 0;
 }
 
 # Finalize every kept statement: at close, and before a reopen.
 fn _db_finalize_all(): i64 {
-    if (_db_stmts == 0) { return 0; }
     for (var q = 0; q < _YK_Q_COUNT; q = q + 1) {
-        var st = load64(_db_stmts + q * 8);
+        var st = load64(&_db_stmts + q * 8);
         if (st != 0) {
             patra_finalize(st);
-            store64(_db_stmts + q * 8, 0);
+            store64(&_db_stmts + q * 8, 0);
         }
     }
     return 0;

@@ -850,10 +850,9 @@ fn test_db_key_index_threads() {
     _threads_active = 1;
     var own = _db_stmt(_YK_Q_DEV_KNOWN);
     assert(own != 0, "a threaded call gets a statement");
-    assert(_db_stmts != 0, "statements are kept");
-    if (_db_stmts != 0) {
-        assert(own != load64(_db_stmts + _YK_Q_DEV_KNOWN * 8), "not the kept one");
-    }
+    var kept = load64(&_db_stmts + _YK_Q_DEV_KNOWN * 8);
+    assert(kept != 0, "statements are kept");
+    assert(own != kept, "not the kept one");
     _db_done(own, _YK_Q_DEV_KNOWN);
     var other = device_info_new(device_id_new_cstr("block:sdt"), str_from("/dev/sdt"), DC_USB_STORAGE);
     di_set_serial(other, str_from("THREADED-1"));

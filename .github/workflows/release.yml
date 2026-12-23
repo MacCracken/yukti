@@ -21,7 +21,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify version
         run: |
@@ -148,7 +148,7 @@ jobs:
           fi
           sha256sum yukti-*.tar.gz yukti-*.cyr yukti-*-linux 2>/dev/null > SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-artifacts
           path: |
@@ -163,8 +163,8 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-artifacts
       - name: Changelog
@@ -185,7 +185,7 @@ jobs:
             exit 1
           fi
           echo "Release notes: $(wc -c < /tmp/body.md) bytes, $(wc -l < /tmp/body.md) lines" 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: "yukti ${{ github.ref_name }}"
           body_path: /tmp/body.md

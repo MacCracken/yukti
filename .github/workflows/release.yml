@@ -106,6 +106,7 @@ jobs:
         # 15/15. Any "undefined function" in the log fails the step.
         run: |
           cyrius test tests/tcyr/yukti.tcyr
+          cyrius test tests/tcyr/yukti_alloc_reset.tcyr
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"
           if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi

@@ -384,8 +384,10 @@ jobs:
           check cyrius build --aarch64 tests/tcyr/yukti.tcyr build/w-tests-aarch64
           check cyrius build tests/bcyr/yukti.bcyr build/w-bench
           check cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/w-win-paths
+          check cyrius build --win tests/tcyr/yukti_alloc_reset.tcyr build/w-win-reset
+          check cyrius build --agnos tests/tcyr/yukti_alloc_reset.tcyr build/w-agnos-reset
           [ $fail -eq 0 ] || exit 1
-          echo "10 builds, 0 warnings"
+          echo "12 builds, 0 warnings"
 
       - name: Run under qemu (aarch64, and x86_64 without an invariant TSC)
         # 2.4.1. aarch64 Linux ships since 2.4.0, but CI never ran an aarch64
@@ -399,6 +401,9 @@ jobs:
           cyrius build --aarch64 tests/tcyr/yukti.tcyr build/q-tests-aarch64
           qemu-aarch64 build/q-tests-aarch64 > "$RUNNER_TEMP/qa.log" 2>&1 || { cat "$RUNNER_TEMP/qa.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/qa.log"
+          cyrius build --aarch64 tests/tcyr/yukti_alloc_reset.tcyr build/q-reset-aarch64
+          qemu-aarch64 build/q-reset-aarch64 > "$RUNNER_TEMP/qr.log" 2>&1 || { cat "$RUNNER_TEMP/qr.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/qr.log"
           cyrius build tests/tcyr/yukti.tcyr build/q-tests-x86_64
           qemu-x86_64 build/q-tests-x86_64 > "$RUNNER_TEMP/qx.log" 2>&1 || { cat "$RUNNER_TEMP/qx.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/qx.log"
@@ -452,13 +457,19 @@ jobs:
         # count; never lower it to make a run pass. The count must be the same
         # on every host (2.5.0: a test that ran two assertions only where /tmp
         # is a mount point read 1444 locally and 1442 here, and failed this).
+        #
+        # yukti_alloc_reset.tcyr (2.5.3) is a file of its own because its
+        # alloc_reset() takes everything the main suite holds.
         run: |
-          cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/test.log" 2>&1 || { cat "$RUNNER_TEMP/test.log"; exit 1; }
-          grep -a 'passed,' "$RUNNER_TEMP/test.log"
-          floor=1513
-          passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/test.log" | tail -1 | cut -d' ' -f1)
-          [ -n "$passed" ] && [ "$passed" -ge "$floor" ] || {
-            echo "FAIL: ${passed:-no} assertions passed; the floor is $floor"; exit 1; }
+          suite() {
+            cyrius test "tests/tcyr/$1.tcyr" > "$RUNNER_TEMP/$1.log" 2>&1 || { cat "$RUNNER_TEMP/$1.log"; exit 1; }
+            grep -a 'passed,' "$RUNNER_TEMP/$1.log"
+            passed=$(grep -ao '[0-9]* passed, 0 failed' "$RUNNER_TEMP/$1.log" | tail -1 | cut -d' ' -f1)
+            [ -n "$passed" ] && [ "$passed" -ge "$2" ] || {
+              echo "FAIL: $1: ${passed:-no} assertions passed; the floor is $2"; exit 1; }
+          }
+          suite yukti 1521
+          suite yukti_alloc_reset 54
           cyrius test tests/tcyr/yukti_system_paths.tcyr
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"
@@ -473,6 +484,8 @@ jobs:
         run: |
           CYRIUS_POISON=1 cyrius test tests/tcyr/yukti.tcyr > "$RUNNER_TEMP/poison.log" 2>&1 || { cat "$RUNNER_TEMP/poison.log"; exit 1; }
           grep -a 'passed,' "$RUNNER_TEMP/poison.log"
+          CYRIUS_POISON=1 cyrius test tests/tcyr/yukti_alloc_reset.tcyr > "$RUNNER_TEMP/poison-reset.log" 2>&1 || { cat "$RUNNER_TEMP/poison-reset.log"; exit 1; }
+          grep -a 'passed,' "$RUNNER_TEMP/poison-reset.log"
 
       - name: Kernel-safe tripwire
         # programs/core_smoke.cyr links ONLY src/core.cyr + src/pci.cyr

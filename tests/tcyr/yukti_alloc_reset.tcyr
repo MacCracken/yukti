@@ -255,9 +255,10 @@ fn test_list_devices_after_a_reset() {
 }
 
 # ===================================================================
-# device_db's kept statements
+# device_db's kept statements (agnos has no device_db)
 # ===================================================================
 
+#ifndef CYRIUS_TARGET_AGNOS
 var _db_file = "yukti_alloc_reset.patra";
 var _db_wal = "yukti_alloc_reset.patra.wal";
 
@@ -285,6 +286,8 @@ fn test_db_in_a_scope() {
     var again = _db_stmt(_YK_Q_DEV_MOUNTS);
     assert(again == st, "a kept statement is still the kept one");
     if (again != st) { return 0; }       # it is the program's bytes
+    assert_eq(device_db_record_seen(dev), 0, "the statements prepared inside the scope run again");
+    assert_eq(device_db_mount_count(_db_key()), 0, "and one read back finds no mount");
     assert_eq(device_db_is_known(_db_key()), 1, "the device is known");
     assert_eq(device_db_is_known(str_from("RESET-2")), 0, "another is not");
     assert_eq(device_db_set_preference(_db_key(), str_from("/run/media/r"), 1, 0, 0), 0, "a preference is stored");
@@ -314,6 +317,7 @@ fn test_db_after_a_reset() {
     assert_eq(_db_unlink(), 0, "the database file is gone");
     return 0;
 }
+#endif
 
 # ===================================================================
 # What is kept is taken once
@@ -369,8 +373,10 @@ fn main() {
     test_list_devices_in_a_scope();
     test_list_devices_after_a_reset();
     test_hundred_resets();
+    #ifndef CYRIUS_TARGET_AGNOS
     test_db_in_a_scope();
     test_db_after_a_reset();
+    #endif
     var r = assert_summary();
     sys_exit(r);
 }

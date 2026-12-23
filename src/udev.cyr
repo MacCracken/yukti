@@ -1456,12 +1456,59 @@ fn _udev_handle_event_ctx(mon, listener_fn, ctx, uevent) {
 # 2.3.7 contract stands: a listener may keep a delivered event, and
 # everything it points to stays valid. Single-threaded processes only: with
 # a thread running (`_threads_active`) the loop uses the heap path.
+#
+# 2.5.3: the arena is one freelist block, not lib/alloc.cyr's arena. That one
+# is heap memory: after the program's alloc_reset(), or the reset of the
+# alloc_push scope the first udev_monitor_run ran in, the loop called through
+# function pointers read from the program's own data. No reset reaches a
+# freelist block. It never grows: a message is at most _YK_NL_MSG_BUF bytes,
+# and one cut into as many distinct keys as fit takes under 300 KB (its
+# properties at 16 bytes a value, and every size of map they pass through).
+# The mapping costs only the pages an event touches.
+enum UdevScratch {
+    _YK_SCRATCH_SIZE = 524288;
+}
 
-var _udev_scratch_al = 0;
+var _udev_scratch_buf = 0;
+var _udev_scratch_used = 0;
+var _udev_scratch_vt: i64[5];
 
+fn _udev_scratch_alloc(state, size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > _YK_SCRATCH_SIZE - _udev_scratch_used) { return 0; }
+    var p = _udev_scratch_buf + _udev_scratch_used;
+    _udev_scratch_used = _udev_scratch_used + ((size + 7) & (0 - 8));
+    return p;
+}
+
+fn _udev_scratch_realloc(state, old, old_size, new_size): i64 {
+    var p = _udev_scratch_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+fn _udev_scratch_free(state, p): i64 { return 0; }
+
+fn _udev_scratch_reset(state): i64 {
+    _udev_scratch_used = 0;
+    return 0;
+}
+
+# The scratch arena as an Allocator, in static storage, or 0 on OOM (the run
+# loop then uses the heap path).
 fn _udev_scratch(): i64 {
-    if (_udev_scratch_al == 0) { _udev_scratch_al = arena_allocator_growable(16384); }
-    return _udev_scratch_al;
+    if (_udev_scratch_buf == 0) {
+        _udev_scratch_buf = fl_alloc(_YK_SCRATCH_SIZE);
+        if (_udev_scratch_buf == 0) { return 0; }
+        store64(&_udev_scratch_vt, &_udev_scratch_alloc);
+        store64(&_udev_scratch_vt + 8, &_udev_scratch_realloc);
+        store64(&_udev_scratch_vt + 16, &_udev_scratch_free);
+        store64(&_udev_scratch_vt + 24, &_udev_scratch_reset);
+    }
+    return &_udev_scratch_vt;
 }
 
 # Would _udev_handle_event deliver this event? The action and device-node

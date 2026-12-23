@@ -4577,6 +4577,47 @@ fn test_monitor_scratch_arena() {
     return 0;
 }
 
+# 2.5.3: the run loop's own arena is one block that never grows, so the
+# largest message there is (_YK_NL_MSG_BUF bytes) must fit when it is cut into
+# as many distinct properties as it can hold: 2-byte keys, no value.
+fn test_monitor_scratch_bound() {
+    test_group("monitor scratch arena bound");
+    var a = _udev_scratch();
+    assert(a != 0, "the run loop has a scratch arena");
+    if (a == 0) { return 0; }
+    var big = alloc(_YK_NL_MSG_BUF);
+    memcpy(big, "add@/d", 7);
+    var len = 7;
+    memcpy(big + len, "SUBSYSTEM=x", 12);
+    len = len + 12;
+    var keys = 0;
+    for (var hi = 128; hi < 256; hi = hi + 1) {
+        for (var lo = 128; lo < 256; lo = lo + 1) {
+            if (len + 4 <= _YK_NL_MSG_BUF) {
+                store8(big + len, hi);
+                store8(big + len + 1, lo);
+                store8(big + len + 2, 61);
+                store8(big + len + 3, 0);
+                len = len + 4;
+                keys = keys + 1;
+            }
+        }
+    }
+    assert(len > _YK_NL_MSG_BUF - 4, "the message is full");
+    var ue = _parse_uevent_a(a, big, len);
+    assert(ue != 0, "the largest message parses in the arena");
+    if (ue != 0) {
+        assert_eq(map_count(ue_properties(ue)), keys, "with every property");
+        assert(str_eq_cstr(ue_sys_path(ue), "/sys/d"), "and its path");
+        udev_event_free(ue);
+    }
+    assert(_udev_scratch_used * 3 < _YK_SCRATCH_SIZE * 2, "with a third of the arena to spare");
+    reset_via(a);
+    assert_eq(_udev_scratch_used, 0, "a reset empties it");
+    assert_eq(alloc_via(a, _YK_SCRATCH_SIZE + 1), 0, "and it refuses more than it has");
+    return 0;
+}
+
 fn test_parse_uevent_header_rule() {
     # I194: a header-less message whose first KEY=VALUE has an '@' in it.
     if (_ku_buf == 0) { _ku_buf = alloc(4096); }
@@ -5473,6 +5514,7 @@ fn main() {
     test_low_batch_media();
     test_low_batch_mount_cleanup();
     test_monitor_scratch_arena();
+    test_monitor_scratch_bound();
     test_udev_cred_uid();
     test_udev_msg_trusted();
     test_udev_msg_payload();

@@ -123,10 +123,90 @@ fn test_device_info_in_a_scope() {
     return 0;
 }
 
+# ===================================================================
+# The monitor's scratch arena
+# ===================================================================
+
+var _ev_buf[256];
+var _ev_len = 0;
+var _heard = 0;
+
+fn _ev_add(kv): i64 {
+    var n = strlen(kv);
+    memcpy(&_ev_buf + _ev_len, kv, n + 1);
+    _ev_len = _ev_len + n + 1;
+    return 0;
+}
+
+fn _hear(ev): i64 {
+    _heard = ev;
+    return 0;
+}
+
+# What the run loop does with one received uevent. Returns 1 if the listener
+# got it.
+fn _one_event(mon): i64 {
+    var a = _udev_scratch();
+    if (_planted(a)) { return 0 - 1; }   # its function pointers are the program's bytes
+    _ev_len = 0;
+    _ev_add("add@/devices/virtual/block/loop7");
+    _ev_add("ACTION=add");
+    _ev_add("DEVPATH=/devices/virtual/block/loop7");
+    _ev_add("SUBSYSTEM=block");
+    _ev_add("DEVTYPE=disk");
+    _ev_add("DEVNAME=loop7");
+    _heard = 0;
+    return _udev_handle_scratch_event(mon, &_hear, _parse_uevent_a(a, &_ev_buf, _ev_len), a);
+}
+
+fn _event_right(): bool {
+    if (_heard == 0) { return false; }
+    if (str_eq_cstr(de_dev_path(_heard), "/dev/loop7") == 0) { return false; }
+    return de_device_class(_heard) == DC_LOOP;
+}
+
+# A monitor with no socket and no filter.
+fn _mon_new(): i64 {
+    var mon = alloc(UM_SIZE);
+    memset(mon, 0, UM_SIZE);
+    store64(mon + UM_FD, 0 - 1);
+    return mon;
+}
+
+fn test_scratch_in_a_scope() {
+    test_group("monitor scratch arena, across an allocation scope");
+    fl_init();
+    var al = _scope_new();
+    var mon = _mon_new();
+    assert_eq(alloc_push(al), 0, "the scope opens");
+    assert_eq(_one_event(mon), 1, "an event inside the scope is delivered");
+    assert(_event_right(), "and is the one sent");
+    alloc_pop();
+    _reset_and_plant_via(al);
+    assert_eq(_one_event(mon), 1, "one after the scope's reset is delivered");
+    assert(_event_right(), "and is the one sent (after the scope)");
+    assert_eq(_plant_changed(), 0, "no byte of the scope's next block changed");
+    return 0;
+}
+
+fn test_scratch_after_a_reset() {
+    test_group("monitor scratch arena, after alloc_reset()");
+    assert_eq(_one_event(_mon_new()), 1, "an event before the reset is delivered");
+    _reset_and_plant();
+    var mon = _mon_new();
+    assert_eq(_one_event(mon), 1, "one after the reset is delivered");
+    assert(_event_right(), "and is the one sent");
+    assert_eq(_one_event(mon), 1, "and so is the next");
+    assert_eq(_plant_changed(), 0, "no byte of the program's block changed");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_device_info_in_a_scope();
     test_device_info_after_a_reset();
+    test_scratch_in_a_scope();
+    test_scratch_after_a_reset();
     var r = assert_summary();
     sys_exit(r);
 }

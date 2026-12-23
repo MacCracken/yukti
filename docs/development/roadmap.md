@@ -3,7 +3,7 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.8.0 pin (2.5.2) — open items
+## Cyrius 6.8.0 pin (2.5.3) — open items
 
 The pin is `cyrius = "6.8.0"`, with the stdlib folds it ships (sakshi 2.7.1,
 patra 1.17.3), named in `[deps].stdlib` since 2.3.18.
@@ -85,6 +85,12 @@ ownership questions it deliberately did NOT settle:
 - [x] **The `DeviceInfo` recycle list detects a double free.** Done in 2.4.1
       (audit I063): a marker in the freed block refuses the second free with
       a warning, and a poison build reports it.
+
+- [x] **Nothing yukti keeps is the program's memory.** Done in 2.5.3: four
+      globals held `alloc()` memory across a program's `alloc_reset()`. What
+      is left is patra's: on cyrius 6.8.0 (patra 1.17.3) a `device_db` call
+      after `alloc_reset()` still runs into patra's own heap state, and needs
+      the patra release that keeps it.
 
 ### Correctness — residue after 2.3.8
 

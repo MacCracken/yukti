@@ -69,8 +69,9 @@ cyrius build src/main.cyr build/yukti
 # Run
 ./build/yukti
 
-# Test (1513 assertions)
+# Test (1521 assertions, and 54 across alloc_reset())
 cyrius test tests/tcyr/yukti.tcyr
+cyrius test tests/tcyr/yukti_alloc_reset.tcyr
 
 # Benchmark
 cyrius bench tests/bcyr/yukti.bcyr

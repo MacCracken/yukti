@@ -89,7 +89,11 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 
 ## Testing
 
-- 1513 assertions is the current floor — do not regress (CI enforces it)
+- 1521 assertions in `yukti.tcyr` and 54 in `yukti_alloc_reset.tcyr` are the
+  current floors — do not regress (CI enforces them)
+- A global that keeps an address across calls gets a row in
+  `yukti_alloc_reset.tcyr`: after `alloc_reset()`, and after the reset of an
+  `alloc_push` scope the first call ran in
 - The count must not depend on the host. When what a test checks differs
   by machine (is `/tmp` a mount point, is the user root, does a vendor file
   exist), run the same assertions everywhere and expect that machine's

@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.3] - 2026-12-23
+
+A patch release about one defect: yukti kept memory that a program's
+`alloc_reset()`, or the reset of an `alloc_push` scope, had given back to the
+program. The pin stays cyrius 6.8.0. No public name or signature changes.
+
+Verification:
+
+- **Tests:** 1521/1521 in `yukti.tcyr` (8 new assertions) on x86_64, under
+  `qemu-aarch64` and `qemu-x86_64`, and on a Raspberry Pi 4 beside the other
+  five aarch64 targets; 1510/1510 under the poison allocator; 1503/1503 on
+  macOS, on an arm64 and an Intel Mac. The new `yukti_alloc_reset.tcyr` is
+  54/54 on all of those and on Windows 11, and 52/52 under the poison
+  allocator. Each of its ten rows, run alone, fails on 2.5.2.
+- **Size:** Linux x86_64 DCE 105,184 → 109,280 bytes; without DCE 501,752 →
+  505,848.
+- **Benchmarks:** not run. The box was shared, and no speed is claimed.
+
+### Fixed
+
+- **yukti no longer uses the program's memory after `alloc_reset()`.** Four
+  globals kept the address of an `alloc()` block between calls. After the
+  program reset its heap, or an allocator it had pushed around the first
+  call, that memory was the program's own, and the next call wrote into it or
+  read it as yukti's:
+  - `list_devices` wrote udevadm's whole output over it: 314,624 bytes of the
+    program's data on the box that filed it. It takes its 1 MiB buffer for
+    the one call now and gives it back.
+  - `device_info_new` wrote a 168-byte `DeviceInfo` over it, once
+    `device_info_free` had been called before the reset. A freed block is
+    taken again only while it is still yukti's.
+  - `udev_monitor_run`, run a second time, called through function pointers
+    it read from it. The monitor's scratch arena is one freelist block, which
+    no reset reaches.
+  - `device_db` took its prepared statements from it. The table is static.
+
+  `device_db` also needs patra to keep its own state across a reset. The
+  patra of cyrius 6.8.0 (1.17.3) does not, so with it a `device_db` call after
+  `alloc_reset()` can still fail or hang inside patra. With the database
+  opened outside a scope, `device_db` works after that scope's reset.
+
+### Changed
+
+- **A `DeviceInfo` made inside an open `alloc_push` scope belongs to the
+  scope.** `device_info_free` marks it freed, and its memory comes back with
+  the scope's reset. It used to join the list the next `device_info_new` takes
+  from. Outside a scope nothing changes: a freed one is used again.
+- A `DeviceInfo` block is 176 bytes on the heap, 8 more than `DI_SIZE`, which
+  stays 168. `list_devices` keeps no memory between calls: its buffer was
+  1 MiB for the life of the process. The first `udev_monitor_run` maps
+  512 KiB, of which it touches what an event needs.
+- The workflows use `actions/checkout` v7, `upload-artifact` v7,
+  `download-artifact` v8 and `action-gh-release` v3, which run on Node 24.
+- CI runs the new tests natively, under `qemu-aarch64` and under the poison
+  allocator, and builds them for Windows and agnos. Its assertion floors are
+  1521 and 54.
+
 ## [2.5.2] - 2026-12-22
 
 A patch release on cyrius 6.8.0. It fixes seven defects a review of the source

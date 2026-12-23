@@ -116,7 +116,7 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~502 KB static ELF; ~105 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti     # userland CLI (~506 KB static ELF; ~109 KB with CYRIUS_DCE=1)
 ```
 
 Zero warnings is the gate. `dead:` lines from DCE are informational —
@@ -141,7 +141,8 @@ toolchain install.
 ## Test / Bench / Fuzz
 
 ```sh
-cyrius test  tests/tcyr/yukti.tcyr        # 1513 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti.tcyr        # 1521 assertions, must be 0 failures
+cyrius test  tests/tcyr/yukti_alloc_reset.tcyr    # 54: what yukti keeps across alloc_reset()
 cyrius test  tests/tcyr/yukti_system_paths.tcyr   # its Windows rows need --win and wine (CI)
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
@@ -174,7 +175,7 @@ a single self-contained `.cyr` file, stripping `include` directives so
 downstream consumers don't need Yukti's include chain.
 
 ```sh
-cyrius distlib            # → dist/yukti.cyr       (full userland, ~10.8k lines)
+cyrius distlib            # → dist/yukti.cyr       (full userland, ~10.9k lines)
 cyrius distlib core       # → dist/yukti-core.cyr  (kernel-safe, ~500 lines)
 ```
 
@@ -260,6 +261,12 @@ release yourself.
 - `str_builder` for formatting — avoid temporary allocations.
 - Bump allocator (`alloc`) for long-lived heap data; freelist for
   data with individual lifetimes.
+- A global never keeps `alloc()` memory across calls (2.5.3). It is the
+  program's again after its `alloc_reset()`, or after the reset of the
+  `alloc_push` scope the call ran in. Keep it in static storage
+  (`var t: i64[N]`) or in a freelist block, or do not keep it. The
+  DeviceInfo recycle list is the one exception: each of its blocks carries
+  an owner word that is checked before the block is used.
 - Kernel calls go through stdlib wrappers (`sys_read`, `sys_ioctl`,
   `sys_statfs`, …), the portable `x*` helpers (`xopen`, `xmkdir`,
   `xlseek`, …), or a `_yk_*` bridge in `src/syscalls.cyr`. Never

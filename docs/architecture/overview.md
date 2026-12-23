@@ -48,7 +48,10 @@ yukti (Cyrius)
 
 1. **Zero dependencies** — all operations via direct Linux syscalls
 2. **Bump + freelist allocation** — `alloc()` for long-lived data,
-   `fl_alloc()`/`fl_free()` for DeviceEvent / UdevEvent lifetimes
+   `fl_alloc()`/`fl_free()` for DeviceEvent / UdevEvent lifetimes. What
+   yukti itself keeps between calls is never `alloc()` memory, which a
+   program's `alloc_reset()` takes back: static storage or a freelist block
+   (2.5.3)
 3. **Manual struct layout** — fixed offsets, `store64`/`load64` accessors
 4. **Enums as constants** — zero gvar_toks cost, compile-time values
 5. **Function pointers** — replace trait objects for polymorphic dispatch
@@ -75,7 +78,8 @@ AF_NETLINK socket (group 2 = udevd, or 1 = kernel; SO_PASSCRED)
   → ppoll() → recvmsg() → _udev_msg_trusted() (whole, multicast to the
     bound group, uid-0 SCM_CREDENTIALS; kernel: nl_pid 0)
   → _udev_msg_payload() (udev group: libudev header) → parse into the
-    scratch arena → dropped for free unless a listener will get it
+    scratch arena (one 512 KiB freelist block) → dropped for free unless
+    a listener will get it
   → UdevEvent → udev_event_to_device_event() → DeviceEvent
   → udev_monitor_run: listener fn(event)
     linux_dm_run_monitor: linux_dm_handle_event(mgr, event) → cache

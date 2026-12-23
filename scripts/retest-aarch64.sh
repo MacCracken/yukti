@@ -95,6 +95,7 @@ for spec in \
     "src/main.cyr build/yukti-aarch64" \
     "programs/core_smoke.cyr build/core_smoke-aarch64" \
     "tests/tcyr/yukti.tcyr build/yukti-test-aarch64" \
+    "tests/tcyr/yukti_alloc_reset.tcyr build/yukti-reset-test-aarch64" \
     "fuzz/fuzz_mount_table.fcyr build/fuzz_mount_table-aarch64" \
     "fuzz/fuzz_parse_uevent.fcyr build/fuzz_parse_uevent-aarch64" \
     "fuzz/fuzz_partition_table.fcyr build/fuzz_partition_table-aarch64"
@@ -122,16 +123,20 @@ fail=0
 for bin in "${targets[@]}"; do
     name=$(basename "$bin")
     printf "  %-40s " "$name"
-    out=$(ssh_cmd "$SSH_TARGET" "$REMOTE_DIR/$name; echo __rc=\$?" 2>&1)
+    # In REMOTE_DIR: the alloc_reset tests keep a database in the current
+    # directory, and one that dies leaves it there.
+    out=$(ssh_cmd "$SSH_TARGET" "cd $REMOTE_DIR && ./$name; echo __rc=\$?" 2>&1)
     rc=$(echo "$out" | sed -n 's/^__rc=//p' | tail -1)
     rc=${rc:-1}
-    # 2.4.1 (audit I041): the suite must also REPORT a clean run, not only
+    # 2.4.1 (audit I041): a test file must also REPORT a clean run, not only
     # exit 0: "N passed, 0 failed".
-    if [ "$rc" = "0" ] && [ "$name" = "yukti-test-aarch64" ]; then
+    is_test=0
+    case "$name" in *-test-aarch64) is_test=1 ;; esac
+    if [ "$rc" = "0" ] && [ $is_test -eq 1 ]; then
         if ! echo "$out" | grep -aqE '[0-9]+ passed, 0 failed'; then rc="no-summary"; fi
     fi
     if [ "$rc" = "0" ]; then
-        if [ "$name" = "yukti-test-aarch64" ]; then
+        if [ $is_test -eq 1 ]; then
             echo "ok ($(echo "$out" | grep -aoE '[0-9]+ passed, 0 failed' | tail -1))"
         else
             echo "ok"

@@ -3024,14 +3024,15 @@ fn test_kernel_class_sd() {
     return 0;
 }
 
-# Remove a mock tree: symlinks are unlinked, never followed.
+# Remove a mock tree: a link is removed, never followed. is_symlink knows a link on every target; xreadlink, asked
+# through 2.5.3, answers -1 for everything on Windows, so a Windows build of this file walked through
+# /tmp/yukti_pin_t/rootlink into / and removed what it found (2026-12-29, under wine).
 fn _kt_rm_tree(path_cstr) {
-    var lb[8];
-    if (xreadlink(path_cstr, &lb, 8) > 0) {
-        xunlink(path_cstr);
+    var p = str_from(path_cstr);
+    if (is_symlink(p) == 1) {
+        if (xunlink(path_cstr) != 0) { xrmdir(path_cstr); }          # a directory link on Windows
         return 0;
     }
-    var p = str_from(path_cstr);
     if (is_dir(p) == 0) {
         xunlink(path_cstr);
         return 0;

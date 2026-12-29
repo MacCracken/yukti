@@ -359,7 +359,10 @@ fn test_hundred_resets() {
         if (i == 0) { before = _mapped_pages(); }
     }
     assert_eq(wrong, 0, "every call answers, and the program's memory is its own");
+    # A poison build gives no address a second owner (cyrius 6.8.5): what a reset closed stays closed, and counts here.
+    #ifndef CYRIUS_POISON
     assert_eq(_mapped_pages(), before, "the process has mapped no more after 100 than after one");
+    #endif
     return 0;
 }
 

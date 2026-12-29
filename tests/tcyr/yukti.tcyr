@@ -1953,9 +1953,19 @@ fn test_device_info_free_recycles() {
     return 0;
 }
 
+# With CYRIUS_POISON a freed fl block waits before its address is issued again (cyrius 6.8.5), and a row that counts the
+# arena needs the block back at once. Returns the length to give back to _poison_wait.
+fn _poison_wait(n): i64 {
+    #ifdef CYRIUS_POISON
+    return poison_queue_set(n);
+    #endif
+    return n;
+}
+
 fn test_device_event_free_recycles() {
     test_group("memory retention");
     fl_init();
+    var wait = _poison_wait(0);
     for (var w = 0; w < 16; w = w + 1) {
         var warm = device_event_new(device_id_new_cstr("block:sdx"),
           DC_USB_STORAGE, EK_ATTACHED, str_from("/dev/sdx"));
@@ -1968,11 +1978,13 @@ fn test_device_event_free_recycles() {
         device_event_free(e);
     }
     assert_eq(_fl_arena_pos, before, "500 DeviceEvent create/free cycles carve no new blocks");
+    _poison_wait(wait);
     return 0;
 }
 
 fn test_udev_event_free_recycles() {
     fl_init();
+    var wait = _poison_wait(0);
     for (var w = 0; w < 16; w = w + 1) {
         var warm = udev_event_new(str_from("add"), str_from("/sys/x"),
           str_from("/dev/sdx"), str_from("block"), str_from("disk"), map_new());
@@ -1985,6 +1997,7 @@ fn test_udev_event_free_recycles() {
         udev_event_free(u);
     }
     assert_eq(_fl_arena_pos, before, "500 UdevEvent create/free cycles carve no new blocks");
+    _poison_wait(wait);
     return 0;
 }
 
@@ -2015,6 +2028,7 @@ fn _uh_make_uevent() {
 
 fn test_udev_handle_event_no_leak() {
     fl_init();
+    var wait = _poison_wait(0);
     # _udev_handle_event only reads the filter slot at mon+16, so a minimal
     # struct suffices — udev_monitor_new() would open a real AF_NETLINK
     # socket, which is exactly what made this logic ungateable before it was
@@ -2065,6 +2079,7 @@ fn test_udev_handle_event_no_leak() {
     assert_eq(_uh_seen, 0, "filtered events are not delivered");
     assert_eq(_fl_arena, base_before, "filtered events do not exhaust the freelist arena");
     assert_eq(_fl_arena_pos, pos_before, "300 filtered events carve no new freelist blocks");
+    _poison_wait(wait);
     return 0;
 }
 

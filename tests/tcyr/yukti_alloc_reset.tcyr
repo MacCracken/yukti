@@ -298,9 +298,9 @@ fn test_db_in_a_scope() {
     return 0;
 }
 
-# Last: patra's own state is patra's to keep across a reset, and the patra of
-# cyrius 6.8.0 does not. So this row reads yukti's table and asks patra for
-# nothing, and it closes the file itself.
+# patra keeps its own state across a reset since 1.17.6. Through 2.5.3 the pin
+# had 1.17.3, where a statement after the reset failed or never returned, so
+# these rows read yukti's table and asked patra for nothing.
 fn test_db_after_a_reset() {
     test_group("device_db statements, after alloc_reset()");
     if (device_db_handle() == 0) {
@@ -311,9 +311,16 @@ fn test_db_after_a_reset() {
     var st = _db_stmt(_YK_Q_DEV_KNOWN);
     assert(st != 0, "a statement is kept");
     _reset_and_plant();
-    assert(_db_stmt(_YK_Q_DEV_KNOWN) == st, "it is still the kept one after the reset");
+    var again = _db_stmt(_YK_Q_DEV_KNOWN);
+    assert(again == st, "it is still the kept one after the reset");
+    if (again != st) { return 0; }       # it is the program's bytes
+    assert_eq(device_db_is_known(_db_key()), 1, "the device is known after the reset");
+    var dev = _info(DC_USB_STORAGE);
+    di_set_serial(dev, str_from("RESET-3"));
+    assert_eq(device_db_record_seen(dev), 0, "another is recorded after it");
+    assert_eq(device_db_is_known(str_from("RESET-3")), 1, "and is known");
+    device_db_close();
     assert_eq(_plant_changed(), 0, "no byte of the program's block changed");
-    sys_close(load64(device_db_handle() + DB_FD));
     assert_eq(_db_unlink(), 0, "the database file is gone");
     return 0;
 }

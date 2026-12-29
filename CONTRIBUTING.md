@@ -89,7 +89,7 @@ Never shell out to `cc5` directly; always go through `cyrius <subcommand>`.
 
 ## Testing
 
-- 1521 assertions in `yukti.tcyr` and 54 in `yukti_alloc_reset.tcyr` are the
+- 1521 assertions in `yukti.tcyr` and 57 in `yukti_alloc_reset.tcyr` are the
   current floors — do not regress (CI enforces them)
 - A global that keeps an address across calls gets a row in
   `yukti_alloc_reset.tcyr`: after `alloc_reset()`, and after the reset of an

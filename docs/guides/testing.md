@@ -6,7 +6,7 @@
 # Build and run (1521 assertions)
 cyrius test tests/tcyr/yukti.tcyr
 
-# What yukti keeps is not the program's memory (2.5.3, 54 assertions): each
+# What yukti keeps is not the program's memory (2.5.3, 57 assertions): each
 # row calls, gives the heap or a scope back, plants a block over it and calls
 # again. A file of its own, because a reset takes all the main suite holds.
 cyrius test tests/tcyr/yukti_alloc_reset.tcyr

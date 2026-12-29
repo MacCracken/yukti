@@ -469,7 +469,7 @@ jobs:
               echo "FAIL: $1: ${passed:-no} assertions passed; the floor is $2"; exit 1; }
           }
           suite yukti 1521
-          suite yukti_alloc_reset 54
+          suite yukti_alloc_reset 57
           cyrius test tests/tcyr/yukti_system_paths.tcyr
           cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
           cat "$RUNNER_TEMP/raw.log"

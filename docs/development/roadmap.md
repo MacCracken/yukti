@@ -3,10 +3,10 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.8.0 pin (2.5.3) — open items
+## Cyrius 6.8.6 pin (2.5.4) — open items
 
-The pin is `cyrius = "6.8.0"`, with the stdlib folds it ships (sakshi 2.7.1,
-patra 1.17.3), named in `[deps].stdlib` since 2.3.18.
+The pin is `cyrius = "6.8.6"`, with the stdlib folds it ships (sakshi 2.7.3,
+patra 1.17.8), named in `[deps].stdlib` since 2.3.18.
 
 - [x] **The stdlib-name gate reads `const`.** Done in 2.4.1 (audit I002);
       this line outlived it. Checked at 2.5.2 on cyrius 6.8.0: 18 src files
@@ -87,10 +87,10 @@ ownership questions it deliberately did NOT settle:
       a warning, and a poison build reports it.
 
 - [x] **Nothing yukti keeps is the program's memory.** Done in 2.5.3: four
-      globals held `alloc()` memory across a program's `alloc_reset()`. What
-      is left is patra's: on cyrius 6.8.0 (patra 1.17.3) a `device_db` call
-      after `alloc_reset()` still runs into patra's own heap state, and needs
-      the patra release that keeps it.
+      globals held `alloc()` memory across a program's `alloc_reset()`. The
+      rest was patra's own heap state, which a `device_db` call after a reset
+      ran into: patra keeps it since 1.17.6, so the pin of 2.5.4 (patra
+      1.17.8) closes it, and `yukti_alloc_reset.tcyr` has the rows.
 
 ### Correctness — residue after 2.3.8
 

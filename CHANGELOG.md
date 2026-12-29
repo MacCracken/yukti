@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.4] - 2026-12-29
+
+A patch release on cyrius 6.8.6. yukti's own code is 2.5.3's: both bundles
+differ from it in their version line only. The new pin repairs one thing for a
+program that uses `device_db`, and the tests got three repairs. No public name
+or signature changes.
+
+Verification:
+
+- **Tests:** 1521/1521 in `yukti.tcyr` and 57/57 in `yukti_alloc_reset.tcyr`
+  (3 new assertions) on x86_64, and under `qemu-aarch64` and `qemu-riscv64`;
+  1510/1510 and 54/54 under the poison allocator. The suite did not run on
+  other machines or systems at this version: 2.5.3, whose code this is, did.
+- **Size:** Linux x86_64 109,280 bytes, as before, and now without
+  `CYRIUS_DCE=1` too. With the dead code kept (`CYRIUS_DCE=0`) 505,848 →
+  518,344, all of it cyrius's and its libraries'.
+- **Benchmarks:** not run, and no speed is claimed.
+
+### Changed
+
+- **Toolchain pin 6.8.0 → 6.8.6**, with sakshi 2.7.1 → 2.7.3 and patra
+  1.17.3 → 1.17.8. `cyrius.lock` gains `lib/overflow.cyr`,
+  `lib/syscalls_riscv64_linux.cyr` and `lib/utf16.cyr`. The bundle needs the
+  same 16 stdlib leaves.
+- The LICENSE file's notice says version 3 of the GPL only, as `cyrius.cyml`
+  and the README do. It said "or any later version".
+
+### Fixed
+
+- **`device_db` works after the program's `alloc_reset()`.** yukti's half was
+  repaired in 2.5.3; the other half was patra's, which kept its locks on the
+  heap that the reset gives back. With cyrius 6.8.0 the first call after a
+  reset answered wrong, and the next never returned. patra keeps its own
+  state since 1.17.6.
+
+### Tests
+
+- ⚠ **`tests/tcyr/yukti.tcyr` of 2.5.3 and older must not run as a Windows
+  program.** Its cleanup looked for links with a call that finds none on
+  Windows, so it walked through a link to `/` that one of the tests makes, and
+  removed what it could: under wine, the files of whoever ran it. It compiles
+  for Windows since cyrius 6.8.1, and did not with yukti's old pin. The
+  cleanup knows a link on every system now. It is a function of the test
+  file: nothing in `src/` removes a tree.
+- The suite passes under the poison allocator again. Since cyrius 6.8.5 a
+  freed block waits there before its address is used again, and five rows
+  counted on it at once.
+- `yukti_alloc_reset.tcyr` asks the database after an `alloc_reset()`.
+  Through 2.5.3 it left that out.
+
 ## [2.5.3] - 2026-12-23
 
 A patch release about one defect: yukti kept memory that a program's

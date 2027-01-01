@@ -386,8 +386,13 @@ jobs:
           check cyrius build --win tests/tcyr/yukti_system_paths.tcyr build/w-win-paths
           check cyrius build --win tests/tcyr/yukti_alloc_reset.tcyr build/w-win-reset
           check cyrius build --agnos tests/tcyr/yukti_alloc_reset.tcyr build/w-agnos-reset
+          # 2.5.5: the optimized build exists for these three targets. agnos's
+          # and macOS's are only compiled here; x86_64's tests run below.
+          check env CYRIUS_RELEASE=1 cyrius build src/main.cyr build/w-opt-x86_64
+          check env CYRIUS_RELEASE=1 cyrius build --agnos src/main.cyr build/w-opt-agnos
+          check env CYRIUS_RELEASE=1 CYRIUS_MACHO=1 cyrius build src/main.cyr build/w-opt-macho
           [ $fail -eq 0 ] || exit 1
-          echo "12 builds, 0 warnings"
+          echo "15 builds, 0 warnings"
 
       - name: Run under qemu (aarch64, and x86_64 without an invariant TSC)
         # 2.4.1. aarch64 Linux ships since 2.4.0, but CI never ran an aarch64
@@ -470,10 +475,45 @@ jobs:
           }
           suite yukti 1521
           suite yukti_alloc_reset 57
-          cyrius test tests/tcyr/yukti_system_paths.tcyr
-          cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/raw.log" 2>&1 || { cat "$RUNNER_TEMP/raw.log"; exit 1; }
-          cat "$RUNNER_TEMP/raw.log"
-          if grep -q 'undefined function' "$RUNNER_TEMP/raw.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi
+          suite yukti_system_paths 10
+          cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr > "$RUNNER_TEMP/yukti_raw_include.log" 2>&1 || { cat "$RUNNER_TEMP/yukti_raw_include.log"; exit 1; }
+          cat "$RUNNER_TEMP/yukti_raw_include.log"
+          if grep -q 'undefined function' "$RUNNER_TEMP/yukti_raw_include.log"; then echo 'FAIL: dist/yukti.cyr leaves a function undefined when included alone'; exit 1; fi
+
+      - name: Tests and fuzz harnesses in the optimized build
+        # 2.5.5. With CYRIUS_RELEASE=1 (what `cyrius build --release` sets; cyrius
+        # 6.8.8) the compiler writes nearly every function a second time, with its
+        # values in registers. The plain steps say nothing about that code, and a
+        # program that includes yukti may ship it. A toolchain that does not read
+        # the switch would run the plain build twice and pass, so the CLI has to
+        # come out as other bytes first. Each file has to pass as many assertions
+        # as in the plain run of the step above, so there is no second floor.
+        run: |
+          export CYRIUS_RELEASE=1
+          mkdir -p build/opt
+          CYRIUS_RELEASE=0 cyrius build src/main.cyr build/opt/yukti-plain
+          cyrius build src/main.cyr build/opt/yukti
+          if cmp -s build/opt/yukti-plain build/opt/yukti; then
+            echo "FAIL: CYRIUS_RELEASE=1 builds the same CLI as CYRIUS_RELEASE=0: nothing was optimized"; exit 1; fi
+          echo "yukti: $(wc -c < build/opt/yukti-plain) bytes plain, $(wc -c < build/opt/yukti) optimized"
+          ./build/opt/yukti > "$RUNNER_TEMP/opt-cli.log" 2>&1 || { cat "$RUNNER_TEMP/opt-cli.log"; exit 1; }
+          count() { grep -ao '[0-9]* passed, 0 failed' "$1" | tail -1; }
+          suite() {
+            name=$1; shift
+            cyrius test "$@" "tests/tcyr/$name.tcyr" > "$RUNNER_TEMP/opt-$name.log" 2>&1 || { cat "$RUNNER_TEMP/opt-$name.log"; exit 1; }
+            plain=$(count "$RUNNER_TEMP/$name.log"); opt=$(count "$RUNNER_TEMP/opt-$name.log")
+            echo "$name: $opt"
+            [ -n "$plain" ] && [ "$opt" = "$plain" ] || { echo "FAIL: $name: the plain run has ${plain:-no summary}"; exit 1; }
+          }
+          suite yukti
+          suite yukti_alloc_reset
+          suite yukti_system_paths
+          suite yukti_raw_include --no-deps
+          for f in fuzz/*.fcyr; do
+            name=$(basename "$f" .fcyr)
+            cyrius build "$f" "build/opt/$name"
+            timeout 10 "build/opt/$name" || { echo "FUZZ CRASH: $name"; exit 1; }
+          done
 
       - name: Suite under the poison allocator
         # 2.4.1 (audit I236 / I238). A poison build bypasses the DeviceInfo

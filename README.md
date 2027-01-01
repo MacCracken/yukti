@@ -6,7 +6,7 @@
 
 Unified API for detecting, monitoring, and managing hardware devices on Linux — USB storage, optical drives, block devices, GPU, audio, network shares, and udev hotplug events.
 
-**~175 KB static binary (DCE). Zero dependencies. Direct syscalls.**
+**89 KB static binary on x86_64, 64 KB as an optimized build. Zero dependencies. Direct syscalls.**
 
 Written in [Cyrius](https://github.com/MacCracken/cyrius) — ported from Rust (April 2026).
 
@@ -57,7 +57,7 @@ main();
 
 ## Build
 
-Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.8.6 (the `cyrius.cyml` pin).
+Requires the [Cyrius toolchain](https://github.com/MacCracken/cyrius) 6.8.8 (the `cyrius.cyml` pin).
 
 ```sh
 # Resolve deps into lib/
@@ -81,6 +81,9 @@ cyrius build fuzz/fuzz_parse_uevent.fcyr    build/fuzz_parse_uevent    && ./buil
 cyrius build fuzz/fuzz_mount_table.fcyr     build/fuzz_mount_table     && ./build/fuzz_mount_table
 cyrius build fuzz/fuzz_partition_table.fcyr build/fuzz_partition_table && ./build/fuzz_partition_table
 
+# The same tests in cyrius's optimized build
+CYRIUS_RELEASE=1 cyrius test tests/tcyr/yukti.tcyr
+
 # Bundle for distribution
 cyrius distlib               # dist/yukti.cyr       (full userland)
 cyrius distlib core          # dist/yukti-core.cyr  (kernel-safe: core + pci)
@@ -89,6 +92,11 @@ cyrius distlib core          # dist/yukti-core.cyr  (kernel-safe: core + pci)
 cyrius deps --lock           # cyrius.lock
 cyrius deps --verify
 ```
+
+**Optimized:** a program that includes yukti gets the library optimized with its own switch, `cyrius build --release` or
+`release = true` under `[build]` in its manifest (cyrius 6.8.8; x86_64 Linux, Intel macOS and agnos), and nothing in
+yukti has to be set. Over the 46 benchmarks that is 57 % fewer instructions than 2.5.4 took
+([all of them](docs/benchmarks/optimized-build.md)).
 
 ## Example Output
 

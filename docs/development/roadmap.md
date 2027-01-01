@@ -3,10 +3,10 @@
 Forward-looking only. `CHANGELOG.md` is the authoritative record of
 completed work — don't duplicate it here.
 
-## Cyrius 6.8.6 pin (2.5.4) — open items
+## Cyrius 6.8.8 pin (2.5.5) — open items
 
-The pin is `cyrius = "6.8.6"`, with the stdlib folds it ships (sakshi 2.7.3,
-patra 1.17.8), named in `[deps].stdlib` since 2.3.18.
+The pin is `cyrius = "6.8.8"`, with the stdlib folds it ships (sakshi 2.7.4,
+patra 1.17.9), named in `[deps].stdlib` since 2.3.18.
 
 - [x] **The stdlib-name gate reads `const`.** Done in 2.4.1 (audit I002);
       this line outlived it. Checked at 2.5.2 on cyrius 6.8.0: 18 src files

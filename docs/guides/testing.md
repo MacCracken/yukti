@@ -19,6 +19,12 @@ mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log
 
+# The same rows in cyrius's optimized build (2.5.5, x86_64): other code, so
+# the plain run says nothing about it. CI runs all four files and the fuzz
+# harnesses that way and wants the plain run's counts.
+CYRIUS_RELEASE=1 cyrius test tests/tcyr/yukti.tcyr
+CYRIUS_RELEASE=1 cyrius test tests/tcyr/yukti_alloc_reset.tcyr
+
 # A Windows build opens no Linux system path (2.5.1). Natively only the
 # fixture rows run; the Windows rows need wine, which maps "/proc" and "/sys"
 # to this host's own, so a build that opens them fails. CI also reads the

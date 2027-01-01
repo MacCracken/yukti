@@ -5,6 +5,87 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.5] - 2027-01-01
+
+A patch release on cyrius 6.8.8, whose compiler can make an optimized build.
+yukti's code is 2.5.4's: the bundle differs in its version line and in one
+comment, so nothing a program does with yukti changes. It runs faster: over the
+46 benchmarks (geometric mean) it takes 32 % fewer instructions than 2.5.4 on
+its pin, and 57 % fewer as an optimized build.
+
+Verification:
+
+- **Tests:** 1521/1521 in `yukti.tcyr`, 57/57 in `yukti_alloc_reset.tcyr`,
+  10/10 in `yukti_system_paths.tcyr` and 15/15 in `yukti_raw_include.tcyr` on
+  x86_64, as a plain and as an optimized build; 1510/1510 and 54/54 under the
+  poison allocator, both builds. The first three also under `qemu-aarch64` and
+  `qemu-riscv64`, and the first two under `qemu-x86_64` in both builds. Both
+  builds write the same log but for its times.
+- 2.6 million random inputs (uevents, mount tables, partition tables, rules,
+  udevadm and ALSA texts) give the same answers in 2.5.4, 2.5.5 and 2.5.5
+  optimized. 262,500 more give the same ones on aarch64 and riscv64 too.
+- No hardware run was made for this release, and the optimized code for Intel
+  macOS and agnos was compiled and not run.
+
+### Changed
+
+- **A program can have yukti optimized** (x86_64 Linux, Intel macOS and agnos;
+  cyrius 6.8.8). The switch is the program's own: `cyrius build --release`, or
+  `release = true` under `[build]` in its manifest. Nothing in yukti has to be
+  set, and every answer is the same.
+- **What it gives.** Instructions and nanoseconds of one call, for twelve of the
+  46 rows of `tests/bcyr/yukti.bcyr`. All of them, and how they were measured,
+  are in `docs/benchmarks/optimized-build.md`.
+
+  | | 2.5.4, cyrius 6.8.6 | 2.5.5 | 2.5.5, optimized |
+  |---|---:|---:|---:|
+  | `create`, a `DeviceInfo` | 1,436 · 62 | 907 · 46 | 616 · 39 |
+  | `push_100`, 100 events into a collector | 12,680 · 848 | 8,809 · 603 | 6,613 · 548 |
+  | `filesystem_parse`, `"ext4"` to its number | 508 · 14.7 | 330 · 10.1 | 207 · 8.0 |
+  | `validate_mount_ok`, a mount point checked | 5,090 · 172 | 3,140 · 93 | 2,013 · 64 |
+  | `find_mount_in`, a device in a mount table of six lines | 8,326 · 328 | 5,532 · 250 | 3,095 · 196 |
+  | `default_mount_point`, a mount point made from a label | 2,152 · 104 | 1,461 · 79 | 925 · 55 |
+  | `detect_disc_type_dvd`, a disc type from its name | 1,351 · 49 | 860 · 29 | 566 · 21 |
+  | `parse_uevent`, the header of a uevent | 6,090 · 259 | 3,780 · 190 | 2,147 · 141 |
+  | `classify_usb` \*, the class of a USB stick | 3,930 · 160 | 2,680 · 121 | 1,510 · 73 |
+  | `device_info_from_udev` \*, a USB event to a `DeviceInfo` | 18,630 · 804 | 12,810 · 588 | 6,940 · 368 |
+  | `device_info_json`, a `DeviceInfo` as JSON | 14,521 · 638 | 9,828 · 442 | 5,650 · 314 |
+  | `query_permissions`, one `stat` | 235 · 174 | 161 · 170 | 102 · 161 |
+
+  The three builds ran in turns, pinned to one Zen 5 core, on a machine that did
+  other work too, so a small difference in time says nothing. The rows with a \*
+  look names up in maps, whose seed changes with every process: they are means
+  over 402 processes.
+- One listing of the CLI on a machine with six block devices takes 1.76 million
+  instructions, and 1.02 million optimized. It was 2.74 million.
+- **Smaller:** the CLI is 88,800 bytes on x86_64 Linux, and 64,224 as an
+  optimized build. It was 109,280. With the dead code kept (`CYRIUS_DCE=0`)
+  518,344 → 452,808.
+- **The x86_64 CLI that a release ships is an optimized build** from this one
+  on. aarch64 has none in cyrius 6.8.8, so that one is a plain build.
+- **Toolchain pin 6.8.6 → 6.8.8**, with sakshi 2.7.3 → 2.7.4 and patra
+  1.17.8 → 1.17.9. Neither has a code change. `cyrius.lock` has the same 45
+  files, 15 of them with new hashes, and the bundle needs the same 16 stdlib
+  leaves. What cyrius 6.8.7 and 6.8.8 change for a program (`?` on an `Option`,
+  a literal stored in a `Str`, a function that ends without a `return`,
+  `CYRIUS_IR`) meets nothing in yukti's source or tests.
+
+### Tests
+
+- CI runs the four test files, the fuzz harnesses and the CLI in the optimized
+  build too, and wants as many assertions as in the plain run. The step is red
+  when the switch changes nothing, as with cyrius 6.8.6.
+- The warning gate builds the CLI optimized for x86_64 Linux, agnos and Intel
+  macOS as well: 15 builds.
+
+### Considered and not taken
+
+- **`str_starts_with(s, "...")` in place of yukti's own prefix test.** cyrius
+  makes the `Str` for a literal now, so the answer is right, but that is an
+  `alloc()` of 16 bytes at every call, up to twice for each line of udevadm's
+  database. The comment beside yukti's function said that the call is wrong, and
+  says this instead.
+
 ## [2.5.4] - 2026-12-29
 
 A patch release on cyrius 6.8.6. yukti's own code is 2.5.3's: both bundles

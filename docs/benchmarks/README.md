@@ -4,6 +4,7 @@
 |------|------------|
 | `results.md` | Latest 3 runs, auto-generated. **Do not edit by hand.** |
 | `history.csv` | The regression baseline. Cyrius builds only. |
+| `optimized-build.md` | 2.5.4, 2.5.5 and 2.5.5 as an optimized build: instructions and times of all 46 rows. Written by hand. |
 | `history-rust-preport.csv` | Frozen archive. Pre-port Rust/criterion runs. |
 | `rust-v-cyrius.md` | One-off port-day comparison, April 2026. |
 

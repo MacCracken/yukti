@@ -4,12 +4,12 @@ How to build, test, bundle, and release Yukti with the Cyrius toolchain.
 This page is the single source of truth for commands; `CLAUDE.md` links
 here instead of duplicating examples.
 
-**Toolchain pin**: 6.8.6 (`cyrius = "6.8.6"` in `cyrius.cyml`).
+**Toolchain pin**: 6.8.8 (`cyrius = "6.8.8"` in `cyrius.cyml`).
 `cyrius` drives the compiler internally (`cycc`, named `cc5` before
 Cyrius 6.0) — never shell out to it directly.
 
 Upgrade notes — **historical record** (5.5.11 → 5.7.48, a full major
-behind the current 6.8.6 pin; retained for the two language gotchas,
+behind the current 6.8.8 pin; retained for the two language gotchas,
 not as current guidance): that arc was mostly stdlib expansion
 (json pretty-print/streaming/pointer in 5.7.40-5.7.42, sandhi
 HTTP/TLS folded into stdlib at 5.7.0, Landlock + getrandom syscall
@@ -88,18 +88,18 @@ Resolved by `cyrius deps` into `lib/` (gitignored; copies of the
 pinned toolchain's snapshot, `~/.cyrius/versions/<pin>/lib`, which is
 also where includes resolve from). Do **not** re-vendor them by hand.
 
-- **Stdlib modules** (ship with Cyrius 6.8.6), all in `[deps].stdlib`:
+- **Stdlib modules** (ship with Cyrius 6.8.8), all in `[deps].stdlib`:
   `syscalls`, `string`, `alloc`, `str`, `fmt`, `vec`, `hashmap`, `io`,
   `fs`, `result`, `process`, `fnptr`, `sakshi`, `chrono`,
   `freelist`, `patra`, `atomic`, `sync`, `thread_local` (2.5.0: `result`
   replaced `tagged`, of which yukti used only the `result.cyr` it
   includes, and `args`, never called, went; audit I090)
 - **First-party stdlib folds** among them:
-  - `sakshi` 2.7.3 — structured logging
-  - `patra` 1.17.8 — persistent device history (device_db only)
+  - `sakshi` 2.7.4 — structured logging
+  - `patra` 1.17.9 — persistent device history (device_db only)
 
-  sakshi and patra are cyrius's own stdlib: cyrius 6.8.6 ships sakshi
-  2.7.3 and patra 1.17.8 in its `lib/`, byte-identical to those tags'
+  sakshi and patra are cyrius's own stdlib: cyrius 6.8.8 ships sakshi
+  2.7.4 and patra 1.17.9 in its `lib/`, byte-identical to those tags'
   `dist/` bundles, so
   yukti names them in `[deps].stdlib` like any stdlib module. Until
   2.3.18 they were `[deps.*]` git deps, and `cyrius distlib` never writes
@@ -116,11 +116,20 @@ cyrius deps --verify     # CI gate: fail on hash mismatch
 ## Build
 
 ```sh
-cyrius build src/main.cyr build/yukti     # userland CLI (~506 KB static ELF; ~109 KB with CYRIUS_DCE=1)
+cyrius build src/main.cyr build/yukti            # userland CLI: 88,800 bytes, static ELF
+cyrius build --release src/main.cyr build/yukti  # the optimized build: 64,224 bytes
 ```
 
-Zero warnings is the gate. `dead:` lines from DCE are informational —
-they confirm the reachable set is smaller than the linked set.
+Zero warnings is the gate. `cyrius build` leaves out what the program never
+calls (since cyrius 6.8.6 without `CYRIUS_DCE=1`) and prints how much that was;
+`CYRIUS_DCE=0` keeps it, 452,808 bytes.
+
+**The optimized build** (cyrius 6.8.8; x86_64 Linux, Intel macOS and agnos) is
+the program's own switch: `--release`, or `CYRIUS_RELEASE=1` for `cyrius test`,
+`bench` and the other verbs. yukti sets it nowhere in `cyrius.cyml`, so a plain
+command tests the plain build. CI runs the tests and the fuzz harnesses in
+both, and the released x86_64 CLI is an optimized one. What it gives:
+[`docs/benchmarks/optimized-build.md`](../benchmarks/optimized-build.md).
 
 **aarch64 cross-build** (`cyrius build --aarch64 …`) compiles
 cleanly to an aarch64 ELF, and aarch64 Linux **ships** since 2.4.0.
@@ -144,6 +153,7 @@ toolchain install.
 cyrius test  tests/tcyr/yukti.tcyr        # 1521 assertions, must be 0 failures
 cyrius test  tests/tcyr/yukti_alloc_reset.tcyr    # 57: what yukti keeps across alloc_reset()
 cyrius test  tests/tcyr/yukti_system_paths.tcyr   # its Windows rows need --win and wine (CI)
+CYRIUS_RELEASE=1 cyrius test tests/tcyr/yukti.tcyr   # the same rows in the optimized build
 mkdir -p build
 cyrius test --no-deps tests/tcyr/yukti_raw_include.tcyr 2>&1 | tee build/raw.log
 ! grep 'undefined function' build/raw.log       # dist/yukti.cyr alone: no undefined fn
@@ -168,7 +178,7 @@ hashmap, so CI fails the step on any `undefined function` line.
 Never claim a performance improvement without before/after benchmark
 numbers. The CSV history in `docs/benchmarks/` is the proof.
 
-## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.8.6)
+## Dist Bundles (multi-profile, Cyrius 5.4.6+, current pin 6.8.8)
 
 `cyrius distlib` concatenates `[lib] modules` (or `[lib.PROFILE]`) into
 a single self-contained `.cyr` file, stripping `include` directives so

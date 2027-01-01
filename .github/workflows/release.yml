@@ -73,10 +73,13 @@ jobs:
       - name: Verify dep hashes
         run: cyrius deps --verify
 
-      - name: Build (DCE)
+      - name: Build (optimized, DCE)
+        # 2.5.5: the CLI that ships is cyrius's optimized build. CI (the `ci`
+        # job above) runs the tests, the fuzz harnesses and this CLI that way.
+        # The switch does nothing for aarch64 in cyrius 6.8.8.
         run: |
           mkdir -p build
-          CYRIUS_DCE=1 cyrius build src/main.cyr build/yukti
+          CYRIUS_DCE=1 cyrius build --release src/main.cyr build/yukti
           echo "yukti: $(wc -c < build/yukti) bytes"
 
       - name: Cross-build aarch64
